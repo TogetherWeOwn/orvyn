@@ -39,6 +39,7 @@ pub fn safe_failure(message: &str) -> String {
         | "NZB exceeds the workflow step budget"
         | "Too many missing articles to meet the completion threshold"
         | "provider errors prevented confirming whether some articles are missing"
+        | "The provider refused logins over its connection limit. Lower Connections for this server"
         | "Download has missing or damaged articles and recovery is disabled"
         | "Download has missing or damaged files and no PAR2 recovery data"
         | "download has missing or damaged files or invalid filenames"
@@ -105,6 +106,9 @@ pub fn cause(message: &str) -> Option<&'static str> {
         "provider errors prevented confirming whether some articles are missing"
         | "a required provider is unavailable" => "provider_unavailable",
         "provider connection capacity is busy" => "provider_capacity",
+        "The provider refused logins over its connection limit. Lower Connections for this server" => {
+            "provider_connection_limit"
+        }
         "article service unavailable" => "article_service_unavailable",
         "Download has missing or damaged articles and recovery is disabled" => "recovery_disabled",
         "Download has missing or damaged files and no PAR2 recovery data"

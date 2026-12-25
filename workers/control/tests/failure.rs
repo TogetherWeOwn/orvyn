@@ -20,6 +20,10 @@ fn terminal_causes_survive_sanitizing_and_correlation() {
     for (message, class) in [
         ("Error: Worker exceeded CPU time limit.", Some("cpu_limit")),
         ("Workflow terminated", Some("workflow_terminated")),
+        (
+            "The provider refused logins over its connection limit. Lower Connections for this server",
+            Some("provider_connection_limit"),
+        ),
         ("Post-processing cancelled", Some("user_cancelled")),
         (
             "Insufficient PAR2 recovery: 15 missing or damaged blocks, 0 recovery blocks available",

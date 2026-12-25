@@ -231,15 +231,18 @@ export async function assertStoppedLogin(wrangler) {
       }
 
       [login, body] = [];
-      // A limit holds back every account only when the job that met it still runs unchanged.
-      const everyone = limited && (change === "running" || change === "same-login");
+      // Only when the job that met a limit still runs unchanged does it count for every account.
+      // It then holds them all back, or leaves them the one connection that the provider accepted.
+      const counts = limited && (change === "running" || change === "same-login");
+      const lowered = counts && good > 0;
+      const everyone = counts && !lowered;
       await run("b", after);
       // It may read less than it asks for while a kept connection of the first account closes.
       const [status, count] = await attempt("b", after);
       check(`${name}, next batch of the other account`, [status, count > 0], everyone ? [503, false] : [200, true]);
       await run("b", before);
       check(`${name}, next batch of the same account`, await attempt("b", before),
-        limited || kind === "auth" ? cooling : [200, CONNECTIONS, both]);
+        lowered ? [200, CONNECTIONS, ["before"]] : limited || kind === "auth" ? cooling : [200, CONNECTIONS, both]);
       release();
     };
     for (const kind of Object.keys(kinds)) {

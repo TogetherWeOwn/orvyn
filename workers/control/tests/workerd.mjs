@@ -20,6 +20,11 @@ if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-m
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
   await import("./warnings-batch.mjs");
+  const { assertConnectionLimit } = await import("./connection-limit.mjs");
+  // Waits for the real retry delays, so it runs beside the other checks.
+  const refused = assertConnectionLimit(process.argv[2], true);
+  refused.catch(() => {});
+  await assertConnectionLimit(process.argv[2]);
   const { assertStoppedLogin } = await import("./stopped-login.mjs");
   await assertStoppedLogin(process.argv[2]);
   const { assertArticleBatches } = await import("./article-batches.mjs");
@@ -31,6 +36,7 @@ if (shard === "all" || shard === "operations") {
   await import("../../par2-repair/tests/analytics.mjs");
   const { assertLeaseRollout } = await import("./lease-rollout.mjs");
   await assertLeaseRollout(process.argv[2]);
+  await refused;
 }
 if (shard === "all" || shard === "queue") {
   await import("./access-key-failures.mjs");
