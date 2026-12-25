@@ -60,6 +60,8 @@ export async function assertCleanupRetry(target, controlDir) {
       (SELECT count(*) FROM staging_uploads WHERE job_id = jobs.id) AS journal FROM jobs WHERE id = ?`).bind(jobId(name)).first();
     const events = async (kind, name) => (await db.prepare("SELECT at FROM fixture_events WHERE kind = ? AND name = ? ORDER BY at")
       .bind(kind, name).all()).results.map(({ at }) => at);
+    const lastEvent = async (kind, name) => (await db.prepare("SELECT max(rowid) AS id FROM fixture_events WHERE kind = ? AND name = ?")
+      .bind(kind, name).first())?.id ?? 0;
     const aborts = name => events("abort", stagedKey(name));
     const starts = name => events("start", jobId(name));
     const until = async (what, check, ms = 20_000) => {
@@ -149,9 +151,9 @@ export async function assertCleanupRetry(target, controlDir) {
     const resetQuota = () => db.prepare("UPDATE queue_control SET quota_epoch = quota_epoch + 1 WHERE id = 1").run();
     const ticks = async (count) => {
       for (; count; count--) {
-        const seen = (await events("tick", "")).length;
+        const seen = (await events("tick_done", "")).length;
         await post("/wake");
-        await until("a queue tick", async () => (await events("tick", "")).length > seen);
+        await until("a queue tick", async () => (await events("tick_done", "")).length > seen);
       }
     };
     const held = async (name) => {
@@ -163,9 +165,11 @@ export async function assertCleanupRetry(target, controlDir) {
       await until(`the download of ${name}`, async () => (await row(name)).finished === 1);
       assert.equal((await starts(name)).length, 1, `${name} starts once`);
     };
+    const abortSettled = async (name, minCount) => (await aborts(name)).length >= minCount
+      && await lastEvent("tick_done", "") > await lastEvent("abort", stagedKey(name));
     const quotaCases = {
       limit: { bytes: QUOTA_BYTES, before: [[1, held]], after: [[1, held]] },
-      below: { bytes: 60, before: [[39, downloaded]], after: [[1, downloaded], [1, held]] },
+      below: { bytes: 40, before: [[40, downloaded], [19, downloaded]], after: [[1, downloaded], [1, held]] },
       reset: { bytes: QUOTA_BYTES, during: resetQuota, before: [[1, downloaded]], after: [[99, downloaded], [1, held]] },
       period: {
         bytes: QUOTA_BYTES,
@@ -179,14 +183,17 @@ export async function assertCleanupRetry(target, controlDir) {
         } }),
         before: [[1, held]], after: [[1, held]],
       },
+      failed: { bytes: QUOTA_BYTES, state: "failed", before: [[1, downloaded]], after: [[99, downloaded], [1, held]] },
     };
-    for (const [name, { bytes, during, before: first, after: then }] of Object.entries(quotaCases)) {
+    for (const [name, { bytes, state = "completed", during, before: first, after: then }] of Object.entries(quotaCases)) {
       await resetQuota();
       await insert(name, "queued", bytes);
       await refuseAbort(name);
       await post("/wake");
-      await until(`deferred cleanup of ${name}`, async () => (await aborts(name)).length > 0 && (await row(name)).running === 0);
+      await until(`deferred cleanup of ${name}`, async () => await abortSettled(name, 1) && (await row(name)).running === 0);
       await during?.(name);
+      const beforeRetry = (await aborts(name)).length;
+      await until(`repeated refused abort of ${name}`, () => abortSettled(name, beforeRetry + 1));
       await deleted(`${name}neighbor`);
       const admit = async (jobs, stage) => {
         for (const [index, [size, outcome]] of jobs.entries()) {
@@ -198,15 +205,18 @@ export async function assertCleanupRetry(target, controlDir) {
       await until(`cleanup beside ${name}`, () => cleaned(`${name}neighbor`));
       const waiting = await row(name);
       assert.deepEqual([waiting.cleanup, waiting.journal], [1, 1], `${name} stays recorded`);
-      if (name !== "cancelled") assert.deepEqual([waiting.state, waiting.finished], ["completed", 0], `${name} is not in history yet`);
+      if (name !== "cancelled") assert.deepEqual([waiting.state, waiting.finished], [state, 0], `${name} is not in history yet`);
 
+      const refusedAborts = (await aborts(name)).length;
       await db.prepare("DELETE FROM fixture_refused").run();
       await until(`cleanup of ${name} once R2 recovers`, () => cleaned(name));
       assert.equal((await row(name)).finished, 1, name);
+      assert.equal((await row(name)).journal, 0, name);
+      await assert.rejects(uploads.get(name).uploadPart(1, "late"), undefined, `${name} upload is closed`);
       await admit(then, "after");
       assert.equal((await starts(name)).length, 1, `${name} starts once`);
       await db.prepare("UPDATE jobs SET state = 'deleted', hidden = 1 WHERE state = 'queued'").run();
-      console.log(JSON.stringify({ quotaCase: name, passed: true }));
+      console.log(JSON.stringify({ quotaCase: name, refusedAborts, passed: true }));
     }
   } finally {
     await mf.dispose();
