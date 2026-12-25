@@ -119,7 +119,9 @@ To verify commit neutrality, deploy the same dashboard sources under two differe
 
 ### Release proof harness
 
-`ops/prodproof/prodproof.py` runs the staging and production acceptance proof without manual steps; its docstring lists the commands and exit codes. It needs Python 3.11+, `par2`, `7z`, `lego`, `sudo -n iptables`, and an operator config outside the repository (`$PRODPROOF_CONFIG`, default `~/.config/prodproof/config.json`) holding references to secret files, the fixture origin address, the firewall chain, and per-target lock files.
+`ops/prodproof/prodproof.py` runs the staging and production acceptance proof without manual steps; its docstring lists the commands and exit codes. It needs Python 3.11+, `par2`, `7z`, `lego`, passwordless `sudo` for its firewall rules, and an operator config outside the repository (`$PRODPROOF_CONFIG`, default `~/.config/prodproof/config.json`) holding references to secret files, the fixture origin address, the firewall chain, and per-target lock files.
+
+Limit the passwordless `sudo` to `ops/prodproof/firewall_helper.py`, whose docstring has the installation steps. Install a root-owned copy with a root-owned policy, set `origin.firewall_helper` in the operator config to its path, and then remove `iptables` and `flock` from sudoers. The helper only opens the ports in its policy, only with an expiry about six hours away at most, and only deletes proof rules. Without that setting the harness still calls `iptables` directly.
 
 ```sh
 python3 ops/prodproof/prodproof.py preflight --target staging --sha "$SHA"
