@@ -40,28 +40,66 @@ The default Wrangler targets are the production services, and every merge to `ma
 
 To deploy by hand in an emergency, use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commit must be a [bridge](./03_release.md#lease-reports). The live Articles version can be an unmarked one, so this can also deploy the first bridge.
 
-If a check fails before the build, do not remove it. A commit without the marker is below the [rollback floor](./03_release.md#lease-reports). A commit whose lane objects send `refused` has its own commands in its version of this guide, and can go live only after the bridge.
+If a check fails, do not remove it. A commit without the marker is below the [rollback floor](./03_release.md#lease-reports). A commit whose lane objects send `refused` has its own commands in its version of this guide, and can go live only after the bridge.
 
-The commands stop at the first failure, which can leave some Workers deployed, so also check the exit status. To stop at a Wrangler prompt, press Ctrl-C. Do not answer `n`: Wrangler reports that as a success, and the next command runs.
+Set three values at the top of the commands:
 
-Put the commit's full SHA in place of `<commit>` (add `--env staging` and the staging names to target a staging copy):
+- `commit` is the full SHA of the reviewed commit.
+- `env` stays empty for production. For a staging copy, set it to `staging` and use the staging names.
+- `first` stays `no`. Set it to `yes` only when you know that the account does not have all of these Workers yet.
+
+Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. If a deployment is split, choose one of its versions, for Articles never an unmarked one if the other has `lease-reports=1`. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
+
+Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit.
 
 ```sh
 (
-  commit='<commit>' &&
-    test "$(git rev-parse HEAD)" = "${commit:?}" &&
+  commit='<commit>'
+  env=''
+  first=no
+  egress=workers/egress/wrangler.toml
+  articles=workers/control/wrangler.articles.toml
+  par2=workers/par2-repair/wrangler.toml
+  control=workers/control/wrangler.toml
+  run="by hand $(date +%s)"
+  live() {
+    wrangler deployments status -c "$1" ${env:+"--env=$env"} --json |
+      jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id'
+  }
+  missing() {
+    wrangler deployments status -c "$1" ${env:+"--env=$env"} --json 2>&1 |
+      grep -F 'This Worker does not exist on your account. [code: 10007]'
+  }
+  ready() {
+    for config in "$egress" "$articles" "$par2" "$control"; do
+      live "$config" || { [ "$first" = yes ] && missing "$config"; } || return 1
+    done
+  }
+  put() {
+    config=$1 message=$2
+    shift 2
+    wrangler deploy "$@" -c "$config" ${env:+"--env=$env"} --tag "$commit" --message "$message" &&
+      version=$(live "$config") &&
+      wrangler versions view "$version" -c "$config" ${env:+"--env=$env"} --json |
+        jq -e --arg tag "$commit" --arg message "$message" \
+          '.annotations | .["workers/tag"] == $tag and .["workers/message"] == $message'
+  }
+  test "$(git rev-parse HEAD)" = "${commit:?}" &&
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
     grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
     grep 'refused: None,' workers/control/src/download.rs &&
+    ready &&
     bash .github/scripts/build-workers.sh &&
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+    ready &&
     export WRANGLER_BUILD_PREBUILT=1 &&
-    wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml &&
-    wrangler deploy -c workers/egress/wrangler.toml &&
-    wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml \
-      --tag "$commit" --message "lease-reports=1 by hand" &&
-    wrangler deploy --keep-vars -c workers/par2-repair/wrangler.toml &&
-    wrangler deploy --keep-vars -c workers/control/wrangler.toml
+    wrangler d1 migrations apply DB --remote -c "$control" ${env:+"--env=$env"} &&
+    wrangler d1 migrations list DB --remote -c "$control" ${env:+"--env=$env"} | grep 'No migrations to apply' &&
+    put "$egress" "$run" &&
+    put "$articles" "lease-reports=1 $run" --keep-vars &&
+    put "$par2" "$run" --keep-vars &&
+    put "$control" "$run" --keep-vars &&
+    echo "all Workers run $commit"
 )
 ```
 
