@@ -38,13 +38,48 @@ pub fn all_archive_or_parity(
         .all(|(index, volume)| volume || is_parity(index))
 }
 
+/// The old-style RAR sets that go up to `.r99`, by the lowercase name without the extension.
+pub fn full_sets<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    names
+        .into_iter()
+        .filter_map(|name| name.rsplit_once('.'))
+        .filter(|(_, extension)| extension.eq_ignore_ascii_case("r99"))
+        .map(|(base, _)| base.to_ascii_lowercase())
+        .collect()
+}
+
+/// Like `archive_volume`, but knows that `.s00` to `.y99` follow the `.r99` of a full set.
+/// Without that set the extension proves nothing: `setup.x64` is a program.
+pub fn volume_among<'a>(
+    name: &'a str,
+    full: &BTreeSet<String>,
+) -> Option<(&'a str, &'static str, u32)> {
+    archive_volume(name).or_else(|| {
+        let (base, extension) = name.rsplit_once('.')?;
+        if extension.len() != 3 || !full.contains(base) {
+            return None;
+        }
+        let (letter, number) = extension.split_at_checked(1)?;
+        let hundreds = "rstuvwxy".find(letter)? as u32;
+        Some((
+            base,
+            "rar",
+            hundreds * 100 + number.parse::<u32>().ok()? + 1,
+        ))
+    })
+}
+
 pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
+    let files: Vec<_> = files
+        .into_iter()
+        .map(|file| (name(&file).to_ascii_lowercase(), file))
+        .collect();
+    let full = full_sets(files.iter().map(|(lower, _)| lower.as_str()));
     let mut found = BTreeMap::<(String, &'static str), Vec<(u32, T)>>::new();
     let mut singles = Vec::new();
     let mut occupied = BTreeSet::new();
-    for file in files {
-        let lower = name(&file).to_ascii_lowercase();
-        let Some((base, format, number)) = archive_volume(&lower) else {
+    for (lower, file) in files {
+        let Some((base, format, number)) = volume_among(&lower, &full) else {
             occupied.insert(lower);
             singles.push(file);
             continue;

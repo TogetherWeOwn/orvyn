@@ -140,6 +140,34 @@ fn orders_volumes_across_case_and_naming_schemes() {
 }
 
 #[test]
+fn old_rar_volumes_go_on_after_r99() {
+    let grouped = group(&[
+        "Film.t00",
+        "Film.s00",
+        "film.r99",
+        "Film.S99",
+        "film.rar",
+        "film.x6",
+        "film.é0",
+        "other.s00",
+        "setup.x64",
+    ]);
+    assert_eq!(
+        grouped.groups,
+        [(
+            "film".into(),
+            "rar",
+            vec!["film.rar", "film.r99", "Film.s00", "Film.S99", "Film.t00"]
+        )]
+    );
+    assert_eq!(
+        grouped.singles,
+        ["film.x6", "film.é0", "other.s00", "setup.x64"]
+    );
+    assert!(grouped.ambiguous.is_empty());
+}
+
+#[test]
 fn reports_groups_where_two_files_claim_one_volume() {
     for names in [
         &["Pack.part01.rar", "pack.part01.rar", "pack.part02.rar"][..],
