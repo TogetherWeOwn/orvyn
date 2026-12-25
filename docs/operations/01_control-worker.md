@@ -69,7 +69,7 @@ For a failed or partial deployment, use the run summary and Cloudflare's Deploym
 - Roll control back before the PAR2 service: control copies stored ZIP members through the PAR2 service's `/publish` route, so an older PAR2 version under a newer control fails those publications.
 - Deploy the corresponding control and articles versions together, except when you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix).
 - Across a dictionary checkpoint layout change (4 KiB rows or the version 3 column layout), an active large RAR5 extraction using the newer layout fails its next slice. Retry that job after the rollback.
-- **Fix forward past the stricter PAR2 check (#329).** No older build can run jobs safely, so do not roll back to one with a queue that runs. See [Going back past the PAR2 check](#going-back-past-the-par2-check).
+- **Fix forward past the stricter PAR2 check (#329).** No older build can run jobs safely, so do not roll back to one while any job waits or runs. See [Going back past the PAR2 check](#going-back-past-the-par2-check).
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
 - Before rolling back to a build that predates migration 0010, record any timed pause and let URL grabs and the jobs they created finish. If work must be recovered after rollback, use the verified pre-deploy D1 bookmark or re-submit any affected source URLs. Reset a lingering manual pause after rollback when it came from a timer.
@@ -86,29 +86,51 @@ Cloudflare does not roll a Worker back past a Durable Object migration. Control 
 
 ### Deploying the PAR2 check for the first time
 
-Merging #329 deploys it. The build before it goes on running jobs until the new one has taken over, and it can show a job as `Completed` with a damaged file. The newer build does not check a job that is already in history. So drain the queue before you merge:
+Merging #329 deploys it. The build before it can show a job as `Completed` with a damaged file, and it goes on starting jobs until the new one has taken over. The newer build does not check a job that is already in history. So empty the queue before you merge:
 
 1. Run `SELECT name FROM d1_migrations WHERE name LIKE '%publication_folder.sql'` on every database that the release reaches. If it returns a row, stop and do not merge. That database already ran a draft of the migration, so the deploy would skip the final one, or fail on it before it uploads a Worker. Do not rename the row. Compare the schema first, or recreate the database if it is disposable.
-2. Do steps 1 to 4 of [Going back past the PAR2 check](#going-back-past-the-par2-check) on the older build.
-3. Merge. Wait until the deploy has succeeded, and then six minutes more. The older queue object can go on for that long.
-4. Resume the queue and the jobs.
+2. [Empty the queue](#empty-the-queue-before-a-version-change) on the older build.
+3. Merge, and finish the last steps of that procedure.
 
-Only a drained queue makes this safe. A paused queue alone still runs a `Force` job on the older build.
+If you cannot stop every source of jobs, or if the count does not stay at 0, do not merge.
+
+### Empty the queue before a version change
+
+A paused queue is not enough. It still starts a `Force` job, and a feed, the inbox, a scheduled action, an app or a nested NZB can add one or resume the queue at any time. Only a bandwidth rule that pauses all transfers holds a `Force` job too, but it also holds the job that runs. So that rule comes last:
+
+1. Write down the time. Stop the sources of jobs, and keep them stopped until step 8. Stop your apps from adding jobs. In the settings, turn off every feed, the inbox and every scheduled action. Write down what was on.
+2. Keep the jobs that wait from starting. Pause each waiting job by itself, also each `Force` job. Do not pause the queue yet, because that can fail the job that runs. Set the transfer quota to a tiny number such as `0.000001` GiB, and make sure that the quota is enabled. The quota also holds the nested NZBs that the running job still adds. It works only if the text below it says that new downloads are held. It does not say so when nothing was downloaded in this quota period. Then a nested NZB can still start, so wait for it too.
+3. Wait until no job runs.
+4. In the settings, add a bandwidth rule that pauses all days from 0:00 to 24:00. It must be the last rule in the list, because the last rule that matches wins. Then pause the queue without a time limit, and pause each job that still waits by itself.
+5. Check that this returns 0. If not, find the source that is still on, wait for the job or pause it, and check again.
+
+   ```sql
+   SELECT count(*) FROM jobs WHERE running = 1 OR cleanup = 1
+     OR state IN ('queued', 'active', 'cancelling', 'ingesting');
+   ```
+
+6. Change the version. Wait until the deploy has succeeded, and then six minutes more, because the older queue object can go on for that long.
+7. Run the query of step 5 again. Then run this with the UTC time at which you finished step 4. A job that it returns may have run on the older build.
+
+   ```sql
+   SELECT id, name, state FROM jobs
+   WHERE max(coalesce(started_at_ms, 0) / 1000, coalesce(finished, 0)) > unixepoch('YYYY-MM-DD HH:MM');
+   ```
+
+8. Remove the bandwidth rule, and set the quota back to what it was. Resume the queue and the jobs. Then turn on the feeds, the inbox, the scheduled actions and your apps.
+9. If the older build is one from before #329, [check every job](#check-a-job-that-an-older-build-finished) that finished on it after step 1, and every job that step 7 found. An older result has the same risk, so check those that you need to trust too.
 
 ### Going back past the PAR2 check
 
 A build from before #329 can show a job as `Completed` with a damaged file. The best known case is a file that the post renamed and that needs PAR2 repair. The defect is in the older build itself. It damages such a job there with or without an upgrade before it, and also a job that the newer build had started. So fix a problem forward if you can.
 
-If you must go back, for example to get the dashboard or the API working, let the older build run no job at all. A paused queue does not stop a `Force` job, so do these steps on the newer build first:
+If you must go back, for example to get the dashboard or the API working, let the older build run no job at all:
 
-1. Stop your apps from adding jobs. Pause every waiting job by itself, also each `Force` job. Do not pause the queue yet, because that can fail the job that runs.
-2. Wait until the job that runs has ended.
-3. Pause the queue without a time limit.
-4. Check that `SELECT count(*) FROM jobs WHERE running = 1 OR cleanup = 1 OR state IN ('active', 'cancelling', 'ingesting')` returns 0.
-5. Roll back. Until the newer build is back, do not resume the queue or a job, do not retry a job, and do not add one.
-6. Deploy the newer build again. Then resume the queue and the jobs.
+1. Do steps 1 to 5 of [Empty the queue](#empty-the-queue-before-a-version-change) on the newer build.
+2. Roll back. The rule, the quota and the pauses stay. Until the newer build is back, do not remove them, do not resume or retry a job, do not add one, and do not turn a feed, the inbox or a scheduled action on.
+3. Deploy the newer build again. Then do steps 6 to 9 of the same procedure.
 
-The database limits the damage if you skip a step, but it does not make the older build safe:
+The database limits the damage if a job gets through, but it does not make the older build safe:
 
 - **It enforces** that the older build fails a job that the newer build was publishing or had started again. It never shows half of the files as `Completed`. Retry the job on the newer build. A retry on the older build of a job that was started again fails once more, and history then says that a newer version started it again.
 - **It does not enforce** that the older build leaves other jobs alone. It runs a job that waits, that you retry or resume, or that has `Force` priority, and it can damage it.
