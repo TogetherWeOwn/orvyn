@@ -9,12 +9,13 @@ import { migrate } from "./migrations.mjs";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
+import { promisedBytesSmoke } from "./promised-bytes.mjs";
 import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "promised-bytes", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -1508,18 +1509,18 @@ export class LaneProviders extends DurableObject {
 export { DictionaryShard, CountingDownloadLane as DownloadLane };
 export { ArchiveIntake } from "./entry.mjs";
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
-const scaled = (delay) => {
+const scaled = (delay, divisor) => {
   const [, count, unit] = /^(\\d+) (millisecond|second|minute|hour|day)s?$/.exec(delay) ?? [];
   if (!unit) throw new Error(\`Invalid Workflow retry delay \${delay}\`);
-  return \`\${Math.ceil(count * units[unit] / ${pollDivisor})} milliseconds\`;
+  return \`\${Math.ceil(count * units[unit] / divisor)} milliseconds\`;
 };
-const fast = (step, run) => new Proxy(step, {
+const fast = (step, run, divisor = ${pollDivisor}) => new Proxy(step, {
   get(target, property) {
     const value = Reflect.get(target, property);
     if (property !== "do") return typeof value === "function" ? value.bind(target) : value;
     return (name, options, callback) => typeof options === "function"
       ? target.do(name, options)
-      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay) } },
+      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay, divisor) } },
           (context) => run(name, callback, context));
   },
 });
@@ -1841,7 +1842,7 @@ export class DownloadPipeline extends Pipeline {
         return Reflect.get(target, property);
       },
     });
-    return new PipelineRunner().run(event.payload, env, fast(step, run), event.instanceId);
+    return new PipelineRunner().run(event.payload, env, fast(step, run, jobName.startsWith("PAR2 ") ? 100 : undefined), event.instanceId);
   }
 }
 `;
@@ -6566,6 +6567,11 @@ const publishClaim = (db, bucket, settings) => publishClaimSmoke({
   save: () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) }), configKey, shard,
 });
 
+const promisedBytes = (bucket, staging, settings) => promisedBytesSmoke({
+  addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, settings, staging, yencFrame,
+  save: () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) }),
+});
+
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
   const signingSecret = existingSettings
@@ -8267,6 +8273,7 @@ try {
     await stagedChangeSmoke(bucket, staging, await fixtureSettings());
     await earlierVersionSmoke(db, bucket, staging, await fixtureSettings());
   }
+  if (shard === "promised-bytes") await promisedBytes(bucket, staging, await fixtureSettings());
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
