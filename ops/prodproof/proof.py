@@ -24,6 +24,7 @@ JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_obje
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
+JOB_NAME_CHARS = 80
 READBACK_STREAMS = 4
 
 
@@ -154,11 +155,13 @@ class Run:
             FROM jobs WHERE id = ?""", job)
         return found[0] if found else None
 
-    def tagged_jobs(self):
+    def submitted_as(self, name):
+        """Jobs that hold the exact name of one submission. Control drops the .nzb suffix. One match is
+        the lost submission, because the random run tag is journaled before the request is sent."""
         check(TAG.fullmatch(self.tag), "restore", "invalid run tag")
-        rows = self.cloud.sql(self.database, "SELECT id, name FROM jobs WHERE substr(name, 1, ?) = ?",
-                              len(self.tag) + 1, self.tag + "-")
-        return {row["name"]: row["id"] for row in rows if JOB.fullmatch(row["id"])}
+        rows = self.cloud.sql(self.database, "SELECT id FROM jobs WHERE name = ? LIMIT 5",
+                              name.removesuffix(".nzb"))
+        return [row["id"] for row in rows if JOB.fullmatch(row["id"])]
 
     def output_root(self, job, output):
         base = self.state.get("completed_path", "").rstrip("/") + "/"
@@ -181,8 +184,7 @@ class Run:
         ours = list(self.jobs.values()) or [""]
         rows = self.cloud.sql(self.database, f"""
             SELECT id FROM jobs WHERE started_at_ms >= ? AND id NOT IN ({','.join('?' * len(ours))})
-              AND substr(name, 1, ?) != ? LIMIT 5""",
-                              self.state["window_start_ms"], *ours, len(self.tag) + 1, self.tag + "-")
+            LIMIT 5""", self.state["window_start_ms"], *ours)
         return [row["id"] for row in rows]
 
     def guard(self, step):
@@ -266,6 +268,8 @@ class Run:
             paths = [member["path"] for member in manifest["members"]]
             check(len(set(paths)) == len(paths) and label not in self.manifests, "fixtures",
                   f"{label}: duplicate case or member paths in the manifest")
+            check(len(f"{self.tag}-{label}") <= JOB_NAME_CHARS, "fixtures",
+                  f"{label}: Control would shorten the job name")
             nzb = self.directory / f"{label}.nzb"
             self.items.update(origin.publish(directory, nzb))
             self.manifests[label] = manifest
@@ -479,14 +483,19 @@ class Run:
 
         def reconcile():
             for _ in range(12):
-                for name, job in self.tagged_jobs().items():
-                    label = name.removeprefix(self.tag + "-").removesuffix(".nzb")
-                    if self.jobs.get(label) != job:
-                        self.journal(jobs={**self.jobs, label: job})
-                        self.receipt["jobs"].setdefault(label, {"id": job})
+                ambiguous = {}
+                for label, name in self.state.get("submitting", {}).items():
+                    found = [] if label in self.jobs else self.submitted_as(name)
+                    if len(found) > 1:
+                        ambiguous[name] = found
+                    elif found:
+                        self.journal(jobs={**self.jobs, label: found[0]})
+                        self.receipt["jobs"].setdefault(label, {"id": found[0]})
                 pending = {label: name for label, name in self.state.get("submitting", {}).items()
                            if label not in self.jobs}
                 self.journal(submitting=pending)
+                if ambiguous:
+                    raise RuntimeError(f"several jobs share a submitted name, all left alone: {ambiguous}")
                 if not pending:
                     return
                 time.sleep(10)

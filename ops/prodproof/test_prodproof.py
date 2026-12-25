@@ -756,9 +756,8 @@ class FakeWorld:
             return []
         if "FROM completed_objects" in query and "object_key" in query:
             return [{"object_key": key} for key in self.journaled.get(params[0], [])]
-        if "substr(name" in query:
-            return [{"id": job, "name": row["name"]} for job, row in self.jobs.items()
-                    if row["name"].startswith(params[1])]
+        if "WHERE name = ?" in query:
+            return [{"id": job} for job, row in self.jobs.items() if row["name"] == params[0]]
         return []
 
     name = "staging"
@@ -843,7 +842,7 @@ class FakeWorld:
         if self.extra_file:
             self.s3.objects[(self.plan.completed_bucket, f"{prefix}{stem}/stray.bin")] = b"x"
         self.s3.objects[(self.plan.completed_bucket, f"_indexes/{job}.nzb")] = b"index"
-        self.jobs[job] = {"name": name, "state": "completed",
+        self.jobs[job] = {"name": name.removesuffix(".nzb"), "state": "completed",
                           "phase": "Completed", "finished": 1, "running": 0, "cleanup": 0,
                           "hidden": 0, "history_removed": 0, "output": "/complete/" + prefix.rstrip("/"),
                           "remove_output_after": None, "failure": None, "done_bytes": 1, "snapshot_cleared": 1}
