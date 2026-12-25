@@ -1021,6 +1021,8 @@ impl ProviderConnections {
             transfer.tried += lane.tried;
             transfer.failed += lane.failed;
         }
+        // A failed write ends the batch only after a refused login has started its cooldown.
+        let mut usage = Ok(());
         if !batch.stat && transfer.tried != 0 {
             let host = server.host_key();
             let port = server.port;
@@ -1029,7 +1031,7 @@ impl ProviderConnections {
                 crate::provider_usage::record(&transfer_db, &host, port, transfer).await
             };
             if live.policy.quota_bytes != 0 {
-                record.await?;
+                usage = record.await;
             } else {
                 self.state.wait_until(observability::capture(async move {
                     if record.await.is_err() {
@@ -1039,6 +1041,7 @@ impl ProviderConnections {
             }
         }
         let Some(result) = result else {
+            usage?;
             return Response::error("Provider sessions were disconnected", 409);
         };
         let results = result?;
@@ -1047,6 +1050,7 @@ impl ProviderConnections {
             .iter()
             .all(|lane| matches!(lane.failure, Some(NntpError::LocalConnectionLimit)))
         {
+            usage?;
             return Response::error("Provider is busy", 429);
         }
         if let Some(class) = results.iter().find_map(|lane| lane.cause) {
@@ -1093,6 +1097,7 @@ impl ProviderConnections {
                 observability::note("provider_failure_report_lost");
             }
         }
+        usage?;
         if let Some(answer) = ended.into_inner() {
             return answer;
         }
