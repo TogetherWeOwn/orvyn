@@ -45,6 +45,7 @@ pub fn safe_failure(message: &str) -> String {
         | "download has missing or damaged files without usable recovery data"
         | "PAR2 found damage outside its recoverable files"
         | "extracted PAR2 found damage outside its recoverable files"
+        | "extracted PAR2 data is damaged and leaves files unchecked"
         | "No supplied archive password worked"
         | "A nested NZB could not be queued because it duplicates another job"
         | "output contains an unwanted file extension"
@@ -108,9 +109,8 @@ pub fn cause(message: &str) -> Option<&'static str> {
         "article service unavailable" => "article_service_unavailable",
         "Download has missing or damaged articles and recovery is disabled" => "recovery_disabled",
         "Download has missing or damaged files and no PAR2 recovery data"
-        | "download has missing or damaged files without usable recovery data" => {
-            "no_recovery_data"
-        }
+        | "download has missing or damaged files without usable recovery data"
+        | "extracted PAR2 data is damaged and leaves files unchecked" => "no_recovery_data",
         "download has missing or damaged files or invalid filenames" => "invalid_download",
         "PAR2 repair needs more recovery data" => "insufficient_recovery",
         "PAR2 found damage outside its recoverable files"
