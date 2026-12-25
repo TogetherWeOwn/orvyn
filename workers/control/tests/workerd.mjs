@@ -26,7 +26,11 @@ if (shard === "all" || shard === "operations") {
   await assertArticleBatches(process.argv[2]);
   const { assertSocketMarker } = await import("./socket-marker.mjs");
   await assertSocketMarker(process.argv[2]);
+  const { assertStoppedPolicy } = await import("./stopped-policy.mjs");
+  await assertStoppedPolicy(process.argv[2]);
   await import("../../par2-repair/tests/analytics.mjs");
+  const { assertLeaseRollout } = await import("./lease-rollout.mjs");
+  await assertLeaseRollout(process.argv[2]);
 }
 if (shard === "all" || shard === "queue") {
   await import("./access-key-failures.mjs");
