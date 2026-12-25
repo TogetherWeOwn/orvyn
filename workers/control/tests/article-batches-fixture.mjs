@@ -37,8 +37,8 @@ class D1Database {
   async failing(event, method, statement, args) {
     const hostname = String(this.ctx.id);
     if (await (await tell(event, { hostname })).text() !== "fail") return statement[method](...args);
-    setTimeout(() => this.ctx.waitUntil(tell("failed", { hostname })), 0);
-    return this.inner.prepare("SELECT 1 FROM injected_failure")[method]();
+    const failed = () => setTimeout(() => this.ctx.waitUntil(tell("failed", { hostname })), 0);
+    return this.inner.prepare("SELECT 1 FROM injected_failure")[method]().finally(failed);
   }
 
   batch(statements) {
