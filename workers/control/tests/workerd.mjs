@@ -5924,6 +5924,10 @@ async function damagedStartSmoke(bucket, published) {
   const otherZeros = Buffer.from(film).fill(0, 4_200, 4_300);
   const inside = ["inside.txt", Buffer.from(Array.from({ length: 18_000 }, (_, i) => (i * 13 + 3) % 239))];
   const zip = ["inside.zip", storedZip([inside])];
+  const splitRar = await Promise.all(Array.from({ length: 7 }, (_, i) => read(fixture, `unpack/fixtures/split-${i}.rar`)));
+  const rarSet = (...extensions) => splitRar.map((volume, i) => post(volume, { name: `old.${extensions[i]}` }));
+  const rarOutput = ["old/payload.txt", Buffer.from("archive output archive output archive output\n".repeat(5))];
+  const sidecar = Buffer.from("independent sidecar");
   // Another file with the size and the first 16 KiB of the film. All bytes after that differ.
   const tail = Buffer.from(film.map((byte, offset) => offset < 16_384 ? byte : byte ^ 0xff));
   const lostTail = { sizes: [16_384, 1_808, 1_808], lost: 1 };
@@ -5968,6 +5972,10 @@ async function damagedStartSmoke(bucket, published) {
     ...[["damaged archive", 9_000], ["archive with a damaged end", 17_000]].map(([name, offset]) => [name,
       [post(changed(zip[1], offset), { name: scrambled }), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
       [["inside/inside.txt", inside[1]], [scrambled, changed(zip[1], offset)]], "3"]),
+    ["RAR volumes after r99", rarSet("rar", "r98", "r99", "s00", "s01", "s02", "s03"), [rarOutput], "3"],
+    // The set ends at `.r99`. These names look like volumes far behind it, but the files are no part of it.
+    ...["old.x64", "old.s+1"].map((name) => [`RAR set up to r99 and ${name}`,
+      [...rarSet("rar", "r94", "r95", "r96", "r97", "r98", "r99"), post(sidecar, { name })], [rarOutput, [name, sidecar]], "3"]),
     ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
     ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
