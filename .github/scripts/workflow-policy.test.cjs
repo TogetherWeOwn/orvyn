@@ -92,6 +92,22 @@ for (const { file, text } of workflows) {
   }
 }
 
+test("a push that changes only tests deploys nothing, and a manual run always deploys", () => {
+  const { text } = workflows.find(({ file }) => file === "deploy-production.yml");
+  assert.equal(
+    text.slice(text.indexOf("on:\n"), text.indexOf("\npermissions:")).trimEnd(),
+    `on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - crates/*/tests/**
+      - workers/*/tests/**
+      - .github/workflows/deploy-production.yml
+  workflow_dispatch:`,
+  );
+});
+
 test("every job that checks out code does not keep the token unless it pushes", () => {
   for (const { file, text } of workflows) {
     for (const [name, block] of Object.entries(jobs(text))) {

@@ -1,6 +1,6 @@
 # Release runbook
 
-How Orvyn ships. Every merge to `main` deploys production, with no approval step. The flow lives in `.github/workflows/deploy-production.yml`; version tags are in `release.yml`. Operator detail for the Workers is in [01 · Control Worker](./01_control-worker.md#deploys).
+How Orvyn ships. Every merge to `main` deploys production, with no approval step, unless it changes only `crates/*/tests/`, `workers/*/tests/` or the deploy workflow. The flow lives in `.github/workflows/deploy-production.yml`; version tags are in `release.yml`. Operator detail for the Workers is in [01 · Control Worker](./01_control-worker.md#deploys).
 
 ## What a merge does
 

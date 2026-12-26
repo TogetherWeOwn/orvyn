@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+    # A push that changes only these files deploys nothing: no build reads them. The last entry means that an edit to only
+    # this workflow waits for the next deploy or a manual run.
+    paths-ignore:
+      - crates/*/tests/**
+      - workers/*/tests/**
+      - .github/workflows/deploy-production.yml
   workflow_dispatch:
 
 permissions:
