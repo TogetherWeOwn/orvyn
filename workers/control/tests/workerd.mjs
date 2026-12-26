@@ -5936,21 +5936,20 @@ async function damagedStartSmoke(bucket, published) {
   const bundle = Buffer.concat([packed[1], par2Index([packed], 4_096, true)]);
   const mainAt = bundle.indexOf("PAR 2.0\0Main") - 48;
   const lostMain = { name: "bundle.7z", sizes: [mainAt, 92, bundle.length - mainAt - 92], lost: 1 };
-  const video = ["show.mkv", Buffer.from(film)];
-  video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
-
-  const [gzip, different] = [65, 66].map(byte => gzipSync(Buffer.alloc(20_000, byte), { level: 0 }));
+  const [gzip, different] = [65, 66].map((byte) => gzipSync(Buffer.alloc(20_000, byte), { level: 0 }));
   assert.equal(gzip.length, 20_023);
   assert.equal(crc32(gzip), crc32(different));
-  const gzipJob = body => [
+  const gzipJob = (body) => [
     post(gzip, { name: "backup.gz" }),
     post(par2Index([["backup.gz", gzip]]), { name: "backup.par2" }),
     post(body, { name: "other.gz", sizes: [4_096, 4_096, 11_831], lost: 1, whole: body }),
   ];
 
+  const zeroGap = ["zeros.bin", Buffer.from(film).fill(0, 16_384, 18_192)];
+  const video = ["show.mkv", Buffer.from(film)];
+  video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
+
   for (const [name, files, expected, pp] of [
-    ["different gzip with the same CRC32", gzipJob(different), null],
-    ["incomplete second post under another name", gzipJob(gzip), null],
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
       [...repaired, [copy, changed(film, 16_383)]]],
     ["first byte after the first 16 KiB", [post(changed(film, 16_384), { name: copy }), ...parity()],
@@ -5979,11 +5978,15 @@ async function damagedStartSmoke(bucket, published) {
     ...[["damaged archive", 9_000], ["archive with a damaged end", 17_000]].map(([name, offset]) => [name,
       [post(changed(zip[1], offset), { name: scrambled }), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
       [["inside/inside.txt", inside[1]], [scrambled, changed(zip[1], offset)]], "3"]),
-    ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
-    ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
-    ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
+    ["different gzip with the same CRC32", gzipJob(different), null],
+    ["incomplete second post under another name", gzipJob(gzip), null],
+    ["lost article staged as matching zeros", [post(film, lostTail),
+      post(par2Index([zeroGap]), { name: "zeros.par2" })], null],
+    ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], null],
+    ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], null],
+    ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], null],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
-      post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
+      post(par2Index([note], 8_192, true), { name: "note.par2" })], null],
     // Its first packet names the set, so the slices that arrived count.
     ["scrambled volume with a lost end", [post(changed(film, 18_000), { name: copy }), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], [...repaired, [copy, changed(film, 18_000)]]],
@@ -6006,9 +6009,9 @@ async function damagedStartSmoke(bucket, published) {
     // The other file is taken for the film and repaired. The film itself is incomplete.
     // The second set sees only the repaired film.
     ["look-alike with the same start", [post(tail, { name: scrambled }), post(film, { ...lostStart, whole: film }),
-      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], [...repaired, [scrambled, tail]]],
+      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], null],
     ["incomplete look-alike with the same start", [post(tail, { ...lostTail, whole: tail }), ...parity()], null],
-    // Without the poster's checksum, the film and the look-alikes cannot be told apart.
+    // Without a checksum the same ambiguity remains.
     ["lost first article without a checksum", [post(film, lostStart), ...parity()], null],
     // These two posts differ at byte 18,000 only. That byte is lost, so the same bytes arrive.
     ["lost later article without a checksum", [post(film, lostTail), ...parity()], null],
