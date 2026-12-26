@@ -1860,15 +1860,7 @@ impl Pipeline {
                     checked,
                 });
             }
-            stand_in::retire(
-                &self.env,
-                context,
-                &scopes,
-                &finished,
-                &mut files,
-                &mut unknown,
-            )
-            .await?;
+            stand_in::retire(&self.env, context, &finished, &mut files, &mut unknown).await?;
             if !deferred_groups.is_empty()
                 && (unknown != 0 || files.values().any(|part| !part.complete))
             {

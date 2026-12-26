@@ -65,33 +65,29 @@ pub(super) async fn lend(
 }
 
 /// Whether every byte that arrived for `partial` is also in `whole`. Lost articles leave zeros.
-async fn agrees(
-    context: &Phase<'_>,
-    scopes: &StagedScopes,
-    partial: &Artifact,
-    whole: &Artifact,
-) -> Result<bool> {
+async fn agrees(context: &Phase<'_>, partial: &Artifact, whole: &Artifact) -> Result<bool> {
     // Two ranges are in memory at once.
     const LENGTH: usize = MAX_RANGE_BYTES / 2;
     let bytes = partial.bytes;
     if !whole.complete || whole.bytes != bytes {
         return Ok(false);
     }
-    let partial = context.open_from(scopes, partial).await?;
-    let whole = context.open_from(scopes, whole).await?;
+    let partial = context.open(partial).await?;
+    let whole = context.open(whole).await?;
     for offset in (0..bytes).step_by(LENGTH) {
         if context.cancel.is_cancelled() {
             return Err(storage_error(nzb_storage::StorageError::Cancelled));
         }
         let length = (bytes - offset).min(LENGTH as u64) as usize;
-        let (arrived, expected) = futures_util::try_join!(
+        let (arrived, expected) = futures_util::future::join(
             context.store.read_range(partial.key(), offset, length),
             context.store.read_range(whole.key(), offset, length),
         )
-        .map_err(storage_error)?;
+        .await;
         if arrived
+            .map_err(storage_error)?
             .iter()
-            .zip(&expected)
+            .zip(&expected.map_err(storage_error)?)
             .any(|(arrived, expected)| *arrived != 0 && arrived != expected)
         {
             return Ok(false);
@@ -109,7 +105,6 @@ async fn agrees(
 pub(super) async fn retire(
     env: &Env,
     context: &Phase<'_>,
-    scopes: &StagedScopes,
     finished: &[(String, FileChecksum)],
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
@@ -141,7 +136,7 @@ pub(super) async fn retire(
         for (name, file) in finished {
             if !proven && file.matches(bytes, crc32) {
                 if let Some(whole) = files.get(name) {
-                    proven = agrees(context, scopes, &download, whole).await?;
+                    proven = agrees(context, &download, whole).await?;
                 }
             }
         }
