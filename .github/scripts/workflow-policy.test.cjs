@@ -104,6 +104,10 @@ test("a push that changes only tests deploys nothing, and a manual run always de
       - crates/*/tests/**
       - workers/*/tests/**
       - .github/workflows/deploy-production.yml
+      - .github/scripts/check-nightly-release.cjs
+      - .github/scripts/check-nightly-release.test.cjs
+      - .github/scripts/workflow-policy.test.cjs
+      - docs/operations/03_release.md
   workflow_dispatch:`,
   );
 });
