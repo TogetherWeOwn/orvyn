@@ -4,6 +4,17 @@ on:
   push:
     branches:
       - main
+    # A push that changes only these files deploys nothing: no build reads them.
+    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
+    # deploy or a manual run.
+    paths-ignore:
+      - crates/*/tests/**
+      - workers/*/tests/**
+      - .github/workflows/deploy-production.yml
+      - .github/scripts/check-nightly-release.cjs
+      - .github/scripts/check-nightly-release.test.cjs
+      - .github/scripts/workflow-policy.test.cjs
+      - docs/operations/03_release.md
   workflow_dispatch:
 
 permissions:
