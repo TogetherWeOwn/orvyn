@@ -384,15 +384,23 @@ pub fn fuzz_nntp(data: &[u8]) {
                 let _ = server_io.shutdown().await;
             };
             let client = async {
-                let creds = nntp::Credentials::new("user", "pass").ok();
                 let use_creds = data.first().is_some_and(|&b| b & 1 == 1);
-                if let Ok(mut c) = nntp::Client::connect(
-                    client_io,
-                    if use_creds { creds.as_ref() } else { None },
-                    limits,
-                )
-                .await
-                {
+                let creds = if use_creds && data.len() >= 3 {
+                    let user: String = data[1..]
+                        .iter()
+                        .take(8)
+                        .map(|&b| char::from(b'a' + (b % 26)))
+                        .collect();
+                    let secret: String = data[2..]
+                        .iter()
+                        .take(8)
+                        .map(|&b| char::from(b'a' + (b % 26)))
+                        .collect();
+                    nntp::Credentials::new(user, secret).ok()
+                } else {
+                    None
+                };
+                if let Ok(mut c) = nntp::Client::connect(client_io, creds.as_ref(), limits).await {
                     let reqs = [
                         nntp::Request::Stat("<a@test>"),
                         nntp::Request::Body("<b@test>"),
@@ -601,10 +609,11 @@ pub fn fuzz_par2(data: &[u8]) {
 }
 
 fn fuzz_par2_oracle(spec: &[u8]) {
+    const MAX_PAR2_BLOCKS: usize = 32_768;
     if spec.len() < 8 {
         return;
     }
-    let block_size = (usize::from(spec[0] % 32) + 1) * 4;
+    let mut block_size = (usize::from(spec[0] % 32) + 1) * 4;
     let file_count = usize::from(spec[1] % 3) + 1;
     let rec_count = usize::from(spec[2] % 6) + 1;
     let exp_base = u32::from(spec[3]);
@@ -628,6 +637,14 @@ fn fuzz_par2_oracle(spec: &[u8]) {
     }
     if files_owned.is_empty() {
         return;
+    }
+    while files_owned
+        .iter()
+        .map(|(_, d)| d.len().div_ceil(block_size))
+        .sum::<usize>()
+        > MAX_PAR2_BLOCKS
+    {
+        block_size = block_size.saturating_mul(2);
     }
     let file_refs: Vec<(&[u8], &[u8])> = files_owned
         .iter()
@@ -820,13 +837,6 @@ fn fuzz_archive_common(
     let max_read_bytes = total_input
         .saturating_mul(128)
         .clamp(4 * MIB as u64, 32 * MIB as u64);
-    let max_output_bytes = match expected_format {
-        // TAR is uncompressed: decoded output can never exceed the archive size.
-        Format::Tar => total_input,
-        // Cap streaming decompression per fuzz iteration at 4 MiB so legitimate high-ratio
-        // fixtures like history-128.rar (3.6 KiB -> 64 MiB) do not slow down fuzz throughput.
-        Format::Rar | Format::SevenZip | Format::Zip => 4 * MIB as u64,
-    };
 
     let store = FuzzStore::new(max_read_calls, max_read_bytes, 4 * MIB as u64);
     let cancel = CancellationToken::new();
@@ -908,17 +918,28 @@ fn fuzz_archive_common(
 
         // Stream decode into a zero-retention verifier sink so memory tracks decoder state
         // accurately while checking path safety, declared length, and output proportionality.
+        // Record the actual format detected by `decode_outputs` so the TAR uncompressed-size
+        // invariant only applies to TAR inputs and does not falsely fire on compressed ZIPs.
         let total_emitted = Cell::new(0u64);
         let output_exceeded = Cell::new(false);
+        let detected_format = Cell::new(None);
         let decode_res = if use_pool {
             decode_outputs(
                 &store,
                 &refs,
                 "out",
-                |_| password.map(str::to_owned),
+                |fmt| {
+                    detected_format.set(Some(fmt));
+                    password.map(str::to_owned)
+                },
                 &cancel,
                 Some(&pool),
                 async |key: &str, declared_size: u64, mut stream| {
+                    let max_output_bytes = if detected_format.get() == Some(Format::Tar) {
+                        total_input
+                    } else {
+                        4 * MIB as u64
+                    };
                     stream_verify_entry(
                         key,
                         declared_size,
@@ -936,10 +957,18 @@ fn fuzz_archive_common(
                 &store,
                 &refs,
                 "out",
-                |_| password.map(str::to_owned),
+                |fmt| {
+                    detected_format.set(Some(fmt));
+                    password.map(str::to_owned)
+                },
                 &cancel,
                 None::<&()>,
                 async |key: &str, declared_size: u64, mut stream| {
+                    let max_output_bytes = if detected_format.get() == Some(Format::Tar) {
+                        total_input
+                    } else {
+                        4 * MIB as u64
+                    };
                     stream_verify_entry(
                         key,
                         declared_size,
@@ -954,7 +983,7 @@ fn fuzz_archive_common(
             .await
         };
 
-        if expected_format == Format::Tar {
+        if detected_format.get() == Some(Format::Tar) {
             assert!(
                 !output_exceeded.get(),
                 "{target}: uncompressed TAR output exceeded archive size ({total_input} bytes)"

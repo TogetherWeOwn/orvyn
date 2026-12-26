@@ -44,3 +44,63 @@ jobs:
 
       - name: Replay saved corpus and regressions
         run: cargo test --manifest-path fuzz/Cargo.toml -p nzb-fuzz-harness --release --locked
+
+  regressions:
+    name: Parser regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+
+      - name: Run native unrar-rs regression tests
+        run: |
+          cargo test -p unrar-rs --lib --locked -- \
+            truncated_rar5_block_terminates_without_spinning \
+            extract_store_rejects_unpacked_size_above_u32_max \
+            --nocapture
+
+      - name: Run 32-bit WebAssembly unrar-rs regression tests
+        run: |
+          rustup target add wasm32-wasip1
+          runner="$RUNNER_TEMP/wasi-runner.cjs"
+          cat > "$runner" <<'JS'
+          const fs = require("node:fs");
+          const { WASI } = require("node:wasi");
+          const [wasmPath, ...args] = process.argv.slice(2);
+          const wasi = new WASI({ version: "preview1", args: [wasmPath, ...args], env: process.env });
+          const bytes = fs.readFileSync(wasmPath);
+          WebAssembly.compile(bytes)
+            .then((mod) => WebAssembly.instantiate(mod, wasi.getImportObject()))
+            .then((inst) => process.exit(wasi.start(inst)));
+          JS
+          CARGO_TARGET_WASM32_WASIP1_RUNNER="node $runner" \
+            cargo test -p unrar-rs --lib --target wasm32-wasip1 --locked -- \
+            truncated_rar5_block_terminates_without_spinning \
+            extract_store_rejects_unpacked_size_above_u32_max \
+            --nocapture --test-threads=1
+
+      - name: Run WebAssembly fuzz_regressions integration tests
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          rustup target add wasm32-unknown-unknown
+          version=$(sed -n '/^name = "wasm-bindgen"$/ { n; s/^version = "\(.*\)"$/\1/p; }' Cargo.lock)
+          archive="wasm-bindgen-${version}-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archive.tar.gz"
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$archive:$PATH"
+          cargo test -p nzb-par2 --test fuzz_regressions --target wasm32-unknown-unknown --locked
+          cargo test -p nzb-unpack --test fuzz_regressions --target wasm32-unknown-unknown --locked

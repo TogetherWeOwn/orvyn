@@ -161,12 +161,12 @@ pub fn repair_par2_packets(raw: &[u8]) -> Vec<u8> {
     let mut out = raw.to_vec();
     let mut packets: Vec<(usize, usize, [u8; 16])> = Vec::new();
     let mut pos = 0usize;
-    while pos + 64 <= out.len() && packets.len() < 64 {
+    while out.len().saturating_sub(pos) >= 64 && packets.len() < 64 {
         let Some(rel) = out[pos..].windows(8).position(|w| w == PAR2_MAGIC) else {
             break;
         };
         let start = pos + rel;
-        if start + 64 > out.len() {
+        if out.len().saturating_sub(start) < 64 {
             break;
         }
         let mut len_bytes = [0u8; 8];
@@ -290,7 +290,7 @@ pub fn repair_tar_checksums(raw: &[u8]) -> Vec<u8> {
     let mut out = raw.to_vec();
     let mut offset = 0usize;
     let mut blocks = 0usize;
-    while offset + 512 <= out.len() && blocks < 64 {
+    while out.len().saturating_sub(offset) >= 512 && blocks < 64 {
         let block = &mut out[offset..offset + 512];
         if block.iter().all(|&b| b == 0) {
             break;
@@ -424,7 +424,7 @@ pub fn repair_rar_crcs(raw: &[u8]) -> Vec<u8> {
     if out.starts_with(b"Rar!\x1a\x07\x01\x00") {
         let mut pos = 8usize;
         let mut blocks = 0usize;
-        while pos + 7 <= out.len() && blocks < 64 {
+        while out.len().saturating_sub(pos) >= 7 && blocks < 64 {
             let Some((hdr_size, vlen)) = read_rar5_vint(&out[pos + 4..]) else {
                 break;
             };
@@ -432,10 +432,12 @@ pub fn repair_rar_crcs(raw: &[u8]) -> Vec<u8> {
             let Ok(hdr_len) = usize::try_from(hdr_size) else {
                 break;
             };
-            if hdr_len == 0 || body_start.saturating_add(hdr_len) > out.len() {
+            let Some(hdr_end) = body_start.checked_add(hdr_len) else {
+                break;
+            };
+            if hdr_len == 0 || hdr_end > out.len() {
                 break;
             }
-            let hdr_end = body_start + hdr_len;
             let crc = crc32fast::hash(&out[pos + 4..hdr_end]);
             out[pos..pos + 4].copy_from_slice(&crc.to_le_bytes());
 
@@ -462,19 +464,25 @@ pub fn repair_rar_crcs(raw: &[u8]) -> Vec<u8> {
             } else {
                 0
             };
-            pos = hdr_end.saturating_add(data_size);
+            let Some(next) = hdr_end.checked_add(data_size) else {
+                break;
+            };
+            pos = next;
             blocks += 1;
         }
     } else if out.starts_with(b"Rar!\x1a\x07\x00") {
         let mut pos = 7usize;
         let mut blocks = 0usize;
-        while pos + 7 <= out.len() && blocks < 64 {
+        while out.len().saturating_sub(pos) >= 7 && blocks < 64 {
             let flags = u16::from_le_bytes([out[pos + 3], out[pos + 4]]);
             let size = u16::from_le_bytes([out[pos + 5], out[pos + 6]]) as usize;
-            if size < 7 || pos + size > out.len() {
+            let Some(hdr_end) = pos.checked_add(size) else {
+                break;
+            };
+            if size < 7 || hdr_end > out.len() {
                 break;
             }
-            let crc = crc32fast::hash(&out[pos + 2..pos + size]) as u16;
+            let crc = crc32fast::hash(&out[pos + 2..hdr_end]) as u16;
             out[pos..pos + 2].copy_from_slice(&crc.to_le_bytes());
             let add_size = if flags & 0x8000 != 0 && size >= 11 {
                 u32::from_le_bytes([out[pos + 7], out[pos + 8], out[pos + 9], out[pos + 10]])
@@ -482,7 +490,10 @@ pub fn repair_rar_crcs(raw: &[u8]) -> Vec<u8> {
             } else {
                 0
             };
-            pos = pos.saturating_add(size).saturating_add(add_size);
+            let Some(next) = hdr_end.checked_add(add_size) else {
+                break;
+            };
+            pos = next;
             blocks += 1;
         }
     }

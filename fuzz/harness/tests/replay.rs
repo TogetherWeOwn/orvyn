@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Mutex, time::Instant};
+use std::{path::PathBuf, process::Command, sync::Mutex, time::Instant};
 
 use nzb_fuzz_harness::{
     corpus, fuzz_nntp, fuzz_nzb, fuzz_par2, fuzz_pipeline, fuzz_rar, fuzz_sevenz, fuzz_tar,
@@ -81,4 +81,26 @@ fn replay_tar() {
 #[test]
 fn replay_pipeline() {
     replay_target("pipeline", fuzz_pipeline);
+}
+
+#[test]
+fn replay_cli_rejects_unknown_target_and_malformed_flags() {
+    let bin = env!("CARGO_BIN_EXE_replay");
+    for args in [
+        &["rra"][..],
+        &["--corpus"][..],
+        &["--unpack"][..],
+        &["--unknown", "nzb"][..],
+        &["nzb", "--corpus"][..],
+    ] {
+        let output = Command::new(bin)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run replay {args:?}: {e}"));
+        assert!(
+            !output.status.success(),
+            "replay {args:?} unexpectedly exited with {}",
+            output.status
+        );
+    }
 }
