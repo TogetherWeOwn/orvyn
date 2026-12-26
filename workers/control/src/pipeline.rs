@@ -1536,6 +1536,7 @@ impl Pipeline {
             let mut verified_groups = BTreeSet::new();
             let mut checked = Vec::new();
             let mut original_names = Vec::new();
+            let downloads = drop_copies(downloads);
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
                 &context.journal(),
@@ -1611,8 +1612,9 @@ impl Pipeline {
                     unknown += 1;
                     artifact.name = format!("unknown-{}", artifact.scope);
                 }
+                // Also when one of them is incomplete: what it lost can be the only difference.
                 if files.insert(artifact.name.clone(), artifact).is_some() {
-                    return Err(error("duplicate downloaded filename"));
+                    return Err(error("output filenames collide"));
                 }
             }
             let scope = format!("{}-repair", self.id);
@@ -2655,20 +2657,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
 
     let (files, verify_only, covered, retained) = if pp == 0 {
+        let files = drop_copies(std::mem::take(&mut state.artifacts));
         let mut names = BTreeSet::new();
-        if state.artifacts.iter().any(|file| {
+        if files.iter().any(|file| {
             !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
         }) {
             return Err(error(
                 "download has missing or damaged files or invalid filenames",
             ));
         }
-        (
-            std::mem::take(&mut state.artifacts),
-            false,
-            BTreeSet::new(),
-            Vec::new(),
-        )
+        (files, false, BTreeSet::new(), Vec::new())
     } else {
         let mut round = 0;
         let mut checked = Rc::new(Vec::new());
@@ -4001,6 +3999,21 @@ impl Archive {
         }
         landed
     }
+}
+
+/// Drops each whole download that repeats the name and the bytes of an earlier one. An NZB lists
+/// a file twice when it was posted twice.
+///
+/// The ETag is made from the MD5 of the staged bytes. A CRC-32 is not enough: gzip ends with the one
+/// of its data, so different gzip files that store data of the same size uncompressed share theirs.
+fn drop_copies(mut downloads: Vec<Artifact>) -> Vec<Artifact> {
+    let mut seen = BTreeSet::new();
+    downloads.retain(|file| {
+        file.crcs
+            .as_ref()
+            .is_none_or(|staged| seen.insert((file.name.clone(), file.bytes, staged.etag.clone())))
+    });
+    downloads
 }
 
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {

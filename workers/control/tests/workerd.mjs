@@ -5939,6 +5939,35 @@ async function damagedStartSmoke(bucket, published) {
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
+  // gzip ends with the checksum of its data, so these different files have one size and one CRC-32.
+  const dumps = [65, 66].map((byte) => gzipSync(Buffer.alloc(20_000, byte), { level: 0 }));
+  assert.deepEqual([dumps[0].length, crc32(dumps[0])], [dumps[1].length, crc32(dumps[1])]);
+  const lostMiddle = { sizes: [4_096, 4_096, dumps[1].length - 8_192], lost: 1, whole: dumps[1] };
+  const large = Buffer.alloc(16 * 1024 ** 2 + 9_000, film);
+  const largeSizes = Array.from({ length: 17 }, (_, i) => Math.min(1024 ** 2, large.length - i * 1024 ** 2));
+
+  // Nothing proves that an incomplete file is the whole one with its name, so no copy of it is dropped.
+  const dump = (which, options) => post(dumps[which], { ...options, name: "backup.gz" });
+  const dumpIndex = () => post(par2Index([["backup.gz", dumps[0]]]), { name: "backup.par2" });
+  const cutFilm = () => post(film, { ...lostTail, name: "film.bin", whole: film });
+  const named = (body) => post(body, { name: "film.bin" });
+  for (const [title, files, pp] of [
+    ["Two files with one name", [named(film), named(tail)], "1"],
+    ...["0", "1", "3"].flatMap((pp) => [[`Two dumps with one name ${pp}`, [dump(0), dump(1)], pp],
+      [`Two dumps with one name in reverse ${pp}`, [dump(1), dump(0)], pp]]),
+    ["Incomplete dump and another whole one", [dump(1, lostMiddle), dump(0), dumpIndex()], "1"],
+    ["Whole dump and another incomplete one", [dump(0), dump(1, lostMiddle), dumpIndex()], "1"],
+    ["Incomplete film before the whole one", [cutFilm(), named(film), ...parity()], "1"],
+    ["Whole film before the incomplete one", [named(film), cutFilm(), ...parity()], "1"],
+    ["Incomplete film and another whole one", [cutFilm(), named(other), ...parity()], "1"],
+  ]) {
+    const id = await addIndex(title, `<nzb><head></head>${files.join("")}</nzb>`, 0, { pp });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed", `${title}: a job that would lose a file must fail`);
+    assert.match(result.fail_message, /^(output filenames collide|download has missing or damaged files|Insufficient PAR2 recovery)/, title);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}/` })).objects, []);
+  }
+
   for (const [name, files, expected, pp] of [
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
       [...repaired, [copy, changed(film, 16_383)]]],
@@ -5976,6 +6005,12 @@ async function damagedStartSmoke(bucket, published) {
     // Its first packet names the set, so the slices that arrived count.
     ["scrambled volume with a lost end", [post(changed(film, 18_000), { name: copy }), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], [...repaired, [copy, changed(film, 18_000)]]],
+    ["file listed twice", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" }), post(lone, { name: "lone.bin" })],
+      [...repaired, ["lone.bin", lone]]],
+    ["file listed twice without processing", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" })], repaired, "0"],
+    ["file of two parts listed twice", [1, 2].map(() => post(large, { name: "large.bin", sizes: largeSizes })), [["large.bin", large]]],
+    ["archive and PAR2 listed twice", [post(zip[1], { name: zip[0] }), post(zip[1], { name: zip[0] }),
+      ...[1, 2].map(() => post(par2Index([zip]), { name: "zip.par2" }))], [["inside/inside.txt", inside[1]]], "3"],
     // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
     ["scrambled volume with a lost start", [post(film), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], null],
