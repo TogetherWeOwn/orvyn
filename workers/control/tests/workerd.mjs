@@ -5939,7 +5939,18 @@ async function damagedStartSmoke(bucket, published) {
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
+  const [gzip, different] = [65, 66].map(byte => gzipSync(Buffer.alloc(20_000, byte), { level: 0 }));
+  assert.equal(gzip.length, 20_023);
+  assert.equal(crc32(gzip), crc32(different));
+  const gzipJob = body => [
+    post(gzip, { name: "backup.gz" }),
+    post(par2Index([["backup.gz", gzip]]), { name: "backup.par2" }),
+    post(body, { name: "other.gz", sizes: [4_096, 4_096, 11_831], lost: 1, whole: body }),
+  ];
+
   for (const [name, files, expected, pp] of [
+    ["different gzip with the same CRC32", gzipJob(different), null],
+    ["incomplete second post under another name", gzipJob(gzip), null],
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
       [...repaired, [copy, changed(film, 16_383)]]],
     ["first byte after the first 16 KiB", [post(changed(film, 16_384), { name: copy }), ...parity()],
