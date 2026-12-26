@@ -3,9 +3,16 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaimState {
+    Waiting,
+    Granted,
+}
+
 pub struct Claim {
     count: Cell<usize>,
     alive_until: Rc<Cell<u64>>,
+    state: Cell<ClaimState>,
 }
 
 impl Claim {
@@ -35,6 +42,7 @@ impl Slots {
         let claim = Rc::new(Claim {
             count: Cell::new(count),
             alive_until,
+            state: Cell::new(ClaimState::Waiting),
         });
         self.claims.borrow_mut().push(claim.clone());
         claim
@@ -42,15 +50,34 @@ impl Slots {
 
     pub fn granted(&self, claim: &Rc<Claim>, now: u64) -> bool {
         let mut claims = self.claims.borrow_mut();
-        // The lane keeps the other reference until it is done.
         claims.retain(|other| Rc::strong_count(other) > 1);
-        let ahead: usize = claims
-            .iter()
-            .take_while(|other| !Rc::ptr_eq(other, claim))
-            .filter(|other| other.alive_until.get() > now)
-            .map(|other| other.count.get())
-            .sum();
-        ahead + claim.count.get() <= self.limit
+        if claim.alive_until.get() <= now {
+            return false;
+        }
+        let Some(position) = claims.iter().position(|other| Rc::ptr_eq(other, claim)) else {
+            return false;
+        };
+        if claim.state.get() == ClaimState::Granted {
+            return true;
+        }
+        let Some(mut remaining) = self.limit.checked_sub(claim.count.get()) else {
+            return false;
+        };
+        for (index, other) in claims.iter().enumerate() {
+            if index == position
+                || (index > position && other.state.get() != ClaimState::Granted)
+                || other.alive_until.get() <= now
+                || other.count.get() > self.limit
+            {
+                continue;
+            }
+            let Some(next) = remaining.checked_sub(other.count.get()) else {
+                return false;
+            };
+            remaining = next;
+        }
+        claim.state.set(ClaimState::Granted);
+        true
     }
 }
 
