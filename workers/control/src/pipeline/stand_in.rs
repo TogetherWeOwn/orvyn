@@ -72,7 +72,6 @@ pub(super) async fn retire(
     context: &Phase<'_>,
     finished: &[FileChecksum],
     files: &mut BTreeMap<String, Artifact>,
-    unknown: &mut usize,
 ) -> Result<()> {
     let incomplete: Vec<_> = files
         .values()
@@ -98,7 +97,6 @@ pub(super) async fn retire(
         if !crc32.is_some_and(|crc32| finished.iter().any(|file| file.matches(bytes, crc32))) {
             break;
         }
-        *unknown -= usize::from(name == format!("unknown-{scope}"));
         files.remove(&name);
     }
     Ok(())

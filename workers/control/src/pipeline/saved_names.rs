@@ -1,3 +1,34 @@
+use std::collections::BTreeSet;
+
+pub(super) fn fallback_name(
+    scope: &str,
+    preferred: &str,
+    reserved: &mut BTreeSet<String>,
+) -> String {
+    if reserved.insert(preferred.to_ascii_lowercase()) {
+        return preferred.to_owned();
+    }
+    let extension = preferred
+        .strip_prefix(scope.rsplit('-').next().unwrap_or("file"))
+        .unwrap_or("");
+    let mut candidate = format!("unknown-{scope}{extension}");
+    let mut suffix = 2;
+    while !reserved.insert(candidate.to_ascii_lowercase()) {
+        candidate = format!("unknown-{scope}-{suffix}{extension}");
+        suffix += 1;
+    }
+    candidate
+}
+
+#[test]
+fn fallback_skips_every_occupied_name() {
+    let mut reserved =
+        BTreeSet::from(["d0", "unknown-job-d0", "unknown-job-d0-2"].map(String::from));
+    let name = fallback_name("Job-d0", "d0", &mut reserved);
+    assert_eq!(name, "unknown-Job-d0-3");
+    assert!(reserved.contains("unknown-job-d0-3"));
+}
+
 pub(super) trait Staged {
     fn identity(&self) -> (&str, &str, u64);
 }

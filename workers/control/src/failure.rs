@@ -25,6 +25,9 @@ impl ProofFixture {
     }
 }
 
+pub const YENC_FILENAME_MISMATCH: &str = "Articles in the same file have different yEnc filenames";
+pub const YENC_SIZE_MISMATCH: &str = "Articles in the same file declare different yEnc sizes";
+
 /// Platform Workflow exceptions can be collected by Workers Logs. Only send
 /// fixed messages, with numeric substitutions where the shape is known.
 pub fn safe_failure(message: &str) -> String {
@@ -43,6 +46,8 @@ pub fn safe_failure(message: &str) -> String {
         | "Download has missing or damaged files and no PAR2 recovery data"
         | "download has missing or damaged files or invalid filenames"
         | "download has missing or damaged files without usable recovery data"
+        | YENC_FILENAME_MISMATCH
+        | YENC_SIZE_MISMATCH
         | "PAR2 found damage outside its recoverable files"
         | "extracted PAR2 found damage outside its recoverable files"
         | "No supplied archive password worked"
@@ -112,6 +117,7 @@ pub fn cause(message: &str) -> Option<&'static str> {
             "no_recovery_data"
         }
         "download has missing or damaged files or invalid filenames" => "invalid_download",
+        YENC_FILENAME_MISMATCH | YENC_SIZE_MISMATCH => "yenc_mismatch",
         "PAR2 repair needs more recovery data" => "insufficient_recovery",
         "PAR2 found damage outside its recoverable files"
         | "extracted PAR2 found damage outside its recoverable files" => "uncovered_damage",

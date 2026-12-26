@@ -12,6 +12,7 @@ use futures_util::{
     StreamExt, TryStreamExt,
 };
 use nzb_core::{
+    article_name::{ArticleName, SafeName},
     lane_slots::{Claim, Slots},
     observability::{self, Par2RecoveryDispatch},
 };
@@ -53,6 +54,7 @@ mod stand_in;
 mod stored;
 mod volumes;
 
+use saved_names::fallback_name;
 use staged_generation::StagedGeneration;
 use volumes::archive_volume;
 
@@ -1398,20 +1400,14 @@ impl Pipeline {
             journal.track(&key, None).await.map_err(storage_error)?;
         }
         let complete = cursor.meta.is_some() && !cursor.partial;
-        let name = cursor
-            .meta
-            .as_ref()
-            .map(|meta| meta.name.clone())
-            .unwrap_or_default();
-        let name = if name.is_empty() || !name.contains('.') {
-            output_name(
-                &name,
-                index.files().get(number).map(|file| file.subject.as_str()),
-            )
-            .to_owned()
-        } else {
-            name
-        };
+        let name = output_name(
+            cursor
+                .meta
+                .as_ref()
+                .map_or(&ArticleName::Empty, |meta| &meta.name),
+            index.files().get(number).map(|file| file.subject.as_str()),
+        )
+        .to_owned();
         context
             .db
             .file_committed(&self.id, context.file_id(number), &name, complete, progress)
@@ -1531,7 +1527,6 @@ impl Pipeline {
             let policy = settings.output;
             let mut files = BTreeMap::new();
             let mut parity = BTreeMap::<String, ParityGroup>::new();
-            let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut verified_groups = BTreeSet::new();
             let mut checked = Vec::new();
@@ -1599,7 +1594,7 @@ impl Pipeline {
                     if !recognized_filename(&artifact.name) {
                         if let Some(extension) = signature_extension(&prefix) {
                             let name = format!(
-                                "{}.{extension}",
+                                "\0{}.{extension}",
                                 artifact.scope.rsplit('-').next().unwrap_or("file")
                             );
                             let original = std::mem::replace(&mut artifact.name, name.clone());
@@ -1607,9 +1602,11 @@ impl Pipeline {
                         }
                     }
                 }
+                // PAR2 rejects NUL in file descriptions. Until all sets are
+                // processed only a content match may claim a generated name.
                 if artifact.name.is_empty() {
-                    unknown += 1;
-                    artifact.name = format!("unknown-{}", artifact.scope);
+                    let position = artifact.scope.rsplit('-').next().unwrap_or("file");
+                    artifact.name = format!("\0{position}");
                 }
                 if files.insert(artifact.name.clone(), artifact).is_some() {
                     return Err(error("duplicate downloaded filename"));
@@ -1651,16 +1648,9 @@ impl Pipeline {
                         std::str::from_utf8(&file.name).is_ok_and(|name| files.contains_key(name))
                     })
                     .collect();
-                let taken = match_parity_names(
-                    context,
-                    &scopes,
-                    &first_16k,
-                    &set,
-                    &covered,
-                    &mut files,
-                    &mut unknown,
-                )
-                .await?;
+                let taken =
+                    match_parity_names(context, &scopes, &first_16k, &set, &covered, &mut files)
+                        .await?;
                 covered.extend(
                     set.files()
                         .iter()
@@ -1829,8 +1819,6 @@ impl Pipeline {
             // a set that finds two candidates for one file takes none.
             for old in replaced {
                 if !files.contains_key(&old.name) {
-                    unknown +=
-                        usize::from(!old.complete && old.name == format!("unknown-{}", old.scope));
                     lenders.push((old.name.clone(), false));
                     files.insert(old.name.clone(), old);
                 }
@@ -1843,28 +1831,39 @@ impl Pipeline {
                     checked,
                 });
             }
-            stand_in::retire(&self.env, context, &finished, &mut files, &mut unknown).await?;
-            if !deferred_groups.is_empty()
-                && (unknown != 0 || files.values().any(|part| !part.complete))
-            {
+            stand_in::retire(&self.env, context, &finished, &mut files).await?;
+            let incomplete = files.values().any(|part| !part.complete);
+            if !deferred_groups.is_empty() && incomplete {
                 return Ok(Verified::NeedRecovery {
                     blocks: 1,
                     group: None,
                     checked,
                 });
             }
-            if unknown != 0
-                || files.is_empty()
-                || files.len() > MAX_FILES
-                || files.values().any(|part| !part.complete)
-            {
+            if files.is_empty() || files.len() > MAX_FILES || incomplete {
                 return failed::unrepairable(
                     "download has missing or damaged files without usable recovery data",
                     policy.retain_failed_output,
                 )
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
+            let mut copies = stand_in::copies(&lenders, &covered, &original_names, &mut files);
+            let mut reserved: BTreeSet<_> = files
+                .values()
+                .chain(&retained)
+                .chain(&copies)
+                .map(|file| file.name.to_ascii_lowercase())
+                .collect();
+            for file in files.values_mut().chain(&mut copies) {
+                if let Some(preferred) = file.name.strip_prefix('\0') {
+                    file.name = fallback_name(&file.scope, preferred, &mut reserved);
+                }
+            }
             if group == 0 {
+                let files = files
+                    .into_values()
+                    .map(|file| (file.name.clone(), file))
+                    .collect();
                 checks::verify_sfv(context, &files).await?;
                 Ok(Verified::Fallback {
                     unchecked_archives: files.into_values().chain(retained).collect(),
@@ -1872,9 +1871,6 @@ impl Pipeline {
                     retained: Vec::new(),
                 })
             } else {
-                // What lent its blocks is not the finished file, unless PAR2 found no damage in it.
-                // It is published as it came, but not unpacked: an archive with damage would fail.
-                let copies = stand_in::copies(&lenders, &covered, &original_names, &mut files);
                 let (verified, unchecked): (Vec<_>, Vec<_>) = files
                     .into_values()
                     .partition(|artifact| covered.contains(&artifact.name));
@@ -2656,19 +2652,28 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
 
     let (files, verify_only, covered, retained) = if pp == 0 {
         let mut names = BTreeSet::new();
-        if state.artifacts.iter().any(|file| {
-            !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
-        }) {
-            return Err(error(
-                "download has missing or damaged files or invalid filenames",
-            ));
+        let mut reserved = BTreeSet::new();
+        for file in &state.artifacts {
+            if !file.complete
+                || (!file.name.is_empty()
+                    && (!safe_name(&file.name) || !names.insert(file.name.as_str())))
+            {
+                return Err(error(
+                    "download has missing or damaged files or invalid filenames",
+                ));
+            }
+            if !file.name.is_empty() {
+                reserved.insert(file.name.to_ascii_lowercase());
+            }
         }
-        (
-            std::mem::take(&mut state.artifacts),
-            false,
-            BTreeSet::new(),
-            Vec::new(),
-        )
+        let mut files = std::mem::take(&mut state.artifacts);
+        for file in &mut files {
+            if file.name.is_empty() {
+                let position = file.scope.rsplit('-').next().unwrap_or("file");
+                file.name = fallback_name(&file.scope, position, &mut reserved);
+            }
+        }
+        (files, false, BTreeSet::new(), Vec::new())
     } else {
         let mut round = 0;
         let mut checked = Rc::new(Vec::new());
@@ -3921,11 +3926,7 @@ fn manifest_key(scope: &str) -> String {
 }
 
 fn safe_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 240
-        && !name.contains(['/', '\\', ':'])
-        && !name.chars().any(char::is_control)
-        && !matches!(name, "." | "..")
+    SafeName::is_safe(name)
 }
 
 fn recovery_volume(name: &str) -> Option<usize> {
@@ -3962,14 +3963,14 @@ fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {
         .or_else(|| parity_name(name))
 }
 
-fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
-    if name.is_empty() || !name.contains('.') {
-        subject
+fn output_name<'a>(name: &'a ArticleName, subject: Option<&'a str>) -> &'a str {
+    match name.filename_str() {
+        Some(name) if name.contains('.') => name,
+        Some(name) => subject
             .and_then(subject_filename)
-            .filter(|hint| name.is_empty() || recognized_filename(hint))
-            .unwrap_or(name)
-    } else {
-        name
+            .filter(|hint| recognized_filename(hint))
+            .unwrap_or(name),
+        None => subject.and_then(subject_filename).unwrap_or(""),
     }
 }
 
@@ -4079,7 +4080,6 @@ async fn match_parity_names(
     set: &RecoverySet<'_>,
     earlier: &BTreeSet<String>,
     files: &mut BTreeMap<String, Artifact>,
-    unknown: &mut usize,
 ) -> Result<Vec<(String, Artifact)>> {
     use md5::{Digest, Md5};
     use nzb_storage::RangeStore;
@@ -4148,9 +4148,6 @@ async fn match_parity_names(
                 continue;
             }
             let mut artifact = files.remove(old).expect("matched file exists");
-            if old == &format!("unknown-{}", artifact.scope) {
-                *unknown -= 1;
-            }
             taken.push((target.to_owned(), artifact.clone()));
             artifact.name = target.into();
             files.insert(artifact.name.clone(), artifact);

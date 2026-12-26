@@ -14,6 +14,8 @@ use futures_util::{
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
 use nzb_core::{
+    article_batch::Batch,
+    article_name::{ArticleName, FileMismatch},
     lane_slots::{Claim, Slots},
     observability, provider_shards as shards,
 };
@@ -158,30 +160,6 @@ impl ProviderCommand {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Batch {
-    job: String,
-    server: usize,
-    ids: Vec<String>,
-    #[serde(default)]
-    posted_at: u64,
-    #[serde(default)]
-    stat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    snapshot: Option<String>,
-    #[serde(default)]
-    return_counters: bool,
-    #[serde(default)]
-    lanes: u32,
-    /// The provider object that reads this part of a grouped batch; zero is the provider's
-    /// original object.
-    #[serde(default)]
-    shard: u8,
-    /// Objects that grouped batches are spread over.
-    #[serde(default)]
-    shards: u8,
-}
-
 /// What a lane object asks the provider's original object for: its connections, and
 /// optionally the failure its last batch met, which the original object records.
 #[derive(Serialize, Deserialize)]
@@ -216,18 +194,7 @@ impl From<&NntpError> for FailureKind {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct ArticleMeta {
-    pub name: String,
-    pub offset: u64,
-    pub size: u64,
-    pub bytes: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crc32: Option<u32>,
-    /// The checksum of the whole file, when the poster gave it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    file_crc32: Option<u32>,
-}
+pub use nzb_core::article_name::ArticleMeta;
 
 struct Article {
     meta: ArticleMeta,
@@ -1040,7 +1007,7 @@ impl ProviderConnections {
         }
         drop(promise);
         let mut outcome = combined.outcome();
-        if batch.stat || !snapshot.download.direct_decode {
+        if batch.send_raw(snapshot.download.direct_decode) {
             let mut response = self.send_batch(&combined, output, reservation)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
             if batch.stat {
@@ -1987,21 +1954,14 @@ impl BatchBody {
 
 fn decode(body: &[u8]) -> Option<Article> {
     let begin = yenc::begin(body)?;
-    let name = String::from_utf8_lossy(begin.filename()?).into_owned();
-    if name.len() > 240
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-        || matches!(name.as_str(), "." | "..")
-    {
-        return None;
-    }
+    let raw_name = begin.filename();
     let (decoded, info) = begin.decode_owned().ok()?;
     if info.file_size > (PART_SIZE as u64) * 10_000 {
         return None;
     }
     Some(Article {
         meta: ArticleMeta {
-            name,
+            name: ArticleName::from_yenc(raw_name),
             offset: info.offset,
             size: info.file_size,
             bytes: info.bytes_written,
@@ -2171,6 +2131,7 @@ async fn fetch_batch(
         stat: source.stat,
         snapshot: source.snapshot.clone(),
         return_counters: !source.stat,
+        opaque_names: true,
         lanes: source.share,
         shard,
         shards,
@@ -3000,10 +2961,14 @@ impl FileStream<'_> {
             };
             let meta = &article.meta;
             if let Some(first) = &self.cursor.meta {
-                if first.name != meta.name || first.size != meta.size {
-                    return Err(download_error(
-                        "yEnc filename or size changed within a file",
-                    ));
+                match first.same_file(meta) {
+                    Ok(()) => {}
+                    Err(FileMismatch::Filename) => {
+                        return Err(download_error(crate::failure::YENC_FILENAME_MISMATCH));
+                    }
+                    Err(FileMismatch::Size) => {
+                        return Err(download_error(crate::failure::YENC_SIZE_MISMATCH));
+                    }
                 }
             } else {
                 if meta.size > self.max_size {
@@ -3016,9 +2981,10 @@ impl FileStream<'_> {
                     file_crc32: None,
                     ..meta.clone()
                 });
-                if self.output.quick_verify_ignored(&meta.name)
-                    || crate::pipeline::parity_name(&meta.name).is_some()
-                {
+                if meta.filename().is_some_and(|name| {
+                    self.output.quick_verify_ignored(name)
+                        || crate::pipeline::parity_name(name).is_some()
+                }) {
                     self.hash = None;
                 }
             }
