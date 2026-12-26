@@ -1208,7 +1208,13 @@ fn local_datetime_to_system_time(
 ///
 /// `data` is the packed data, `unpacked_size` is the expected size.
 pub fn extract_store(data: &[u8], unpacked_size: u64) -> RarResult<Vec<u8>> {
-    let size = unpacked_size as usize;
+    let size = usize::try_from(unpacked_size).map_err(|_| RarError::CorruptArchive {
+        detail: format!(
+            "RAR4 stored data too short: have {} bytes, need {}",
+            data.len(),
+            unpacked_size
+        ),
+    })?;
     if data.len() < size {
         return Err(RarError::CorruptArchive {
             detail: format!(
@@ -1774,5 +1780,15 @@ mod tests {
         assert_eq!(at(2100, 3, 1, 0, 0, 0), Some(4_107_542_400));
         assert_eq!(at(2000, 12, 31, 23, 59, 58), Some(978_307_198));
         assert_eq!(at(1969, 12, 31, 23, 59, 59), None);
+    }
+
+    #[test]
+    fn extract_store_rejects_unpacked_size_above_u32_max() {
+        let err = extract_store(b"abc", 1u64 << 32)
+            .expect_err("stored size 2^32 must not truncate to 0 on 32-bit targets");
+        assert!(
+            matches!(err, RarError::CorruptArchive { .. }),
+            "expected CorruptArchive, got {err:?}"
+        );
     }
 }

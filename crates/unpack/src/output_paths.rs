@@ -1,3 +1,9 @@
+#![warn(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use crate::{validate_path, Error, Result};
 
 /// Map staged archive paths to destination paths, preserving each input index

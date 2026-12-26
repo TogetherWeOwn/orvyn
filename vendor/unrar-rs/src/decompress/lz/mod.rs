@@ -1161,7 +1161,13 @@ impl LzDecoder {
             // No trailing flush: the write border inside `decode_block` already
             // drives writes at RAR's ~UNPACK_MAX_WRITE cadence, and the final
             // flush below retires whatever is left.
+            let pos_before = reader.position();
             self.decode_block(&mut reader, self.decode_limit(), &mut output_size, writer)?;
+            if !reader.has_bits()
+                || (self.block_bits_remaining > 0 && reader.position() == pos_before)
+            {
+                break;
+            }
         }
 
         // Apply any remaining filters and flush.
@@ -1297,6 +1303,14 @@ impl LzDecoder {
                             &mut staged_base,
                             &mut staged_bit_offset,
                         )?;
+                        if consumed_bits == 0 && output_size < self.decode_limit() {
+                            if reached_eof {
+                                break;
+                            }
+                            return Err(RarError::CorruptArchive {
+                                detail: "RAR5 block decode made no progress".into(),
+                            });
+                        }
                         continue;
                     }
                     Err(error) if parallel::is_truncated_input_error(&error) && !reached_eof => {
@@ -1411,7 +1425,13 @@ impl LzDecoder {
             }
 
             // Writes happen at the write border inside `decode_block`.
+            let pos_before = reader.position();
             self.decode_block(&mut reader, self.decode_limit(), &mut output_size, writer)?;
+            if !reader.has_bits()
+                || (self.block_bits_remaining > 0 && reader.position() == pos_before)
+            {
+                break;
+            }
         }
 
         self.flush_filters_and_write(writer)?;
@@ -1463,9 +1483,10 @@ impl LzDecoder {
             }
 
             let prev_output = output_size;
+            let pos_before = reader.position();
             self.decode_block(
                 &mut reader,
-                unpacked_size,
+                self.decode_limit(),
                 &mut output_size,
                 erase(&mut current_writer),
             )?;
@@ -1491,6 +1512,11 @@ impl LzDecoder {
                 // `decode_block`. Volume switches above still flush first, so
                 // chunk attribution is unchanged.
                 chunk_bytes += decoded_this_round;
+            }
+            if !reader.has_bits()
+                || (self.block_bits_remaining > 0 && reader.position() == pos_before)
+            {
+                break;
             }
         }
 
@@ -1687,7 +1713,7 @@ impl LzDecoder {
                 let prev_output = output_size;
                 let decode_result = self.decode_block(
                     &mut reader,
-                    unpacked_size,
+                    self.decode_limit(),
                     &mut output_size,
                     erase(&mut current_writer),
                 );
@@ -1704,6 +1730,14 @@ impl LzDecoder {
                             &mut staged_base,
                             &mut staged_bit_offset,
                         )?;
+                        if consumed_bits == 0 && output_size < self.decode_limit() {
+                            if reached_eof {
+                                break;
+                            }
+                            return Err(RarError::CorruptArchive {
+                                detail: "RAR5 block decode made no progress".into(),
+                            });
+                        }
                         continue;
                     }
                     Err(error) if parallel::is_truncated_input_error(&error) && !reached_eof => {
@@ -1839,9 +1873,10 @@ impl LzDecoder {
             }
 
             let prev_output = output_size;
+            let pos_before = reader.position();
             self.decode_block(
                 &mut reader,
-                unpacked_size,
+                self.decode_limit(),
                 &mut output_size,
                 erase(&mut current_writer),
             )?;
@@ -1871,6 +1906,11 @@ impl LzDecoder {
                 // volume switch above keeps its flush so chunk attribution and
                 // the in-flight-block-finishes-first rule are unchanged.
                 chunk_bytes += decoded_this_round;
+            }
+            if !reader.has_bits()
+                || (self.block_bits_remaining > 0 && reader.position() == pos_before)
+            {
+                break;
             }
         }
 
@@ -3468,5 +3508,47 @@ mod tests {
             let result = decompress_lz(&[], 0, &info);
             assert!(result.is_ok(), "method {} failed", method_code);
         }
+    }
+
+    #[test]
+    fn truncated_rar5_block_terminates_without_spinning() {
+        // Valid RAR5 block header declaring 3,374 bytes (flags=0x8d, checksum=0xf4,
+        // size=0x0d2e) followed by valid Huffman tables and a truncated 69-byte body.
+        const TRUNCATED_BLOCK: &[u8] = &[
+            0x8d, 0xf4, 0x2e, 0x0d, 0x33, 0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00, 0x15,
+            0x00, 0x00, 0x00, 0x45, 0x54, 0xf1, 0x43, 0x4f, 0x24, 0x44, 0x35, 0x9e, 0x96, 0x8d,
+            0xa5, 0x9a, 0x96, 0x83, 0xbd, 0xff, 0x6b, 0x54, 0x03, 0x2b, 0xc6, 0xa0, 0x80, 0x4c,
+            0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x50, 0x4b,
+            0x05, 0x06, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e,
+        ];
+        let unpacked_size = 64 * 1024 * 1024u64;
+
+        let mut dec = LzDecoder::try_new(128 * 1024, 0).unwrap();
+        let mut out = Vec::new();
+        let _ = dec.decompress_to_writer(TRUNCATED_BLOCK, unpacked_size, &mut out);
+
+        let mut dec = LzDecoder::try_new(128 * 1024, 0).unwrap();
+        let mut out = Vec::new();
+        let _ = dec.decompress_reader_to_writer_single_thread(
+            TRUNCATED_BLOCK,
+            unpacked_size,
+            &mut out,
+            0,
+        );
+
+        let mut dec = LzDecoder::try_new(128 * 1024, 0).unwrap();
+        let _ = dec.decompress_to_writer_chunked(TRUNCATED_BLOCK, unpacked_size, 0, &[], |_| {
+            Ok(Vec::new())
+        });
+
+        let mut dec = LzDecoder::try_new(128 * 1024, 0).unwrap();
+        let transitions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _ = dec.decompress_reader_to_writer_chunked_single_thread(
+            TRUNCATED_BLOCK,
+            unpacked_size,
+            0,
+            transitions,
+            |_| Ok(Vec::new()),
+        );
     }
 }
