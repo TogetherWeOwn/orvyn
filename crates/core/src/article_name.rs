@@ -1,4 +1,4 @@
-use std::fmt;
+use std::fmt::{self, Write};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -48,7 +48,10 @@ impl fmt::Display for SafeName {
 pub enum ArticleName {
     Safe(SafeName),
     Empty,
-    Unsafe([u8; 32]),
+    Opaque {
+        wire: String,
+        display: Option<SafeName>,
+    },
 }
 
 impl ArticleName {
@@ -56,17 +59,43 @@ impl ArticleName {
         let Some(bytes) = raw.filter(|bytes| !bytes.is_empty()) else {
             return Self::Empty;
         };
-        let lossy = String::from_utf8_lossy(bytes);
-        match SafeName::parse(&lossy) {
-            Some(safe) => Self::Safe(safe),
-            None => Self::Unsafe(Sha256::digest(bytes).into()),
+        let text = String::from_utf8_lossy(bytes);
+        let display = SafeName::parse(&text);
+        if !text.contains(char::REPLACEMENT_CHARACTER) {
+            if let Some(name) = display {
+                return Self::Safe(name);
+            }
+            // Legacy decoders accepted padded dot names and whitespace.
+            // Keep their checkpoint bytes without exposing them as paths.
+            if text.len() <= SafeName::MAX_BYTES
+                && matches!(text.trim(), "" | "." | "..")
+                && !matches!(&*text, "." | "..")
+                && !text.chars().any(char::is_control)
+            {
+                return Self::Opaque {
+                    wire: text.into_owned(),
+                    display: None,
+                };
+            }
         }
+        // Old control compares only name. A colon cannot occur in a legacy
+        // decoded name and both versions reject it as an output path.
+        let mut wire = String::from(":sha256:");
+        for byte in Sha256::digest(bytes) {
+            write!(wire, "{byte:02x}").unwrap();
+        }
+        if let Some(name) = &display {
+            wire.push(':');
+            wire.push_str(name.as_str());
+        }
+        Self::Opaque { wire, display }
     }
 
     pub fn filename(&self) -> Option<&SafeName> {
         match self {
             Self::Safe(name) => Some(name),
-            Self::Empty | Self::Unsafe(_) => None,
+            Self::Empty => None,
+            Self::Opaque { display, .. } => display.as_ref(),
         }
     }
 
@@ -75,39 +104,39 @@ impl ArticleName {
     }
 
     pub fn same_file(&self, other: &Self) -> bool {
+        // Old articles lost the original bytes during UTF-8 conversion.
         self == other
+            && !matches!(self, Self::Safe(name) if name.as_str().contains(char::REPLACEMENT_CHARACTER))
     }
 
-    pub fn wire_name(&self) -> &str {
+    fn wire_name(&self) -> &str {
         match self {
             Self::Safe(name) => name.as_str(),
-            Self::Empty | Self::Unsafe(_) => "",
+            Self::Empty => "",
+            Self::Opaque { wire, .. } => wire,
         }
     }
 
-    pub fn wire_digest(&self) -> Option<&[u8; 32]> {
-        match self {
-            Self::Unsafe(digest) => Some(digest),
-            Self::Safe(_) | Self::Empty => None,
-        }
-    }
-
-    pub fn from_wire(name: String, digest: Option<&str>) -> Result<Self, &'static str> {
-        if let Some(hex) = digest {
-            if !name.is_empty() {
-                return Err("article metadata cannot carry both a filename and a digest");
+    fn from_wire(name: String) -> Result<Self, &'static str> {
+        if let Some(token) = name.strip_prefix(":sha256:") {
+            let mut fields = token.splitn(2, ':');
+            let hex = fields.next().unwrap();
+            if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("invalid article name digest");
             }
-            let digest = parse_digest(hex).ok_or("invalid article name digest")?;
-            return Ok(Self::Unsafe(digest));
+            let display = fields
+                .next()
+                .map(|s| SafeName::parse(s).ok_or("invalid article display name"))
+                .transpose()?;
+            return Ok(Self::Opaque {
+                wire: name,
+                display,
+            });
         }
-        if name.is_empty() {
-            return Ok(Self::Empty);
+        if let Some(safe) = SafeName::parse(&name) {
+            return Ok(Self::Safe(safe));
         }
-        if SafeName::is_safe(&name) {
-            Ok(Self::Safe(SafeName(name)))
-        } else {
-            Ok(Self::Unsafe(Sha256::digest(name.as_bytes()).into()))
-        }
+        Ok(Self::from_yenc(Some(name.as_bytes())))
     }
 }
 
@@ -117,14 +146,17 @@ pub enum FileMismatch {
     Size,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArticleMeta {
     pub name: ArticleName,
     pub offset: u64,
     pub size: u64,
     pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
     /// The checksum of the whole file, when the poster gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_crc32: Option<u32>,
 }
 
@@ -144,97 +176,15 @@ impl ArticleMeta {
     }
 }
 
-struct HexDigest<'a>(&'a [u8; 32]);
-
-impl Serialize for HexDigest<'_> {
+impl Serialize for ArticleName {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(64);
-        for &byte in self.0 {
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-        serializer.serialize_str(&out)
+        serializer.serialize_str(self.wire_name())
     }
 }
 
-#[derive(Serialize)]
-struct WireArticleMetaRef<'a> {
-    name: &'a str,
-    offset: u64,
-    size: u64,
-    bytes: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    crc32: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_crc32: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name_digest: Option<HexDigest<'a>>,
-}
-
-#[derive(Deserialize)]
-struct WireArticleMeta {
-    name: String,
-    offset: u64,
-    size: u64,
-    bytes: usize,
-    #[serde(default)]
-    crc32: Option<u32>,
-    #[serde(default)]
-    file_crc32: Option<u32>,
-    #[serde(default)]
-    name_digest: Option<String>,
-}
-
-impl Serialize for ArticleMeta {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        WireArticleMetaRef {
-            name: self.name.wire_name(),
-            offset: self.offset,
-            size: self.size,
-            bytes: self.bytes,
-            crc32: self.crc32,
-            file_crc32: self.file_crc32,
-            name_digest: self.name.wire_digest().map(HexDigest),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for ArticleMeta {
+impl<'de> Deserialize<'de> for ArticleName {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = WireArticleMeta::deserialize(deserializer)?;
-        let name = ArticleName::from_wire(wire.name, wire.name_digest.as_deref())
-            .map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            name,
-            offset: wire.offset,
-            size: wire.size,
-            bytes: wire.bytes,
-            crc32: wire.crc32,
-            file_crc32: wire.file_crc32,
-        })
-    }
-}
-
-fn parse_digest(hex: &str) -> Option<[u8; 32]> {
-    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
-    if !rest.is_empty() || pairs.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (slot, &[hi, lo]) in out.iter_mut().zip(pairs) {
-        *slot = (nibble(hi)? << 4) | nibble(lo)?;
-    }
-    Some(out)
-}
-
-fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+        Self::from_wire(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -331,8 +281,7 @@ mod tests {
             .collect();
         for (raw, name) in cases.iter().zip(&parsed) {
             assert_eq!(name.filename(), None, "{raw:?}");
-            assert_eq!(name.wire_name(), "");
-            assert!(name.wire_digest().is_some());
+            assert!(!name.wire_name().is_empty());
             assert!(name.same_file(&ArticleName::from_yenc(Some(raw))));
             assert!(!name.same_file(&ArticleName::Empty));
         }
@@ -352,9 +301,17 @@ mod tests {
         let safe = ArticleName::from_yenc(Some(b"film.bin"));
         assert_eq!(safe.filename_str(), Some("film.bin"));
         assert_eq!(safe.wire_name(), "film.bin");
-        assert_eq!(safe.wire_digest(), None);
 
         let latin1 = ArticleName::from_yenc(Some(b"Bl\xfcte.bin"));
+        let other = ArticleName::from_yenc(Some(b"Bl\xfdte.bin"));
+        assert!(!latin1.same_file(&other));
+        assert_ne!(latin1.wire_name(), other.wire_name());
+        assert_eq!(
+            ArticleName::from_wire(latin1.wire_name().into()).unwrap(),
+            latin1
+        );
+        let legacy = ArticleName::from_wire("Bl\u{fffd}te.bin".into()).unwrap();
+        assert!(!legacy.same_file(&legacy));
         assert_eq!(latin1.filename_str(), Some("Bl\u{fffd}te.bin"));
     }
 
@@ -376,8 +333,7 @@ mod tests {
         assert_eq!(unsafe_meta.filename(), None);
         let serialized = serde_json::to_string(&unsafe_meta).unwrap();
         assert!(!serialized.contains("../raw.txt"));
-        assert!(serialized.contains(r#""name":""#));
-        assert!(serialized.contains(r#""name_digest":""#));
+        assert!(!serialized.contains("name_digest"));
         let round_trip: ArticleMeta = serde_json::from_str(&serialized).unwrap();
         assert_eq!(round_trip, unsafe_meta);
         assert_eq!(serde_json::to_string(&round_trip).unwrap(), serialized);
