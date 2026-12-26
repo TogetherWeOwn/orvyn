@@ -1830,7 +1830,10 @@ impl Pipeline {
                             .iter()
                             .enumerate()
                             .filter(|(position, file)| kept(*position, &file.name))
-                            .filter_map(|(_, file)| file.checksum(set.block_size())),
+                            .filter_map(|(_, file)| {
+                                let name = std::str::from_utf8(&file.name).ok()?;
+                                Some((name.to_owned(), file.checksum(set.block_size())?))
+                            }),
                     );
                 }
                 lenders.extend(absent.into_iter().filter_map(|(position, lender)| {
@@ -1857,7 +1860,15 @@ impl Pipeline {
                     checked,
                 });
             }
-            stand_in::retire(&self.env, context, &finished, &mut files, &mut unknown).await?;
+            stand_in::retire(
+                &self.env,
+                context,
+                &scopes,
+                &finished,
+                &mut files,
+                &mut unknown,
+            )
+            .await?;
             if !deferred_groups.is_empty()
                 && (unknown != 0 || files.values().any(|part| !part.complete))
             {
@@ -4015,12 +4026,15 @@ impl Archive {
 
 /// Drops each whole download that repeats the name and the bytes of an earlier one. An NZB lists
 /// a file twice when it was posted twice.
+///
+/// The ETag is made from the MD5 of the staged bytes. A CRC-32 is not enough: gzip ends with the one
+/// of its data, so different gzip files that store data of the same size uncompressed share theirs.
 fn drop_copies(mut downloads: Vec<Artifact>) -> Vec<Artifact> {
     let mut seen = BTreeSet::new();
     downloads.retain(|file| {
         file.crcs
             .as_ref()
-            .is_none_or(|crcs| seen.insert((file.name.clone(), file.bytes, crcs.parts.clone())))
+            .is_none_or(|staged| seen.insert((file.name.clone(), file.bytes, staged.etag.clone())))
     });
     downloads
 }

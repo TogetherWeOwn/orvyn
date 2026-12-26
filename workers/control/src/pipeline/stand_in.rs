@@ -4,6 +4,7 @@
 //! One equal block is enough to borrow the blocks of a download, because the repaired file is
 //! checked. It does not prove that the download is that file, so nothing is dropped for it.
 use nzb_par2::FileChecksum;
+use nzb_storage::{RangeStore, MAX_RANGE_BYTES};
 
 use super::*;
 
@@ -63,14 +64,53 @@ pub(super) async fn lend(
     Ok(absent)
 }
 
-/// Drops the incomplete downloads whose poster gave them the checksum of a finished file.
+/// Whether every byte that arrived for `partial` is also in `whole`. Lost articles leave zeros.
+async fn agrees(
+    context: &Phase<'_>,
+    scopes: &StagedScopes,
+    partial: &Artifact,
+    whole: &Artifact,
+) -> Result<bool> {
+    // Two ranges are in memory at once.
+    const LENGTH: usize = MAX_RANGE_BYTES / 2;
+    let bytes = partial.bytes;
+    if !whole.complete || whole.bytes != bytes {
+        return Ok(false);
+    }
+    let partial = context.open_from(scopes, partial).await?;
+    let whole = context.open_from(scopes, whole).await?;
+    for offset in (0..bytes).step_by(LENGTH) {
+        if context.cancel.is_cancelled() {
+            return Err(storage_error(nzb_storage::StorageError::Cancelled));
+        }
+        let length = (bytes - offset).min(LENGTH as u64) as usize;
+        let (arrived, expected) = futures_util::try_join!(
+            context.store.read_range(partial.key(), offset, length),
+            context.store.read_range(whole.key(), offset, length),
+        )
+        .map_err(storage_error)?;
+        if arrived
+            .iter()
+            .zip(&expected)
+            .any(|(arrived, expected)| *arrived != 0 && arrived != expected)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Drops the incomplete downloads that agree with a finished file and whose poster gave them the
+/// checksum of that file.
 ///
 /// The lost part can hold anything, so the bytes that arrived prove nothing, even when all of them
-/// are in the finished file. Without the checksum the download stays, and it fails the job.
+/// are in the finished file. The checksum alone proves nothing either, see `drop_copies`. Without
+/// both the download stays, and it fails the job.
 pub(super) async fn retire(
     env: &Env,
     context: &Phase<'_>,
-    finished: &[FileChecksum],
+    scopes: &StagedScopes,
+    finished: &[(String, FileChecksum)],
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
 ) -> Result<()> {
@@ -84,22 +124,32 @@ pub(super) async fn retire(
     }
     let settings = context.settings()?;
     let (index, _) = context.index().await?;
-    for Artifact {
-        scope, name, bytes, ..
-    } in incomplete
-    {
-        let file = scope
+    for download in incomplete {
+        let bytes = download.bytes;
+        let file = download
+            .scope
             .rsplit_once("-d")
             .and_then(|(_, number)| index.files().get(number.parse::<usize>().ok()?));
-        let (Some(file), true) = (file, finished.iter().any(|file| file.length() == bytes)) else {
+        let same_length = finished.iter().any(|(_, file)| file.length() == bytes);
+        let (Some(file), true) = (file, same_length) else {
             break;
         };
-        let crc32 = download::file_crc32(env, context, file, &settings, bytes).await?;
-        if !crc32.is_some_and(|crc32| finished.iter().any(|file| file.matches(bytes, crc32))) {
+        let Some(crc32) = download::file_crc32(env, context, file, &settings, bytes).await? else {
+            break;
+        };
+        let mut proven = false;
+        for (name, file) in finished {
+            if !proven && file.matches(bytes, crc32) {
+                if let Some(whole) = files.get(name) {
+                    proven = agrees(context, scopes, &download, whole).await?;
+                }
+            }
+        }
+        if !proven {
             break;
         }
-        *unknown -= usize::from(name == format!("unknown-{scope}"));
-        files.remove(&name);
+        *unknown -= usize::from(download.name == format!("unknown-{}", download.scope));
+        files.remove(&download.name);
     }
     Ok(())
 }
