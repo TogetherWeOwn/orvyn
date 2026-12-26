@@ -6147,6 +6147,13 @@ async function damagedStartSmoke(bucket, published) {
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
   for (const [name, files, expected, pp] of [
+    ...["d0", "D0"].map((target) => {
+      const download = Buffer.alloc(3_000, 0x44);
+      const recovered = [target, Buffer.alloc(2_000, 0x43)];
+      return [`unrelated recovery named ${target}`, [post(download, { name: "" }),
+        post(par2Index([recovered], 4_096, true), { name: "unrelated.par2" })],
+      [recovered, ["unknown-job-d0", download]]];
+    }),
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
       [...repaired, [copy, changed(film, 16_383)]]],
     ["first byte after the first 16 KiB", [post(changed(film, 16_384), { name: copy }), ...parity()],

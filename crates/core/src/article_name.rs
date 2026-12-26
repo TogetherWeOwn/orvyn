@@ -242,6 +242,73 @@ fn nibble(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    // The deployed worker compares only name and size. Checkpoint checksums
+    // cover the JSON it emits after reading the other worker's receipt.
+    #[derive(Deserialize, Serialize)]
+    struct LegacyMeta {
+        name: String,
+        offset: u64,
+        size: u64,
+        bytes: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        crc32: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_crc32: Option<u32>,
+    }
+
+    fn part(raw: &str) -> ArticleMeta {
+        ArticleMeta {
+            name: ArticleName::from_yenc(Some(raw.as_bytes())),
+            offset: 0,
+            size: 20_000,
+            bytes: 10_000,
+            crc32: Some(123),
+            file_crc32: None,
+        }
+    }
+
+    #[test]
+    fn legacy_control_distinguishes_decoded_parts() {
+        let read = |raw| {
+            serde_json::from_slice::<LegacyMeta>(&serde_json::to_vec(&part(raw)).unwrap()).unwrap()
+        };
+        let first = read("sub/a");
+        for other in ["sub/b", "", "film.bin", "   ", " .. "] {
+            assert_ne!(first.name, read(other).name);
+        }
+    }
+
+    #[test]
+    fn rollback_preserves_checkpoint_bytes_and_resume_identity() {
+        for raw in ["sub/a", "   ", " .. ", "film.bin", ""] {
+            let first = part(raw);
+            let saved = serde_json::to_vec(&first).unwrap();
+            let legacy: LegacyMeta = serde_json::from_slice(&saved).unwrap();
+            let restored = serde_json::to_vec(&legacy).unwrap();
+            assert_eq!(saved, restored, "{raw:?}");
+            let resumed: ArticleMeta = serde_json::from_slice(&restored).unwrap();
+            assert_eq!(resumed.same_file(&first), Ok(()));
+        }
+    }
+
+    #[test]
+    fn upgrade_preserves_legacy_checkpoint_bytes_and_resume_identity() {
+        for raw in ["   ", " .. ", " . ", "film.bin", ""] {
+            let saved = serde_json::to_vec(&LegacyMeta {
+                name: raw.into(),
+                offset: 0,
+                size: 20_000,
+                bytes: 10_000,
+                crc32: Some(123),
+                file_crc32: None,
+            })
+            .unwrap();
+            let resumed: ArticleMeta = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(resumed.same_file(&part(raw)), Ok(()));
+            assert_eq!(serde_json::to_vec(&resumed).unwrap(), saved, "{raw:?}");
+        }
+    }
+
     #[test]
     fn unusable_yenc_names_yield_no_filename_and_keep_distinct_identities() {
         let long_a = format!("{}.bin", "a".repeat(241));
