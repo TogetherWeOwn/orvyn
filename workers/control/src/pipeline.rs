@@ -1788,7 +1788,7 @@ impl Pipeline {
                     // Even a verified object can have zeros where a different file lost an article.
                     (!old.name.eq_ignore_ascii_case(&target)
                         && (!old.complete || (&now.scope, &now.key) != (&old.scope, &old.key)))
-                    .then_some(old)
+                        .then_some(old)
                 }));
                 lenders.extend(absent.into_iter().filter_map(|(position, lender)| {
                     Some((lender?, verified.files()[position].complete))
