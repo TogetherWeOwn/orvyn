@@ -3196,30 +3196,6 @@ pub async fn probe_file(
     })
 }
 
-/// The checksum of the whole file, which some posters write on its last article.
-pub async fn file_crc32(
-    env: &Env,
-    context: &crate::pipeline::Phase<'_>,
-    file: &nzb_index::NzbFile,
-    settings: &config::Settings,
-    size: u64,
-) -> Result<Option<u32>> {
-    let Some(last) = file.segments().last() else {
-        return Ok(None);
-    };
-    let article = ArticleSource::new(env, context, settings, file.date, false)?
-        .fetch_bodies(std::slice::from_ref(last), 0)
-        .await
-        .map_err(|err| error(err.to_string()))?
-        .pop_front()
-        .flatten();
-    Ok(article
-        .filter(|Article { meta, body }| {
-            meta.size == size && meta.offset + body.len() as u64 == size
-        })
-        .and_then(|article| article.meta.file_crc32))
-}
-
 pub async fn missing_articles(
     context: &crate::pipeline::Phase<'_>,
     env: &Env,
