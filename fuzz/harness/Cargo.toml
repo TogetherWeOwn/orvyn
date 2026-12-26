@@ -1,0 +1,22 @@
+[package]
+name = "nzb-fuzz-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+crc32fast = "1"
+futures-executor = "0.3"
+futures-util = "0.3"
+md-5 = "0.11"
+nzb-index = { path = "../../crates/nzb" }
+nzb-par2 = { path = "../../crates/par2" }
+nzb-storage = { path = "../../crates/storage" }
+nzb-transport = { path = "../../crates/transport" }
+nzb-unpack = { path = "../../crates/unpack" }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "rt"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[lints]
+workspace = true
