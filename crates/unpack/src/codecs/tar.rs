@@ -1,3 +1,9 @@
+#![warn(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use std::io::{Read, Write};
 
 use crate::{bridge::Bridge, Error, Output, Result, MAX_ENTRIES};
@@ -102,7 +108,9 @@ pub(super) fn decode(mut reader: impl Read, bridge: &Bridge) -> Result<()> {
             number(&header[124..136]).map_err(|_| Error::Invalid("invalid TAR entry size"))?;
         match header[156] {
             kind @ (b'L' | b'x' | b'g') if size <= MAX_METADATA => {
-                let mut metadata = vec![0; size as usize];
+                let metadata_len =
+                    usize::try_from(size).map_err(|_| Error::Invalid("invalid TAR entry size"))?;
+                let mut metadata = vec![0; metadata_len];
                 reader.read_exact(&mut metadata)?;
                 if kind == b'L' {
                     next_path = Some(text(&metadata)?.to_owned());
@@ -141,7 +149,9 @@ pub(super) fn decode(mut reader: impl Read, bridge: &Bridge) -> Result<()> {
                 let mut output = Output::begin(bridge, path.to_owned(), size)?;
                 let mut remaining = size;
                 while remaining != 0 {
-                    let chunk = remaining.min(copy_buffer.len() as u64) as usize;
+                    let chunk = usize::try_from(remaining)
+                        .unwrap_or(copy_buffer.len())
+                        .min(copy_buffer.len());
                     reader.read_exact(&mut copy_buffer[..chunk])?;
                     output.write_all(&copy_buffer[..chunk])?;
                     remaining -= chunk as u64;
@@ -150,7 +160,8 @@ pub(super) fn decode(mut reader: impl Read, bridge: &Bridge) -> Result<()> {
             }
             _ => return Err(Error::Invalid("unsupported TAR entry type")),
         }
-        let padding = ((BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64) as usize;
+        let padding = usize::try_from((BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64)
+            .map_err(|_| Error::Invalid("invalid TAR entry size"))?;
         reader.read_exact(&mut header[..padding])?;
     }
     Err(Error::Invalid("too many TAR records"))
@@ -238,7 +249,7 @@ mod tests {
             loop {
                 match events.next().await.unwrap() {
                     Event::Read(0, offset, length, reply) => {
-                        let offset = offset as usize;
+                        let offset = usize::try_from(offset).unwrap();
                         ranges += 1;
                         reply
                             .send(Ok(archive[offset..offset + length].to_vec()))

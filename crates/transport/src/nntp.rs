@@ -1,3 +1,9 @@
+#![warn(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use std::io;
 
 use thiserror::Error;
@@ -712,7 +718,7 @@ mod tests {
         const BODY_BYTES: usize = 128 * 1024;
         let contents: Vec<_> = (0..MAX_PIPELINE)
             .map(|index| {
-                let mut line = [b'a' + index as u8; 128];
+                let mut line = [b'a' + u8::try_from(index).unwrap(); 128];
                 line[126..].copy_from_slice(b"\r\n");
                 line.repeat(BODY_BYTES / line.len())
             })
