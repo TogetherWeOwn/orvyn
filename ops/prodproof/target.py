@@ -50,9 +50,12 @@ class Target:
     def save_settings(self, edit):
         config, revision = self.settings()
         edit(config)
-        _, _, raw = self.raw("/api/settings", "PUT", config, headers={"X-Settings-Revision": revision})
+        _, headers, raw = self.raw("/api/settings", "PUT", config, headers={"X-Settings-Revision": revision})
         if json.loads(raw).get("status") is not True:
             raise RuntimeError(f"{self.name}: settings update was rejected")
+        updated = headers.get("X-Settings-Revision")
+        if not updated or updated == revision:
+            raise RuntimeError(f"{self.name}: settings revision did not change")
 
     def submit(self, name, nzb, pp=3, priority=0, proof_fixture=None):
         params = {"mode": "addfile", "name": name, "pp": pp, "priority": priority}
