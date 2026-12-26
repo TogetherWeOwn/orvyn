@@ -1470,9 +1470,7 @@ impl Pipeline {
                     }
                     group = Some(key);
                     parity.push(staged);
-                } else if !artifact.complete
-                    && !downloads.iter().any(|copy| copy.complete && copy.name == artifact.name)
-                {
+                } else if !artifact.complete {
                     damaged.insert(artifact.name.as_bytes(), staged);
                 }
             }
@@ -1614,20 +1612,10 @@ impl Pipeline {
                     unknown += 1;
                     artifact.name = format!("unknown-{}", artifact.scope);
                 }
-                let first: Option<&mut Artifact> = files.get_mut(&artifact.name);
-                if let Some(first) = first {
-                    if first.complete && artifact.complete {
-                        return Err(error("output filenames collide"));
-                    }
-                    // The whole copy keeps the name. The other one can hold another file, so it
-                    // still fails the job unless `stand_in::retire` proves what it is.
-                    if artifact.complete {
-                        std::mem::swap(first, &mut artifact);
-                    }
-                    unknown += 1;
-                    artifact.name = format!("unknown-{}", artifact.scope);
+                // Also when one of them is incomplete: what it lost can be the only difference.
+                if files.insert(artifact.name.clone(), artifact).is_some() {
+                    return Err(error("output filenames collide"));
                 }
-                files.insert(artifact.name.clone(), artifact);
             }
             let scope = format!("{}-repair", self.id);
             let journal = context.journal();
@@ -1830,10 +1818,7 @@ impl Pipeline {
                             .iter()
                             .enumerate()
                             .filter(|(position, file)| kept(*position, &file.name))
-                            .filter_map(|(_, file)| {
-                                let name = std::str::from_utf8(&file.name).ok()?;
-                                Some((name.to_owned(), file.checksum(set.block_size())?))
-                            }),
+                            .filter_map(|(_, file)| file.checksum(set.block_size())),
                     );
                 }
                 lenders.extend(absent.into_iter().filter_map(|(position, lender)| {
