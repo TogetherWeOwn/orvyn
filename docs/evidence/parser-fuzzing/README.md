@@ -123,6 +123,10 @@ Run the native, 32-bit `wasm32-wasip1`, and `wasm32-unknown-unknown` regression 
 ```bash
 cargo test -p unrar-rs --lib --locked -- truncated_rar5_block_terminates_without_spinning extract_store_rejects_unpacked_size_above_u32_max --nocapture
 rustup target add wasm32-unknown-unknown wasm32-wasip1
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/fuzz/wasi-runner.cjs" \
+	cargo test -p unrar-rs --lib --target wasm32-wasip1 --locked -- \
+	truncated_rar5_block_terminates_without_spinning extract_store_rejects_unpacked_size_above_u32_max \
+	--nocapture --test-threads=1
 RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 	cargo test -p nzb-par2 --test fuzz_regressions --target wasm32-unknown-unknown --locked
 RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \

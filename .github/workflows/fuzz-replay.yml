@@ -73,18 +73,7 @@ jobs:
       - name: Run 32-bit WebAssembly unrar-rs regression tests
         run: |
           rustup target add wasm32-wasip1
-          runner="$RUNNER_TEMP/wasi-runner.cjs"
-          cat > "$runner" <<'JS'
-          const fs = require("node:fs");
-          const { WASI } = require("node:wasi");
-          const [wasmPath, ...args] = process.argv.slice(2);
-          const wasi = new WASI({ version: "preview1", args: [wasmPath, ...args], env: process.env });
-          const bytes = fs.readFileSync(wasmPath);
-          WebAssembly.compile(bytes)
-            .then((mod) => WebAssembly.instantiate(mod, wasi.getImportObject()))
-            .then((inst) => process.exit(wasi.start(inst)));
-          JS
-          CARGO_TARGET_WASM32_WASIP1_RUNNER="node $runner" \
+          CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/fuzz/wasi-runner.cjs" \
             cargo test -p unrar-rs --lib --target wasm32-wasip1 --locked -- \
             truncated_rar5_block_terminates_without_spinning \
             extract_store_rejects_unpacked_size_above_u32_max \

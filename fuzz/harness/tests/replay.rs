@@ -1,9 +1,17 @@
-use std::{path::PathBuf, process::Command, sync::Mutex, time::Instant};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::Mutex,
+    time::Instant,
+};
 
 use nzb_fuzz_harness::{
     corpus, fuzz_nntp, fuzz_nzb, fuzz_par2, fuzz_pipeline, fuzz_rar, fuzz_sevenz, fuzz_tar,
     fuzz_yenc, fuzz_zip, CountingAlloc,
 };
+use zip::{write::SimpleFileOptions, ZipWriter};
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
@@ -103,4 +111,80 @@ fn replay_cli_rejects_unknown_target_and_malformed_flags() {
             output.status
         );
     }
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clear {}: {e}", dir.display()));
+    }
+    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", dir.display()));
+    dir
+}
+
+fn replay_with_corpus(corpus: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_replay"))
+        .arg("--corpus")
+        .arg(corpus)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run replay {args:?}: {e}"))
+}
+
+fn write_bundle(path: &Path, names: &[&str]) {
+    let file = File::create(path).unwrap_or_else(|e| panic!("create {}: {e}", path.display()));
+    let mut bundle = ZipWriter::new(file);
+    for name in names {
+        bundle
+            .start_file(*name, SimpleFileOptions::default())
+            .unwrap_or_else(|e| panic!("start {name}: {e}"));
+        bundle
+            .write_all(name.as_bytes())
+            .unwrap_or_else(|e| panic!("write {name}: {e}"));
+    }
+    bundle
+        .finish()
+        .unwrap_or_else(|e| panic!("finish {}: {e}", path.display()));
+}
+
+#[test]
+fn replay_cli_rejects_missing_corpus_dir() {
+    let dir = scratch_dir("missing-corpus");
+    let missing = dir.join("nope");
+    let dest = dir.join("out");
+    let dest = dest.to_string_lossy();
+    for args in [&["nzb"][..], &[][..], &["--unpack", &dest][..]] {
+        let output = replay_with_corpus(&missing, args);
+        assert!(
+            !output.status.success(),
+            "replay {args:?} accepted a missing corpus directory"
+        );
+    }
+}
+
+#[test]
+fn replay_cli_fails_when_saved_inputs_cannot_be_listed() {
+    let dir = scratch_dir("unlistable-corpus");
+    // The bundle alone replays fine, so only the unreadable loose inputs can fail the run.
+    write_bundle(&dir.join("nzb.zip"), &["seed"]);
+    assert!(replay_with_corpus(&dir, &["nzb"]).status.success());
+    fs::write(dir.join("nzb"), b"not a directory").unwrap_or_else(|e| panic!("write: {e}"));
+    assert!(!replay_with_corpus(&dir, &["nzb"]).status.success());
+}
+
+#[test]
+fn unpack_rejects_entries_that_share_a_file_name() {
+    let dir = scratch_dir("colliding-bundle");
+    let dest = dir.join("out");
+    let dest_arg = dest.to_string_lossy();
+    write_bundle(&dir.join("nzb.zip"), &["a/seed", "b/other"]);
+    assert!(replay_with_corpus(&dir, &["--unpack", &dest_arg])
+        .status
+        .success());
+    write_bundle(&dir.join("nzb.zip"), &["a/seed", "b/seed"]);
+    assert!(!replay_with_corpus(&dir, &["--unpack", &dest_arg])
+        .status
+        .success());
+    let kept = fs::read(dest.join("nzb/seed")).unwrap_or_else(|e| panic!("read seed: {e}"));
+    assert_eq!(kept, b"a/seed", "the second entry replaced the first");
 }

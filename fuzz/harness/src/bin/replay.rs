@@ -84,6 +84,9 @@ fn main() -> ExitCode {
                     return usage_error("missing value for --corpus");
                 }
                 corpus_root = PathBuf::from(dir);
+                if !corpus_root.is_dir() {
+                    return usage_error(&format!("--corpus is not a directory: {dir}"));
+                }
                 idx += 2;
             }
             "--unpack" => {
