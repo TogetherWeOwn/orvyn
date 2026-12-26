@@ -1,3 +1,4 @@
+pub mod article_batch;
 pub mod article_name;
 pub mod lane_slots;
 pub mod observability;

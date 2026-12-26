@@ -14,6 +14,7 @@ use futures_util::{
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
 use nzb_core::{
+    article_batch::Batch,
     article_name::{ArticleName, FileMismatch},
     lane_slots::{Claim, Slots},
     observability, provider_shards as shards,
@@ -33,10 +34,7 @@ use wasm_bindgen::prelude::*;
 use worker::{durable_object, DurableObject};
 use worker::{Delay, Env, Fetcher, Method, Request, Response, Result, State};
 
-mod batch;
 mod provider_gate;
-
-use batch::Batch;
 
 use crate::{
     bounded, config,
