@@ -33,7 +33,10 @@ use wasm_bindgen::prelude::*;
 use worker::{durable_object, DurableObject};
 use worker::{Delay, Env, Fetcher, Method, Request, Response, Result, State};
 
+mod batch;
 mod provider_gate;
+
+use batch::Batch;
 
 use crate::{
     bounded, config,
@@ -157,30 +160,6 @@ impl ProviderCommand {
             .iter()
             .find(|server| server.port == self.port && server.host_key() == self.host)
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Batch {
-    job: String,
-    server: usize,
-    ids: Vec<String>,
-    #[serde(default)]
-    posted_at: u64,
-    #[serde(default)]
-    stat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    snapshot: Option<String>,
-    #[serde(default)]
-    return_counters: bool,
-    #[serde(default)]
-    lanes: u32,
-    /// The provider object that reads this part of a grouped batch; zero is the provider's
-    /// original object.
-    #[serde(default)]
-    shard: u8,
-    /// Objects that grouped batches are spread over.
-    #[serde(default)]
-    shards: u8,
 }
 
 /// What a lane object asks the provider's original object for: its connections, and
@@ -1030,7 +1009,7 @@ impl ProviderConnections {
         }
         drop(promise);
         let mut outcome = combined.outcome();
-        if batch.stat || !snapshot.download.direct_decode {
+        if batch.send_raw(snapshot.download.direct_decode) {
             let mut response = self.send_batch(&combined, output, reservation)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
             if batch.stat {
@@ -2154,6 +2133,7 @@ async fn fetch_batch(
         stat: source.stat,
         snapshot: source.snapshot.clone(),
         return_counters: !source.stat,
+        opaque_names: true,
         lanes: source.share,
         shard,
         shards,

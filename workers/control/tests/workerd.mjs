@@ -529,7 +529,10 @@ async function articles(request) {
   if (new URL(request.url).pathname === "/provider") {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
-  const { ids, server, stat } = await request.json();
+  const { ids, server, stat, opaque_names } = await request.json();
+  if (!stat && ids.some((id) => id.startsWith("<latin1-direct-"))) {
+    assert.equal(opaque_names, true);
+  }
   if (ids.includes("<missing-preflight>")) preflightReferences.add(request.headers.get("x-request-id"));
   if (server === 1 && ids.includes("<policy-cooldown-0>")) {
     rejectedCooldownBatches += 1;
@@ -2078,6 +2081,25 @@ async function assertRawDecode(bucket, settings) {
   settings.download.direct_decode = true;
   await save();
   await assertRawBatch(bucket, 16);
+  const latin = Buffer.from("Blüte.bin", "latin1");
+  const token = `:sha256:${createHash("sha256").update(latin).digest("hex")}:${latin.toString()}`;
+  for (const pp of ["0", "1"]) {
+    for (const mode of ["download-raw", "latin1-direct"]) {
+      const article = `${mode}-latin1-${pp}`;
+      const title = `Latin1 ${mode} ${pp}`;
+      parts.set(`<${article}>`, [token, Buffer.from("ABC")]);
+      rawFrames.set(`<${article}>`, Buffer.from(
+        "=ybegin line=128 size=3 name=Blüte.bin\r\nklm\r\n=yend size=3 crc32=a3830348\r\n", "latin1",
+      ));
+      const id = await addIndex(title, `<nzb><file poster="fixture" date="1" subject='"film.bin" yEnc'>`
+        + `<groups><group>alt.test</group></groups><segments><segment bytes="3" number="1">${article}</segment></segments></file></nzb>`,
+      0, { pp });
+      const result = await finished(id);
+      assert.equal(result.status, "Completed", result.fail_message);
+      const object = await bucket.get(`tv/${title}-${id}/${latin.toString()}`);
+      assert.equal(await object.text(), "ABC");
+    }
+  }
   settings.download.direct_decode = false;
   await save();
   const faults = {};
