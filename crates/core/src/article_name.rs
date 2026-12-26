@@ -82,7 +82,7 @@ impl ArticleName {
         // decoded name and both versions reject it as an output path.
         let mut wire = String::from(":sha256:");
         for byte in Sha256::digest(bytes) {
-            write!(wire, "{byte:02x}").unwrap();
+            write!(wire, "{byte:02x}").expect("writing to a String cannot fail");
         }
         if let Some(name) = &display {
             wire.push(':');
@@ -120,7 +120,7 @@ impl ArticleName {
     fn from_wire(name: String) -> Result<Self, &'static str> {
         if let Some(token) = name.strip_prefix(":sha256:") {
             let mut fields = token.splitn(2, ':');
-            let hex = fields.next().unwrap();
+            let hex = fields.next().unwrap_or_default();
             if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err("invalid article name digest");
             }
