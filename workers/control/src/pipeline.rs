@@ -1577,7 +1577,7 @@ impl Pipeline {
                 .flatten()
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
-            let full = volumes::full_sets(downloads.iter().map(|artifact| artifact.name.as_str()));
+            let late = volumes::late_volumes(&mut downloads.iter().map(|file| file.name.as_str()));
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
                     continue;
@@ -1599,7 +1599,7 @@ impl Pipeline {
                     }
                     let lower = artifact.name.to_ascii_lowercase();
                     if parity_name(&lower).is_none()
-                        && volumes::volume_among(&lower, &full).is_none()
+                        && volumes::volume_among(&lower, &late).is_none()
                     {
                         if let Some(extension) = signature_extension(&prefix) {
                             let name = format!(

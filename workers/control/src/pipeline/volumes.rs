@@ -38,27 +38,41 @@ pub fn all_archive_or_parity(
         .all(|(index, volume)| volume || is_parity(index))
 }
 
-/// The old-style RAR sets that go up to `.r99`, by the lowercase name without the extension.
-pub fn full_sets<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
-    names
-        .into_iter()
-        .filter_map(|name| name.rsplit_once('.'))
-        .filter(|(_, extension)| extension.eq_ignore_ascii_case("r99"))
-        .map(|(base, _)| base.to_ascii_lowercase())
-        .collect()
+/// The old-style RAR volumes that follow the `.r99` of their set without a gap, `.s00` to `.y99`, by
+/// their lowercase names. The iterator is `dyn` to keep one copy of this in the Workers.
+pub fn late_volumes(names: &mut dyn Iterator<Item = &str>) -> BTreeSet<String> {
+    let mut present = BTreeSet::new();
+    for name in names {
+        present.insert(name.to_ascii_lowercase());
+    }
+    let mut late = BTreeSet::new();
+    for name in &present {
+        let Some(base) = name.strip_suffix(".r99") else {
+            continue;
+        };
+        for number in 0..700 {
+            let letter = char::from(b"stuvwxy"[number / 100]);
+            let next = format!("{base}.{letter}{:02}", number % 100);
+            if !present.contains(&next) {
+                break;
+            }
+            late.insert(next);
+        }
+    }
+    late
 }
 
-/// Like `archive_volume`, but knows that `.s00` to `.y99` follow the `.r99` of a full set.
-/// Without that set the extension proves nothing: `setup.x64` is a program.
+/// Like `archive_volume`, but also knows the volumes in `late`. The extension of any other file
+/// proves nothing: `setup.x64` is a program, also next to `setup.r99`.
 pub fn volume_among<'a>(
     name: &'a str,
-    full: &BTreeSet<String>,
+    late: &BTreeSet<String>,
 ) -> Option<(&'a str, &'static str, u32)> {
     archive_volume(name).or_else(|| {
-        let (base, extension) = name.rsplit_once('.')?;
-        if extension.len() != 3 || !full.contains(base) {
+        if !late.contains(name) {
             return None;
         }
+        let (base, extension) = name.rsplit_once('.')?;
         let (letter, number) = extension.split_at_checked(1)?;
         let hundreds = "rstuvwxy".find(letter)? as u32;
         Some((
@@ -74,12 +88,12 @@ pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
         .into_iter()
         .map(|file| (name(&file).to_ascii_lowercase(), file))
         .collect();
-    let full = full_sets(files.iter().map(|(lower, _)| lower.as_str()));
+    let late = late_volumes(&mut files.iter().map(|(lower, _)| lower.as_str()));
     let mut found = BTreeMap::<(String, &'static str), Vec<(u32, T)>>::new();
     let mut singles = Vec::new();
     let mut occupied = BTreeSet::new();
     for (lower, file) in files {
-        let Some((base, format, number)) = volume_among(&lower, &full) else {
+        let Some((base, format, number)) = volume_among(&lower, &late) else {
             occupied.insert(lower);
             singles.push(file);
             continue;

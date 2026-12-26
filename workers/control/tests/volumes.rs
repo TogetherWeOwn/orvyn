@@ -141,30 +141,43 @@ fn orders_volumes_across_case_and_naming_schemes() {
 
 #[test]
 fn old_rar_volumes_go_on_after_r99() {
-    let grouped = group(&[
-        "Film.t00",
-        "Film.s00",
-        "film.r99",
-        "Film.S99",
-        "film.rar",
+    let set = |count: usize| {
+        let volume = |n: usize| format!("Film.{}{:02}", char::from(b"rStuvwXy"[n / 100]), n % 100);
+        std::iter::once("film.rar".to_owned())
+            .chain((0..count).map(volume))
+            .collect::<Vec<_>>()
+    };
+    // None of these follows the last volume. `film.s+1` would be a number for `parse`.
+    let others = [
+        "film.s+1",
+        "film.t05",
         "film.x6",
+        "film.x64",
+        "film.x064",
         "film.é0",
         "other.s00",
         "setup.x64",
-    ]);
-    assert_eq!(
-        grouped.groups,
-        [(
-            "film".into(),
-            "rar",
-            vec!["film.rar", "film.r99", "Film.s00", "Film.S99", "Film.t00"]
-        )]
-    );
-    assert_eq!(
-        grouped.singles,
-        ["film.x6", "film.é0", "other.s00", "setup.x64"]
-    );
-    assert!(grouped.ambiguous.is_empty());
+    ];
+    for (count, others) in [
+        (99, &["film.s00"][..]),
+        (100, &others),
+        (100, &["film.s01"]),
+        (101, &others),
+        (201, &others),
+        (800, &["film.z00.txt", "film.é0"]),
+    ] {
+        let mut names = set(count);
+        names.reverse();
+        names.extend(others.iter().map(|&name| name.to_owned()));
+        let grouped = volumes::group(names, |name| name);
+        let [film] = grouped.groups.as_slice() else {
+            panic!("{count} volumes: {} groups", grouped.groups.len());
+        };
+        assert_eq!((film.prefix.as_str(), film.format), ("film", "rar"));
+        assert_eq!(film.volumes, set(count));
+        assert_eq!(grouped.singles, others);
+        assert!(grouped.ambiguous.is_empty());
+    }
 }
 
 #[test]
