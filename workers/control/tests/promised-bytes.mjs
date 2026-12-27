@@ -331,6 +331,11 @@ export async function promisedBytesSmoke(context) {
   check("consistent CRC and MD5", [extraFile(received, { sums: "--b" }),
     list("sums.md5", `${md5(received)} *extra.mkv\n`)], false, []);
 
+  check("independent checked CRC alone", [extraFile(extra, { sums: "--b", bare: [] })], true, []);
+  check("independent checked CRC first", [extraFile(extra, { sums: "b--", bare: [] })], true, []);
+  check("independent matching CRC alone", [extraFile(received, { sums: "--b", bare: [] })], false, []);
+  check("independent matching CRC first", [extraFile(received, { sums: "b--", bare: [] })], false, []);
+
   // Each case runs in one of the four modes: with articles that the lane decodes or that arrive decoded, and
   // with all volumes from the start or on demand. The digest of a download is known in two of them.
   // `PROMISED_BYTES=0,1` runs all cases in these modes.
