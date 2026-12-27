@@ -728,9 +728,19 @@ impl Pipeline {
         name: &str,
         action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
+        self.phase_with_hold(name, true, action).await
+    }
+
+    async fn phase_with_hold<T>(
+        &self,
+        name: &str,
+        can_hold: bool,
+        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let deadline = crate::meter::deadline();
         let meter = Rc::new(crate::meter::Meter::default());
-        let result = crate::meter::scope(meter.clone(), self.metered_phase(name, action)).await;
+        let result =
+            crate::meter::scope(meter.clone(), self.metered_phase(name, can_hold, action)).await;
         crate::receipts::record_step(&self.env, &self.id, name, &meter, deadline, result.is_err())
             .await;
         result
@@ -738,8 +748,13 @@ impl Pipeline {
 
     /// Waits a little while post-processing is paused. Returns `false` if the job is paused too, so
     /// that the step ends. This is not part of `metered_phase`, which is compiled for every phase.
-    async fn wait_for_post_processing(&self, db: &Db, job: &crate::db::Job) -> Result<bool> {
-        if !hold::standing(&self.env, db, &self.id).await?.goes_on {
+    async fn wait_for_post_processing(
+        &self,
+        db: &Db,
+        job: &crate::db::Job,
+        can_hold: bool,
+    ) -> Result<bool> {
+        if can_hold && !hold::standing(&self.env, db, &self.id).await?.goes_on {
             crate::meter::refuse();
             return Ok(false);
         }
@@ -758,6 +773,7 @@ impl Pipeline {
     async fn metered_phase<T>(
         &self,
         name: &str,
+        can_hold: bool,
         action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
         let db = Db::new(&self.env)?;
@@ -786,7 +802,7 @@ impl Pipeline {
             if !post_processing || !claimed.post_processing_paused {
                 break claimed;
             }
-            if !self.wait_for_post_processing(&db, active).await? {
+            if !self.wait_for_post_processing(&db, active, can_hold).await? {
                 return Ok(None);
             }
         };
@@ -806,7 +822,7 @@ impl Pipeline {
                 nzb_core::observability::note("post_processing_event_write_failed");
             }
         }
-        if name == "Publishing" && !db.begin_publication(&self.id).await? {
+        if name == "Publishing" && !db.begin_publication(&self.env, &self.id).await? {
             return Ok(None);
         }
         let context = Phase {

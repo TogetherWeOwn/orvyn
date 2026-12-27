@@ -85,6 +85,9 @@ struct SliceRequest {
     deadline: u64,
     #[serde(default)]
     overlap: bool,
+    // Older Workflow steps treat every non-200 response as a failed extraction.
+    #[serde(default)]
+    can_hold: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,6 +136,7 @@ pub(crate) async fn cleanup_rar5_dictionary(env: &Env, job: &str, key: &str) -> 
             index: 0,
             deadline: 0,
             overlap: false,
+            can_hold: false,
         };
         request_slice(env, request, "/extract-cleanup").await?;
     }
@@ -407,6 +411,7 @@ impl Pipeline {
             deadline: crate::meter::deadline()
                 .ok_or_else(|| error("missing RAR5 slice deadline"))?,
             overlap,
+            can_hold: true,
         };
         let mut response = request_slice(&self.env, request, "/extract-slice").await?;
         if overlap {
@@ -431,7 +436,11 @@ impl Pipeline {
             let Some(destination) = &catalog.destination else {
                 return Ok(None);
             };
-            if !context.db.begin_publication(context.id).await? {
+            if !context
+                .db
+                .begin_publication(context.env, context.id)
+                .await?
+            {
                 return Err(error("waiting for the job to resume RAR5 publication"));
             }
             let state: Checkpoint = context.read_checkpoint(&state_scope(scope)).await?;
@@ -530,8 +539,8 @@ async fn direct_output(
         )?
         .run()
         .await?;
-    if claim.meta()?.and_then(|meta| meta.changes).unwrap_or(0) == 0 {
-        crate::meter::refuse();
+    let claimed = claim.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0;
+    if !crate::hold::may_publish(context.env, context.db, claimed).await? {
         return Ok(None);
     }
     Ok(Some(DirectOutput {
@@ -626,7 +635,7 @@ pub(crate) async fn extract_rar5_slice(
     };
     let (done, refused) = crate::meter::deadline_scope(request.deadline, async {
         let done = pipeline
-            .phase("Extracting archives", async |context| {
+            .phase_with_hold("Extracting archives", request.can_hold, async |context| {
                 run_slice(context, state, &request.scope, request.index).await
             })
             .await;

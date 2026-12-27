@@ -830,7 +830,7 @@ impl Db {
         Ok(())
     }
 
-    pub async fn begin_publication(&self, id: &str) -> Result<bool> {
+    pub async fn begin_publication(&self, env: &Env, id: &str) -> Result<bool> {
         let result = self
             .sql(
                 &format!(
@@ -842,10 +842,7 @@ impl Db {
             .run()
             .await?;
         let begun = result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0;
-        if !begun {
-            crate::meter::refuse();
-        }
-        Ok(begun)
+        crate::hold::may_publish(env, self, begun).await
     }
 
     pub async fn clear_download_rate(&self, id: &str) -> Result<()> {

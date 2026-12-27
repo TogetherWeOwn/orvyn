@@ -55,6 +55,15 @@ pub(crate) async fn is_held(db: &Db, id: &str) -> Result<bool> {
     Ok(held == Some(1))
 }
 
+/// The schedule is sealed, so check it after the SQL claim and before writing output.
+pub(crate) async fn may_publish(env: &Env, db: &Db, claimed: bool) -> Result<bool> {
+    if claimed && !config::live_bandwidth(env, db).await?.paused {
+        return Ok(true);
+    }
+    crate::meter::refuse();
+    Ok(false)
+}
+
 pub(crate) struct Standing {
     pub goes_on: bool,
     held: bool,
