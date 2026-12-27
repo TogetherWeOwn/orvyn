@@ -1670,7 +1670,6 @@ impl Pipeline {
             let mut covered = BTreeSet::new();
             let mut lenders = Vec::new();
             let mut replaced = Vec::new();
-            let mut finished = Vec::new();
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
             for parity_group in parity.values() {
                 let volumes = parity_group.volumes.iter().collect::<Vec<_>>();
@@ -1849,32 +1848,11 @@ impl Pipeline {
                 // A name that differs in case only is the name of the file, not a scrambled one.
                 replaced.extend(taken.into_iter().filter_map(|(target, old)| {
                     let now = files.get(&target)?;
-                    ((&now.scope, &now.key) != (&old.scope, &old.key)
-                        && !old.name.eq_ignore_ascii_case(&target))
-                    .then_some(old)
+                    // Even a verified object can have zeros where a different file lost an article.
+                    (!old.name.eq_ignore_ascii_case(&target)
+                        && (!old.complete || (&now.scope, &now.key) != (&old.scope, &old.key)))
+                        .then_some(old)
                 }));
-                if files
-                    .values()
-                    .chain(&replaced)
-                    .any(|download| !download.complete)
-                {
-                    // Not a file whose repair replaced a download with the same name. That download
-                    // can be another file, and dropping one more would hide it.
-                    let kept = |position: usize, name: &[u8]| {
-                        !present[position]
-                            || std::str::from_utf8(name)
-                                .ok()
-                                .and_then(|name| files.get(name))
-                                .is_some_and(|artifact| artifact.scope != scope)
-                    };
-                    finished.extend(
-                        set.files()
-                            .iter()
-                            .enumerate()
-                            .filter(|(position, file)| kept(*position, &file.name))
-                            .filter_map(|(_, file)| file.checksum(set.block_size())),
-                    );
-                }
                 lenders.extend(absent.into_iter().filter_map(|(position, lender)| {
                     Some((lender?, verified.files()[position].complete))
                 }));
@@ -1899,7 +1877,8 @@ impl Pipeline {
                     checked,
                 });
             }
-            stand_in::retire(&self.env, context, &finished, &mut files, &mut unknown).await?;
+            // A whole-file CRC32 can match even when the lost article held different bytes.
+            // Leave incomplete downloads for recovery or fail the job.
             if !deferred_groups.is_empty()
                 && (unknown != 0 || files.values().any(|part| !part.complete))
             {
