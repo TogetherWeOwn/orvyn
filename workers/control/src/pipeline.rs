@@ -2412,7 +2412,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     if let Some(gate) = workflow.gate() {
         // Unpacking must not wait in its step for a file that the pause holds back.
         let ready = ready.clone();
-        gate.before_wait(move || ready.finish());
+        gate.before_wait(move || ready.interrupt());
     }
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
@@ -2566,7 +2566,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             .await;
             let unchanged = match &verified {
                 Ok(Some(verified)) => plan
-                    .ready_archive(&ready)
+                    .ready_archive(&ready, direct::Wait::AfterStep)
                     .await
                     .is_some_and(|archive| verified_preserves(verified, &archive)),
                 _ => false,
@@ -2646,7 +2646,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         .await
         .unwrap_or(rar5::Overlap::Abandoned);
         match extracted {
-            rar5::Overlap::Finished => (plan.ready_archive(&ready).await, true, None),
+            rar5::Overlap::Finished => (
+                plan.ready_archive(&ready, direct::Wait::AfterStep).await,
+                true,
+                None,
+            ),
             rar5::Overlap::Abandoned => (None, true, None),
             rar5::Overlap::Unsupported => (
                 None,
@@ -3018,15 +3022,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             stream_destination = static_names;
         }
     }
-    if early_incomplete
+    let withdraw = early_incomplete
         || !published.is_empty()
             && !(stream_destination
                 && published.iter().all(|early| {
                     archives
                         .iter()
                         .any(|archive| same_archive(archive, &early.archive))
-                }))
-    {
+                }));
+    if withdraw {
         if withdraw_early(&pipeline, workflow).await?.is_none() {
             return Ok(cancelled);
         }
@@ -3074,6 +3078,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             output = Some(path);
             completed.push(scope);
         }
+        // Withdrawal clears the entire destination, including any extraction cached before it.
+        let suffix = if withdraw { " after withdrawal" } else { "" };
         for (position, archive) in archives.into_iter().enumerate() {
             if (first_checked && position == 0)
                 || published
@@ -3085,7 +3091,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let scope = format!("{}-destination{position}", pipeline.id);
             let Some(path) = step_with_timeout(
                 workflow,
-                &format!("extract to destination {position}"),
+                &format!("extract to destination {position}{suffix}"),
                 "7 days",
                 {
                     let (pipeline, completed, scope) =

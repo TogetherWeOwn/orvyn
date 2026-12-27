@@ -216,7 +216,9 @@ impl Pipeline {
                             let catalog = catalog.as_mut().expect("RAR5 overlap catalog");
                             catalog.member = member;
                             if full {
-                                let Some(archive) = plan.ready_archive(files).await else {
+                                let Some(archive) =
+                                    plan.ready_archive(files, direct::Wait::InStep).await
+                                else {
                                     return Ok(false);
                                 };
                                 if let Some(destination) = &mut catalog.destination {
