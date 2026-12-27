@@ -42,7 +42,8 @@ pub struct SliceChecksum {
 #[derive(Debug, PartialEq, Eq)]
 pub struct File {
     pub id: Digest,
-    /// Original PAR2 filename bytes, without alignment padding.
+    /// PAR2 filename as UTF-8, without alignment padding. Older tools wrote other encodings,
+    /// so each invalid sequence is U+FFFD, as in the yEnc name of the same file.
     pub name: Vec<u8>,
     pub length: u64,
     pub md5: Digest,
@@ -550,7 +551,7 @@ impl Index {
         }
         let file = File {
             id,
-            name: name.to_vec(),
+            name: String::from_utf8_lossy(name).into_owned().into_bytes(),
             length: u64_at(body, 48),
             md5: array_at(body, 16),
             first_16k_md5: array_at(body, 32),

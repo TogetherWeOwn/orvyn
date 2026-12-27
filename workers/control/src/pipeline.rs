@@ -1651,7 +1651,7 @@ impl Pipeline {
                         std::str::from_utf8(&file.name).is_ok_and(|name| files.contains_key(name))
                     })
                     .collect();
-                let taken = match_parity_names(
+                let mut taken = match_parity_names(
                     context,
                     &scopes,
                     &first_16k,
@@ -1732,6 +1732,15 @@ impl Pipeline {
                     }
                 }
                 if !missing.is_empty() {
+                    // Two names that are not UTF-8 can read the same, so a whole download with the
+                    // name of a repaired file can be another file. It stays as well.
+                    taken.extend(missing.iter().filter_map(|&(position, _)| {
+                        let name = std::str::from_utf8(&set.files()[position].name).ok()?;
+                        let mut old = files.get(name)?.clone();
+                        old.name.clone_from(&old.scope);
+                        (present[position] && old.complete && name.contains('\u{fffd}'))
+                            .then(|| (name.to_owned(), old))
+                    }));
                     let plan = match verified.repair_plan(&context.store, &context.cancel).await {
                         Ok(plan) => plan,
                         Err(nzb_par2::Error::InsufficientRecovery { missing, available })
