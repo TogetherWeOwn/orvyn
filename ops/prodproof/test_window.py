@@ -8,6 +8,7 @@ from unittest.mock import patch
 import deployment
 import origin
 import proof
+import triage
 from test_prodproof import FakeLease, FakeWorld
 
 
@@ -90,6 +91,71 @@ class WindowTest(unittest.TestCase):
         with self.assertRaisesRegex(proof.ProofFailure, "did not open"):
             self.new_run().open_window()
         self.assertIsNone(self.world.tag)
+
+    def test_recovery_releases_a_delayed_open_on_an_operator_pause(self):
+        self.world.paused = 1
+        sql, delayed = self.world.sql, []
+
+        def delay_open(database, query, *params):
+            if query.startswith("UPDATE queue_control SET dispatch_tag = ?"):
+                delayed.append((database, query, *params))
+                self.world.elapsed += 60
+                raise TimeoutError("open")
+            return sql(database, query, *params)
+
+        self.world.sql = delay_open
+        receipt = self.new_run(["zip"]).execute()
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertFalse(any(action == "settings" for action, _ in self.world.calls))
+        sql(*delayed[0])
+        self.world.waiting.append(self.OUTSIDE)
+        self.world.dispatch()
+        receipt = self.new_run().recover()
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assert_window_closed(paused=1)
+
+    def test_an_operator_resume_survives_the_cleanup_wake(self):
+        self.world.paused = 1
+        mode = self.world.mode
+
+        def resume_before_wake(command, method="GET", **params):
+            if method == "POST" and self.world.waiting and self.world.tag is None:
+                mode("resume", "POST")
+            return mode(command, method, **params)
+
+        self.world.mode = resume_before_wake
+        receipt = self.new_run(["zip"]).execute()
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assert_window_closed()
+
+    def test_failed_clear_on_an_operator_pause_directs_triage_and_preflight_to_recover(self):
+        self.world.paused = 1
+        self.world.on_readback = lambda: setattr(self.world, "window_fault", "not applied")
+        receipt = self.new_run(["zip"]).execute()
+        self.assert_window_open(receipt)
+        self.assertIn("recover", triage.classify(receipt["failure"])["action"])
+        self.assertIn("recover", receipt["failure"]["reason"])
+        with self.assertRaises(proof.ProofFailure) as failure:
+            self.new_run().preflight()
+        self.assertIn(receipt["tag"], failure.exception.reason)
+        self.assertIn("recover", failure.exception.reason)
+
+    def test_lost_clear_response_is_confirmed_before_resume(self):
+        self.world.on_readback = lambda: setattr(self.world, "window_fault", "applied")
+        receipt = self.new_run(["zip"]).execute()
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assert_window_closed()
+
+    def test_recovery_wakes_held_force_work_after_an_operator_resume(self):
+        self.world.paused = 1
+        self.world.on_readback = lambda: setattr(self.world, "window_fault", "not applied")
+        self.assert_window_open(self.new_run(["zip"]).execute())
+        self.world.mode("resume", "POST")
+        self.assertFalse(self.world.started)
+        self.world.window_fault = None
+        receipt = self.new_run().recover()
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assert_window_closed()
 
     def test_preflight_needs_the_column_and_a_closed_window(self):
         for change, reason in (({"migrated": False}, "deploy migration 0033 first"),

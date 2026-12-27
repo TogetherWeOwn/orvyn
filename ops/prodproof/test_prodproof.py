@@ -712,6 +712,7 @@ class FakeWorld:
         self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
         self.outage, self.revision, self.in_flight = None, 1, None
         self.tag, self.migrated, self.window_fault, self.waiting, self.started = None, True, None, [], {}
+        self.elapsed = 0
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
                        "servers": [{"host": "real", "port": 563, "enabled": True}],
@@ -765,6 +766,7 @@ class FakeWorld:
     def queue_control(self, query, params):
         with closing(sqlite3.connect(":memory:")) as db:
             db.row_factory = sqlite3.Row
+            db.create_function("unixepoch", 0, lambda: int(time.time()) + self.elapsed)
             db.execute("CREATE TABLE queue_control (id INTEGER, paused INTEGER, pause_until INTEGER"
                        + (", dispatch_tag TEXT)" if self.migrated else ")"))
             db.execute("INSERT INTO queue_control (id, paused) VALUES (1, ?)", (self.paused,))
@@ -772,6 +774,7 @@ class FakeWorld:
                 db.execute("UPDATE queue_control SET dispatch_tag = ?", (self.tag,))
             fault = self.window_fault if query.startswith("UPDATE") else None
             if fault == "not applied":
+                self.elapsed += 60
                 raise ConnectionError("POST /query: TimeoutError")
             rows = [dict(row) for row in db.execute(query, params)]
             if self.migrated:
@@ -842,9 +845,10 @@ class FakeWorld:
     def mode(self, mode, method="GET", **params):
         self.calls.append((mode, params.get("name")))
         if mode == "queue" and params.get("name") is None:
-            return {"queue": {"slots": []}}
+            return {"queue": {"slots": self.waiting}}
         if mode in ("pause", "resume"):
             self.paused = int(mode == "pause")
+        if mode in ("pause", "resume", "rss_now"):
             self.dispatch()
         if mode == "history" and params.get("name") == "delete":
             job = self.jobs[params["value"]]

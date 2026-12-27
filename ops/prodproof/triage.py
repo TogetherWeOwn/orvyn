@@ -4,6 +4,8 @@ import re
 from cloud import request
 
 RULES = (
+    ("harness", "run recover for the affected proof before retrying", ("preflight", "restore"),
+     r"dispatch window.*run recover"),
     ("wait", "re-run when the other acceptance run finishes", ("lock",), r"another acceptance run"),
     ("wait", "re-run after the deploy job tags every Worker", ("preflight",), r"serves \["),
     ("wait", "re-run when the target is idle", ("preflight",), r"queue is not empty|still running|paused"),

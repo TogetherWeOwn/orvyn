@@ -24,6 +24,7 @@ JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_obje
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
+OPEN_TIMEOUT = 10
 JOB_NAME_CHARS = 80
 READBACK_STREAMS = 4
 
@@ -174,26 +175,50 @@ class Run:
         rows = self.cloud.sql(self.database, "SELECT paused, pause_until FROM queue_control WHERE id = 1")
         return rows[0] if rows else {"paused": 0, "pause_until": None}
 
-    def window_tag(self):
-        [row] = self.cloud.sql(self.database, "SELECT dispatch_tag FROM queue_control WHERE id = 1")
-        return row["dispatch_tag"]
+    def dispatch_window(self):
+        [row] = self.cloud.sql(self.database, """
+            SELECT dispatch_tag, paused, unixepoch() AS now FROM queue_control WHERE id = 1""")
+        return row
 
     def open_window(self):
         """Only jobs named after this run can start from here on, Force jobs included."""
-        self.journal(dispatch_tag=True)
-        # A request that lands late must not close a queue that has been resumed.
+        # Bound delivery of the request on the database clock. An installed tag never expires.
+        deadline = self.dispatch_window()["now"] + OPEN_TIMEOUT
+        self.journal(dispatch_tag=True, open_before=deadline)
         self.cloud.sql(self.database, """UPDATE queue_control SET dispatch_tag = ?
-            WHERE id = 1 AND dispatch_tag IS NULL AND paused = 1 AND pause_until IS NULL""", self.tag)
-        check(self.window_tag() == self.tag, "configure", "the dispatch window did not open")
+            WHERE id = 1 AND dispatch_tag IS NULL AND paused = 1 AND pause_until IS NULL
+            AND unixepoch() < ?""", self.tag, deadline)
+        check(self.dispatch_window()["dispatch_tag"] == self.tag, "configure", "the dispatch window did not open")
+        self.journal(open_before=None, window_start_ms=int(time.time() * 1000))
 
     def close_window(self):
-        self.cloud.sql(self.database, "UPDATE queue_control SET dispatch_tag = NULL WHERE id = 1 AND dispatch_tag = ?",
-                       self.tag)
-        if self.window_tag() == self.tag:
-            raise RuntimeError("the dispatch tag remains")
-        if not self.state.get("paused_by_run") and self.held():
-            self.target.mode("pause", "POST")  # Changes nothing, but wakes the coordinator for held Force jobs.
-        self.journal(dispatch_tag=False)
+        if deadline := self.state.get("open_before"):
+            # A missing tag is inconclusive while the opening request can still land.
+            def settled():
+                row = self.dispatch_window()
+                return row["dispatch_tag"] == self.tag or row["now"] >= deadline
+            check(wait(settled, OPEN_TIMEOUT + 1, interval=1), "restore", "dispatch request still pending")
+
+        failure = None
+        try:
+            self.cloud.sql(self.database, """UPDATE queue_control SET dispatch_tag = NULL
+                WHERE id = 1 AND dispatch_tag = ?""", self.tag)
+        except Exception as error:  # noqa: BLE001 - read back even if we lost the response
+            failure = error
+        row = self.dispatch_window()
+        if row["dispatch_tag"] == self.tag:
+            errors = self.receipt["cleanup_errors"]
+            prefix = "queue left paused because the " if row["paused"] else ""
+            errors.append(prefix + "dispatch window is still open; run recover")
+            if failure:
+                errors.append(redact(f"dispatch window: {type(failure).__name__}: {failure}"))
+            return
+        if failure and row["dispatch_tag"] is not None:
+            raise failure
+        if not self.state.get("paused_by_run"):
+            # PollFeeds wakes Control without writing the queue pause. Proof targets have no feeds.
+            self.target.mode("rss_now", "POST")
+        self.journal(dispatch_tag=False, open_before=None)
 
     def held(self):
         control = self.queue_control()
@@ -270,15 +295,15 @@ class Run:
         baseline, _ = self.target.settings()
         problems = self.unsafe(baseline)
         check(not problems, "preflight", "; ".join(problems))
+        check(self.cloud.sql(self.database, """SELECT 1 FROM sqlite_master WHERE type = 'table'
+            AND name = 'queue_control' AND instr(sql, 'dispatch_tag')"""), "preflight",
+              "the database has no queue_control.dispatch_tag; deploy migration 0033 first")
+        check((tag := self.dispatch_window()["dispatch_tag"]) is None, "preflight",
+              f"the dispatch window of {tag} is open; run recover for that run")
         self.idle("preflight")
         check(not self.target.json("/api/admin")["post_processing_paused"], "preflight",
               "post-processing is paused")
         check(self.queue_control()["pause_until"] is None, "preflight", "a timed queue pause is active")
-        check(self.cloud.sql(self.database, """SELECT 1 FROM sqlite_master WHERE type = 'table'
-            AND name = 'queue_control' AND instr(sql, 'dispatch_tag')"""), "preflight",
-              "the database has no queue_control.dispatch_tag; deploy migration 0033 first")
-        check((tag := self.window_tag()) is None, "preflight",
-              f"the dispatch window of {tag} is open; run recover for that run")
         self.journal(completed_path=baseline["completed_path"])
         self.step("preflight", serving=self.serving_before, destination="r2")
 
@@ -312,7 +337,6 @@ class Run:
             self.target.mode("pause", "POST")
             check(self.held(), "configure", "queue did not pause")
         self.open_window()
-        self.journal(window_start_ms=int(time.time() * 1000))
         self.idle("configure")
 
     def configure(self, endpoint):
@@ -561,13 +585,11 @@ class Run:
             if self.settings_unproven():
                 errors.append("dispatch window left open because settings were not restored; run recover")
             else:
-                attempt("dispatch window", self.close_window)
+                attempt("dispatch window cleanup failed; run recover", self.close_window)
         if self.state.get("paused_by_run"):
             if self.settings_unproven():
                 errors.append("queue left paused because settings were not restored; run recover")
-            elif self.state.get("dispatch_tag"):
-                errors.append("queue left paused because the dispatch window is still open; run recover")
-            else:
+            elif not self.state.get("dispatch_tag"):
                 def resume():
                     self.target.mode("resume", "POST")
                     if self.queue_control()["paused"]:
