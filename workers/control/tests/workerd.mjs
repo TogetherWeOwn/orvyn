@@ -7012,6 +7012,10 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const verdicts = {};
   const mismatches = [];
   for (const [label, members, expected, keep_parity = false] of [
+    ["same ID in damaged first header", [
+      other[0], ["set.par2", other[1][1]], alpha,
+      [recovery[0], changed(recovery[1], copy => other[1][1].copy(copy, 32, 32, 48))],
+    ], [alpha, beta, other[0]]],
     ["recovery volume lost its first packet", [alpha, index, [recovery[0], headless(recovery[1])]], [alpha, beta]],
     ["recovery volume has a wrong set ID", [alpha, index, [recovery[0], renamed(recovery[1])]], [alpha, beta]],
     ["index lost its first packet", [damaged, beta, [index[0], headless(index[1])], recovery], [alpha, beta]],
