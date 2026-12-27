@@ -374,10 +374,10 @@ impl Drop for OwnedSocket {
     }
 }
 
+/// Does not wait for `closed` when the close fails. That promise belongs to the request that
+/// opened the socket, and this can run outside any request, where waiting for it throws.
 async fn close_socket(socket: &mut Socket) {
-    if socket.close().await.is_err() {
-        let _ = socket.closed().await;
-    }
+    let _ = socket.close().await;
 }
 
 impl AsyncRead for OwnedSocket {
@@ -591,6 +591,29 @@ mod tests {
             written.map_err(|error| error.kind()),
             Err(io::ErrorKind::NotConnected)
         );
+    }
+
+    /// Outside a request, a close can fail, and workerd throws when a promise that a request
+    /// created is waited on. Such a throw ends the whole Wasm instance.
+    #[wasm_bindgen_test]
+    async fn dropped_socket_whose_close_fails_frees_its_connection() {
+        let raw: worker::worker_sys::Socket = js_sys::Function::new_no_args(
+            "return {
+                readable: new ReadableStream(), writable: new WritableStream(),
+                close: () => Promise.reject(new Error('outside a request')),
+                closed: { then() { throw new Error('outside a request'); } },
+            };",
+        )
+        .call0(&JsValue::NULL)
+        .unwrap()
+        .unchecked_into();
+        let limit = ConnectionLimit::new(NonZeroU16::MIN);
+        drop(OwnedSocket {
+            socket: Some((Socket::from(raw), limit.acquire().unwrap())),
+            reader: None,
+        });
+        Delay::from(Duration::from_millis(1)).await;
+        assert!(limit.acquire().is_ok());
     }
 
     #[wasm_bindgen_test]
