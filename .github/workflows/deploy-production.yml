@@ -4,6 +4,17 @@ on:
   push:
     branches:
       - main
+    # A push that changes only these files deploys nothing: no build reads them.
+    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
+    # deploy or a manual run.
+    paths-ignore:
+      - crates/*/tests/**
+      - workers/*/tests/**
+      - .github/workflows/deploy-production.yml
+      - .github/scripts/check-nightly-release.cjs
+      - .github/scripts/check-nightly-release.test.cjs
+      - .github/scripts/workflow-policy.test.cjs
+      - docs/operations/03_release.md
   workflow_dispatch:
 
 permissions:
@@ -18,7 +29,7 @@ jobs:
   deploy_production:
     name: Deploy production Workers
     if: github.repository == 'TogetherWeOwn/orvyn' && github.ref == 'refs/heads/main'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-agent-4[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: read
