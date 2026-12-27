@@ -187,7 +187,7 @@ impl Pipeline {
             if sets.len() > MAX_EXTRACTED_PARITY_SETS {
                 return Err(error("too many PAR2 volumes in extracted output"));
             }
-            let mut strays = lent.iter().collect::<Vec<_>>();
+            let mut strays = vec![true; lent.len()];
             let mut paths = BTreeMap::new();
             for name in files.keys() {
                 paths
@@ -202,6 +202,7 @@ impl Pipeline {
             let mut covered = BTreeSet::new();
             let mut checked_bytes = 0u64;
             for (group, ((directory, _), volumes)) in sets.iter().enumerate() {
+                let own = volumes.len();
                 let volumes = volumes
                     .iter()
                     .chain(
@@ -213,7 +214,26 @@ impl Pipeline {
                 let set = RecoverySet::read(&context.store, &volumes, &context.cancel)
                     .await
                     .map_err(|err| error(err.to_string()))?;
-                strays.retain(|(_, group)| !group.volumes.iter().any(|volume| set.holds(volume)));
+                for index in 0..own {
+                    if set.holds(index).is_none() {
+                        return Err(error("a PAR2 volume could not be read"));
+                    }
+                }
+                let mut index = own;
+                for (stray, (lender, group)) in strays.iter_mut().zip(&lent) {
+                    if lender != directory {
+                        continue;
+                    }
+                    for _ in &group.volumes {
+                        match set.holds(index) {
+                            Some(true) => *stray = false,
+                            Some(false) => {}
+                            // Another try can read it. Without it, nothing shows what the volume is.
+                            None => return Err(error("a PAR2 volume could not be read")),
+                        }
+                        index += 1;
+                    }
+                }
                 let mut inputs = BTreeMap::new();
                 let mut names = Vec::with_capacity(set.files().len());
                 for file in set.files() {
@@ -304,15 +324,19 @@ impl Pipeline {
             }
             // A volume that no set can use may describe the files that no set covers. One that
             // still names a set shows that a set was lost.
-            let unchecked = strays.iter().any(|(directory, group)| {
-                group.id.is_some()
-                    || !sets.keys().any(|(checked, _)| checked == directory)
-                    || files.keys().any(|name| {
-                        directory_of(name).eq_ignore_ascii_case(directory)
-                            && parity_name(name).is_none()
-                            && !covered.contains(&name.to_lowercase())
-                    })
-            });
+            let unchecked = strays
+                .iter()
+                .zip(&lent)
+                .any(|(&stray, (directory, group))| {
+                    stray
+                        && (group.id.is_some()
+                            || !sets.keys().any(|(checked, _)| checked == directory)
+                            || files.keys().any(|name| {
+                                directory_of(name).eq_ignore_ascii_case(directory)
+                                    && parity_name(name).is_none()
+                                    && !covered.contains(&name.to_lowercase())
+                            }))
+                });
             if unchecked {
                 return super::failed::unrepairable(
                     "extracted PAR2 data is damaged and leaves files unchecked",
