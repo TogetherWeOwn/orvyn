@@ -126,9 +126,9 @@ A build from before #329 can show a job as `Completed` with a damaged file. The 
 
 If you must go back, for example to get the dashboard or the API working, let the older build run no job at all:
 
-1. Do steps 1 to 5 of [Empty the queue](#empty-the-queue-before-a-version-change) on the newer build.
+1. Do steps 1 to 5 of [Empty the queue](#empty-the-queue-before-a-version-change) on the newer build. Also pause clients that import single files from the history field `storage`. Even with the queue empty, the older build returns the folder for a single file published in a numbered folder. The file stays in place. If those clients must keep working, fix forward.
 2. Roll back. The rule, the quota and the pauses stay. Until the newer build is back, do not remove them, do not resume or retry a job, do not add one, and do not turn a feed, the inbox or a scheduled action on.
-3. Deploy the newer build again. Then do steps 6 to 9 of the same procedure.
+3. Deploy the newer build again. Then do steps 6 to 9 of the same procedure. Before restarting those clients in step 8, check that `storage` for a single file published in a numbered folder again includes the filename.
 
 The database limits the damage if a job gets through, but it does not make the older build safe:
 
@@ -141,7 +141,7 @@ What happens to a job that the older build did run depends on whether history al
 - **Files that land late.** A write that the older build had already begun can finish after that. It can leave a file in the older build's folder, which has the same name without the number. That folder is never the job's `path`. **Delete history and files** on a `Completed` job removes the file too, if the database still lists it. It does not find a file that lands after the deletion, one of a job that has failed, or one that the older build wrote while it cleaned up the same job. Then delete that folder yourself.
 - **In history.** The job keeps the older build's result and files, and the newer build does not check them. [Check a job that an older build finished](#check-a-job-that-an-older-build-finished) if you need to trust them.
 
-The older build can also publish a job again in its own folder and leave the newer build's copy in the numbered folder. **Delete history and files** removes both. For single files that the newer build finished, the older build reports the folder in `storage` and not the file.
+The older build can also publish a job again in its own folder and leave the newer build's copy in the numbered folder. **Delete history and files** removes both.
 
 ### Check a job that an older build finished
 
