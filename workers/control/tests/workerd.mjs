@@ -6454,6 +6454,16 @@ async function damagedStartSmoke(bucket, published, fetched) {
   // gzip ends with the checksum of its data, so these different files have one size and one CRC-32.
   const dumps = [65, 66].map((byte) => gzipSync(Buffer.alloc(20_000, byte), { level: 0 }));
   assert.deepEqual([dumps[0].length, crc32(dumps[0])], [dumps[1].length, crc32(dumps[1])]);
+  const [gzip, different] = dumps;
+  assert.equal(gzip.length, 20_023);
+  assert.equal(crc32(gzip), crc32(different));
+  const gzipJob = (body) => [
+    post(gzip, { name: "backup.gz" }),
+    post(par2Index([["backup.gz", gzip]]), { name: "backup.par2" }),
+    post(body, { name: "other.gz", sizes: [4_096, 4_096, 11_831], lost: 1, whole: body }),
+  ];
+
+  const zeroTail = ["zeros.bin", Buffer.from(film).fill(0, 16_384, 18_192)];
   const lostMiddle = { sizes: [4_096, 4_096, dumps[1].length - 8_192], lost: 1, whole: dumps[1] };
   const duplicateBody = Buffer.alloc(16 * 1024 ** 2 + 9_000, film);
   const duplicateSizes = Array.from({ length: 17 }, (_, i) => Math.min(1024 ** 2, duplicateBody.length - i * 1024 ** 2));
@@ -6540,11 +6550,15 @@ async function damagedStartSmoke(bucket, published, fetched) {
     // The set ends at `.r99`. These names look like volumes far behind it, but the files are no part of it.
     ...["old.x64", "old.s+1"].map((name) => [`RAR set up to r99 and ${name}`,
       [...rarSet("rar", "r94", "r95", "r96", "r97", "r98", "r99"), post(sidecar, { name })], [rarOutput, [name, sidecar]], "3"]),
-    ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
-    ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
-    ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
+    ["different gzip with the same CRC32", gzipJob(different), null],
+    ["incomplete second post under another name", gzipJob(gzip), null],
+    ["lost article staged as matching zeros", [post(film, lostTail),
+      post(par2Index([zeroTail]), { name: "zeros.par2" })], null],
+    ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], null],
+    ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], null],
+    ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], null],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
-      post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
+      post(par2Index([note], 8_192, true), { name: "note.par2" })], null],
     // Every article has the checksum. Without it, any other file can have the lost bytes.
     ...[true, false].map((summed) => [`scrambled volume with a lost end${summed ? "" : " and no checksum"}`,
       [post(changed(film, 18_000), { name: copy }), parity()[0], post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1,
@@ -6587,9 +6601,9 @@ async function damagedStartSmoke(bucket, published, fetched) {
     // The other file is taken for the film and repaired. The film itself is incomplete.
     // The second set sees only the repaired film.
     ["look-alike with the same start", [post(tail, { name: scrambled }), post(film, { ...lostStart, whole: film }),
-      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], [...repaired, [scrambled, tail]]],
+      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], null],
     ["incomplete look-alike with the same start", [post(tail, { ...lostTail, whole: tail }), ...parity()], null],
-    // Without the poster's checksum, the film and the look-alikes cannot be told apart.
+    // Without a checksum the same ambiguity remains.
     ["lost first article without a checksum", [post(film, lostStart), ...parity()], null],
     // These two posts differ at byte 18,000 only. That byte is lost, so the same bytes arrive.
     ["lost later article without a checksum", [post(film, lostTail), ...parity()], null],
@@ -6664,21 +6678,21 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ["whole film and another film.bin with a checksum", [post(film, { name: "holiday.bin" }), extra("film.bin", inGap(1), 1, "bbbbb"), ...parity()], null],
     ["two damaged films", [extra("film.bin", film, 1), extra("FILM.BIN", film, 3), ...parity()], null],
     ["damaged film and a proven copy", [extra("film.bin", film, 1), extra("holiday.bin", film, 3, "wwwww"), ...parity()], null],
-    ["proven film and a proven copy", [extra("film.bin", film, 1, "wwwww"), extra("holiday.bin", film, 3, "wwwww"), ...parity()], repaired],
+    ["checksummed film and an incomplete copy", [extra("film.bin", film, 1, "wwwww"), extra("holiday.bin", film, 3, "wwwww"), ...parity()], null],
     // The checksum is the one of the film, but a byte that arrived is not.
     ...["holiday.bin", "FILM.BIN"].flatMap((name) => [[0, 4, "w----"], [16_383, 1, "w----"], [17_000, 0, "-w---"], [19_999, [1, 2], "----w"]]
       .map(([at, lost, marks]) => [`${name} with another byte ${at} and the checksum of the film`,
         [post(film), extra(name, changed(film, at), lost, marks), ...parity()], null])),
     ["copy of the film with two checksums", [post(film), extra("holiday.bin", film, 1, "w---o"), ...parity()], null],
     ...[[4, "w----"], [0, "-w---"], [[1, 3], "----w"]].map(([lost, marks]) => [`copy of the film without article ${lost}`,
-      [post(film, { name: "film.bin" }), extra("holiday.bin", film, lost, marks), ...parity()], repaired]),
+      [post(film, { name: "film.bin" }), extra("holiday.bin", film, lost, marks), ...parity()], null]),
     // A name in another case is another name, unless the file begins like the film.
     ["damaged FILM.BIN without its first article", [extra("FILM.BIN", film, 0), ...parity()], null],
     ["other FILM.BIN without its first article", [extra("FILM.BIN", changed(film, 18_000), 0), ...parity()], null],
     ["film with zeros in its gap", [zeroGap("film.bin"), zeroSet()], [zeroFilm]],
     ["film with zeros in its gap and another checksum", [zeroGap("film.bin", [0x12345678]), zeroSet()], null],
     ["other name with zeros in its gap", [zeroGap("holiday.bin"), zeroSet()], null],
-    ["other name with zeros in its gap and a checksum", [zeroGap("holiday.bin", [crc32(zeroFilm[1])]), zeroSet()], [zeroFilm]],
+    ["other name with zeros in its gap and a checksum", [zeroGap("holiday.bin", [crc32(zeroFilm[1])]), zeroSet()], null],
     ["zeros in the gap of an extra film", [zeroGap("film.bin"), post(zeroFilm[1], { name: "holiday.bin" }), zeroSet()], null],
     ["damaged film with a checksum", [post(film, { ...lostStart, name: "film.bin", whole: film }), ...parity()], repaired],
     ...neighbours.flatMap(({ file, set }, order) => {
@@ -6824,7 +6838,7 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ["volume", long, undefined, film, besideVolume],
     ["other data", foreign(long, longSizes, 17), undefined, null, besideVolume],
     ["volume with two checksums", long, 0x12345678, null, besideVolume],
-    ["copy", longFilm[1], undefined, longFilm[1], besideFilm],
+    ["copy", longFilm[1], undefined, null, besideFilm],
     ["other start", changed(longFilm[1], 100), undefined, null, besideFilm, longFilm[1]],
     ["other end", changed(longFilm[1], long.length - 100), undefined, null, besideFilm, longFilm[1]],
     ["copy with two checksums", longFilm[1], 0x12345678, null, besideFilm],
