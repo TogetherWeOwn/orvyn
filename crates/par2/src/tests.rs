@@ -350,6 +350,91 @@ fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
 }
 
 #[test]
+fn packets_inside_an_intact_recovery_slice_show_no_set() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "nested",
+        &cancel,
+        async |job| {
+            let inner = <[u8; 16]>::try_from(&PARITY[32..48]).unwrap();
+            let main = |block: u64| [block.to_le_bytes().as_slice(), &[0; 4]].concat();
+            let set = |main: &[u8]| -> [u8; 16] { <md5::Md5 as md5::Digest>::digest(main).into() };
+            // With one block, the recovery slice with exponent 0 is a copy of the file.
+            let main_a = main(PARITY.len() as u64);
+            let outer = set(&main_a);
+            let mut slice = Vec::new();
+            let body = [&[0; 4], PARITY].concat();
+            append_packet(&mut slice, &outer, b"PAR 2.0\0RecvSlic", &body);
+            let mut index = Vec::new();
+            append_packet(&mut index, &outer, b"PAR 2.0\0Main\0\0\0\0", &main_a);
+            let main_b = main(4);
+            let other = set(&main_b);
+            let mut after = Vec::new();
+            append_packet(&mut after, &other, b"PAR 2.0\0Main\0\0\0\0", &main_b);
+
+            let mut damaged = slice.clone();
+            damaged[16] ^= 1;
+            // A header whose length covers all that comes after it.
+            let covering = |rest: &[u8]| {
+                let mut header = slice[..64].to_vec();
+                header[8..16].copy_from_slice(&(64 + rest.len() as u64).to_le_bytes());
+                [&header, rest].concat()
+            };
+            let whole = [slice.as_slice(), &index, &after].concat();
+            let cases = [
+                ("intact", whole.clone(), vec![outer, other]),
+                (
+                    "index first",
+                    [index.as_slice(), &slice].concat(),
+                    vec![outer],
+                ),
+                (
+                    "twice",
+                    [whole.as_slice(), &whole].concat(),
+                    vec![outer, other],
+                ),
+                (
+                    "own packets after it",
+                    [slice.as_slice(), PARITY].concat(),
+                    vec![inner],
+                ),
+                (
+                    "wrong checksum",
+                    [damaged.as_slice(), &index, &after].concat(),
+                    vec![inner, outer, other],
+                ),
+                (
+                    "wrong length",
+                    covering(&[index.as_slice(), &after].concat()),
+                    vec![outer, other],
+                ),
+                (
+                    "wrong length before an intact slice",
+                    covering(&whole),
+                    vec![outer, other],
+                ),
+                // The scan hashes at most twice the volume. After that a slice hides nothing.
+                (
+                    "two wrong lengths",
+                    covering(&covering(&whole)),
+                    vec![inner, outer, other],
+                ),
+            ];
+            for (label, bytes, expected) in cases {
+                let volume = job.stage(label, stream::iter([Ok(bytes)])).await?;
+                let found = RecoverySet::find_sets(&storage, &volume, &cancel).await;
+                assert_eq!(found.unwrap(), BTreeSet::from_iter(expected), "{label}");
+            }
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
+#[test]
 fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();

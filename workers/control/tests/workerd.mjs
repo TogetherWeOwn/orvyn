@@ -6212,6 +6212,19 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
   const both = ["both.par2", Buffer.concat([own, par2Index([extra]), par2Index([extra], 4096, true)])];
   parts.set("<misplaced-both>", both);
   await check("two sets in one file", ["misplaced-a", "misplaced-both"], [["a.bin", sharedBytes], extra, both]);
+  // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
+  const inner = ["inner.txt", Buffer.from("a file inside the container")];
+  for (const [holds, recovery] of [["an index", false], ["an index and recovery", true]]) {
+    const members = [inner, ["inner.par2", par2Index([inner], 64, recovery)]];
+    for (const [name, unpacked] of [["disc.bin", false], ["disc.zip", true]]) {
+      const disc = [name, storedZip(members)];
+      parts.set("<one-block>", disc);
+      parts.set("<one-block-index>", ["disc.par2", par2Index([disc])]);
+      parts.set("<one-block-recovery>", ["disc.vol0+1.par2", par2Index([disc], 4096, true)]);
+      await check(`one block that holds ${holds}${unpacked ? ", unpacked" : ""}`, ["one-block", "one-block-index", "one-block-recovery"],
+        unpacked ? members.map(([path, body]) => [`disc/${path}`, body]) : [disc], unpacked ? { pp: "3" } : {});
+    }
+  }
   // Nothing can rebuild what it describes, but it names the missing file.
   const named = (described) => ["named.par2", withoutMain(headers.zeroed(par2Index(described)))];
   parts.set("<misplaced-named>", named([extra]));
@@ -7104,6 +7117,10 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const shared = [alpha, [recovery[0], headless(recovery[1])], other[0], ["set.par2", other[1][1]]];
   const note = ["note.txt", Buffer.from("a file that no PAR2 set describes")];
   const inside = (directory, files) => files.map(([name, body]) => [`${directory}/${name}`, body]);
+  const inner = ["inner.txt", Buffer.from("a file inside the container")];
+  const disc = ["disc.bin", storedZip([inner, ["inner.par2", par2Index([inner], 64)]])];
+  const [small, large] = [par2Index([other[0]]), par2Index([other[0]], 8192)];
+  const disagree = "two sets that name different files the same";
   const verdicts = {};
   const mismatches = [];
   for (const [label, members, expected, keep_parity = false] of [
@@ -7116,6 +7133,10 @@ async function extractedParitySmoke(bucket, staging, settings) {
     ["two sets in one volume", [other[0], alpha, ["both.par2", Buffer.concat([other[1][1], recovery[1]])]], [alpha, beta, other[0]]],
     ["two sets in one volume that lost its first packet",
       [other[0], alpha, ["both.par2", headless(Buffer.concat([other[1][1], other[1][1], recovery[1]]))]], [alpha, beta, other[0]]],
+    ["one block that holds an index", [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", par2Index([disc], 4096, true)]], [disc]],
+    ["two sets of one file in one volume", [other[0], ["a.par2", Buffer.concat([small, large])]], [other[0]]],
+    ["two sets of one file in two volumes", [other[0], ["a.par2", small], ["b.par2", large]], [other[0]]],
+    [disagree, [other[0], ["a.par2", Buffer.concat([small, par2Index([["a.bin", note[1]]])])]], null],
     ["no Main packet beside checked files", [...other, [recovery[0], withoutMain(headless(recovery[1]))]], null],
     ["no Main packet beside its index", [alpha, index, [recovery[0], withoutMain(headless(recovery[1]))]], [alpha, beta]],
     ["recovery volume lost its first packet", [alpha, index, [recovery[0], headless(recovery[1])]], [alpha, beta]],
@@ -7152,7 +7173,7 @@ async function extractedParitySmoke(bucket, staging, settings) {
         assert.ok(stagedChangeReads.get(id)?.some(attempt => attempt.changed));
         stagedChangeReads.delete(id);
         assert.equal(result.fail_message, "staged object changed after it was written");
-      } else if (!expected) {
+      } else if (!expected && label !== disagree) {
         assert.match(result.fail_message, /extracted PAR2 data is damaged and leaves files unchecked/);
       }
       assert.deepEqual(actual, files(expected ?? []));
