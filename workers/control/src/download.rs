@@ -2349,7 +2349,9 @@ struct BatchResult {
     blocked: bool,
     unavailable: bool,
     untested: bool,
-    quota: bool,
+    /// The provider's live settings kept it from reading: its quota is used up, it is switched
+    /// off, or it does not keep articles this old.
+    refused: bool,
 }
 
 struct LaneProvider {
@@ -2396,7 +2398,7 @@ impl LaneProvider {
                 blocked: true,
                 unavailable: false,
                 untested: false,
-                quota: false,
+                refused: false,
             });
         }
         let client = self
@@ -2465,7 +2467,7 @@ impl LaneProvider {
             blocked: envelope.batch.blocked,
             unavailable: envelope.batch.unavailable,
             untested: envelope.batch.blocked && envelope.batch.unavailable,
-            quota: false,
+            refused: false,
         })
     }
 }
@@ -2539,7 +2541,7 @@ async fn fetch_batch(
             blocked: true,
             unavailable: false,
             untested: false,
-            quota: false,
+            refused: true,
         });
     }
     if matches!(result.status_code(), 409 | 423 | 503) {
@@ -2549,7 +2551,7 @@ async fn fetch_batch(
             blocked: result.status_code() != 409,
             unavailable: result.status_code() == 503,
             untested: result.status_code() != 409,
-            quota: result.status_code() == 423,
+            refused: result.status_code() == 423,
         });
     }
     if result.status_code() != 200 {
@@ -2609,7 +2611,7 @@ async fn fetch_batch(
         blocked: envelope.blocked,
         unavailable: envelope.unavailable,
         untested: envelope.blocked && envelope.unavailable,
-        quota: false,
+        refused: false,
     })
 }
 
@@ -2632,7 +2634,7 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
         batch.blocked |= part.blocked;
         batch.unavailable |= part.unavailable;
         batch.untested |= part.untested;
-        batch.quota |= part.quota;
+        batch.refused |= part.refused;
     }
     batch
 }
@@ -2689,7 +2691,7 @@ async fn retry_part(
         batch.blocked = retry.blocked;
         batch.unavailable = retry.unavailable;
         batch.untested = retry.untested;
-        batch.quota = retry.quota;
+        batch.refused = retry.refused;
         for (position, reply) in positions.into_iter().zip(retry.replies) {
             batch.replies[position] = reply;
         }
@@ -2839,29 +2841,29 @@ impl ArticleSource<'_> {
         self.limited.set(false);
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
         let mut remaining = articles.len();
-        let mut rechecked_open_quota = false;
+        let mut rechecked = false;
         loop {
-            let (errors, quota) = self
+            let (errors, refused) = self
                 .fetch_waves(segments, progress, &mut articles, &mut remaining)
                 .await?;
-            if remaining == 0
-                || !articles
-                    .iter()
-                    .zip(errors)
-                    .any(|(article, failed)| article.is_none() && failed)
+            if refused && remaining != 0 {
+                let state = self.refresh_controls().await?;
+                if state.quota_reached || !state.available.contains(&true) {
+                    self.controls().await?;
+                    rechecked = false;
+                    continue;
+                }
+                if !rechecked {
+                    rechecked = true;
+                    continue;
+                }
+            }
+            if !articles
+                .iter()
+                .zip(errors)
+                .any(|(article, failed)| article.is_none() && failed)
             {
                 return Ok(articles.into());
-            }
-            if quota {
-                if self.refresh_controls().await?.quota_reached {
-                    self.controls().await?;
-                    rechecked_open_quota = false;
-                    continue;
-                }
-                if !rechecked_open_quota {
-                    rechecked_open_quota = true;
-                    continue;
-                }
             }
             return Err(download_error(self.unconfirmed()));
         }
@@ -2883,7 +2885,7 @@ impl ArticleSource<'_> {
         remaining: &mut usize,
     ) -> nzb_storage::Result<(Vec<bool>, bool)> {
         let mut errors = vec![false; segments.len()];
-        let mut quota = false;
+        let mut refused = false;
         let mut tiers: Vec<_> = self.servers.iter().enumerate().collect();
         tiers.sort_by_key(|(_, server)| server.tier);
         let mut attempted = vec![0u8; segments.len()];
@@ -2893,7 +2895,7 @@ impl ArticleSource<'_> {
                 break;
             }
             if self.policy.parallel_peers && peers.len() > 1 {
-                let (peer_quota, received) = self
+                let (peer_refused, received) = self
                     .fetch_peers(
                         peers,
                         segments,
@@ -2904,7 +2906,7 @@ impl ArticleSource<'_> {
                         &mut blocked_peers,
                     )
                     .await?;
-                quota |= peer_quota;
+                refused |= peer_refused;
                 *remaining -= received;
             }
             for &(index, server) in peers {
@@ -2943,7 +2945,7 @@ impl ArticleSource<'_> {
                     if self.cancel.is_cancelled() {
                         return Err(StorageError::Cancelled);
                     }
-                    quota |= response.quota;
+                    refused |= response.refused;
                     for (&position, reply) in wave.iter().zip(response.replies) {
                         match reply {
                             Reply::Received(article) => {
@@ -2977,7 +2979,7 @@ impl ArticleSource<'_> {
                 }
             }
         }
-        Ok((errors, quota))
+        Ok((errors, refused))
     }
 
     #[allow(
@@ -2994,7 +2996,7 @@ impl ArticleSource<'_> {
         attempted: &mut [u8],
         blocked: &mut [bool; config::MAX_SERVERS],
     ) -> nzb_storage::Result<(bool, usize)> {
-        let mut quota = false;
+        let mut refused = false;
         let mut received = 0;
         let pending: Vec<_> = articles
             .iter()
@@ -3041,7 +3043,7 @@ impl ArticleSource<'_> {
             let mut untested = 0u8;
             for (((index, server), positions), response) in groups.into_iter().zip(responses) {
                 required_failed |= response.unavailable && server.policy.required;
-                quota |= response.quota;
+                refused |= response.refused;
                 bytes[index] += response.bytes;
                 blocked[index] |= response.blocked;
                 if response.untested {
@@ -3085,7 +3087,7 @@ impl ArticleSource<'_> {
                 return Err(download_error("a required provider is unavailable"));
             }
         }
-        Ok((quota, received))
+        Ok((refused, received))
     }
 
     async fn throttle(

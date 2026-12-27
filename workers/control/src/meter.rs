@@ -70,10 +70,12 @@ pub async fn route_io<T>(binding: Binding, operation: impl Future<Output = T>) -
 thread_local! {
     static CURRENT: RefCell<Option<Rc<Meter>>> = const { RefCell::new(None) };
     static DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct Deadline<F> {
     at: u64,
+    refused: bool,
     inner: Pin<Box<F>>,
 }
 
@@ -83,8 +85,10 @@ impl<F: Future> Future for Deadline<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.get_mut();
         let outer = DEADLINE.replace(Some(this.at));
+        let refused = REFUSED.replace(this.refused);
         let result = this.inner.as_mut().poll(cx);
         DEADLINE.set(outer);
+        this.refused = REFUSED.replace(refused);
         result
     }
 }
@@ -92,8 +96,18 @@ impl<F: Future> Future for Deadline<F> {
 pub fn deadline_scope<F: Future>(at: u64, inner: F) -> Deadline<F> {
     Deadline {
         at,
+        refused: false,
         inner: Box::pin(inner),
     }
+}
+
+/// Records that the job may not begin to publish now, so the result of this step attempt does not count.
+pub fn refuse() {
+    REFUSED.set(true);
+}
+
+pub fn refused() -> bool {
+    REFUSED.get()
 }
 
 pub fn deadline() -> Option<u64> {
