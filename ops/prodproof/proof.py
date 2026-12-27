@@ -141,6 +141,11 @@ class Run:
         pending.replace(path)
         self.state.update(changes)
 
+    def record_fact(self, **changes):
+        """Record an already-confirmed external fact in memory before attempting disk persistence."""
+        self.state.update(changes)
+        self.journal()
+
     def settings_unproven(self):
         return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
 
@@ -315,7 +320,7 @@ class Run:
             self.target.save_settings(edit)
         except HttpError as error:
             if 400 <= error.status < 500:
-                self.journal(settings_intent=False)
+                self.record_fact(settings_intent=False)
             raise
         self.journal(settings_applied=True, settings_intent=False)
         self.step("configure", provider=endpoint["host"], queue_paused_by_run=self.state["paused_by_run"])
@@ -483,8 +488,8 @@ class Run:
                 for name, job in self.tagged_jobs().items():
                     label = name.removeprefix(self.tag + "-").removesuffix(".nzb")
                     if self.jobs.get(label) != job:
-                        self.journal(jobs={**self.jobs, label: job})
                         self.receipt["jobs"].setdefault(label, {"id": job})
+                        self.record_fact(jobs={**self.jobs, label: job})
                 pending = {label: name for label, name in self.state.get("submitting", {}).items()
                            if label not in self.jobs}
                 self.journal(submitting=pending)
@@ -530,7 +535,7 @@ class Run:
                     self.target.mode("resume", "POST")
                     if self.queue_control()["paused"]:
                         raise RuntimeError("queue still paused")
-                    self.journal(paused_by_run=False)
+                    self.record_fact(paused_by_run=False)
                 attempt("queue resume", resume)
         if fixture := self.state.get("fixture_provider"):
             host, port = fixture.rsplit(":", 1)
