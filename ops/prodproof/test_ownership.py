@@ -92,6 +92,35 @@ class OwnershipTest(unittest.TestCase):
         ours, *others = world.jobs
         return world, receipt, ours, others
 
+    def test_confirmed_job_survives_failed_journal_write_with_a_namesake(self):
+        world = SharedQueue(deployment.load("staging"))
+        submit, replace = world.submit, Path.replace
+        failed = False
+
+        def with_namesake(name, *args, **kwargs):
+            job = submit(name, *args, **kwargs)
+            world.outside(world.jobs[job]["name"])
+            return job
+
+        def fail_confirmation(path, destination):
+            nonlocal failed
+            if world.jobs and not failed and destination.name == "state.json":
+                failed = True
+                raise OSError("disk full")
+            return replace(path, destination)
+
+        with patch.object(world, "submit", with_namesake), patch.object(Path, "replace", fail_confirmation):
+            receipt = self.run_proof(world)
+        self.assertTrue(failed)
+        self.assertEqual(receipt["failure"]["step"], "submit")
+        ours, other = world.jobs
+        self.assertEqual(receipt["state"]["jobs"], {"zip": ours})
+        self.assertEqual(world.jobs[ours]["history_removed"], 1)
+        self.assertEqual(world.jobs[other]["history_removed"], 0)
+        self.assertEqual(world.s3.objects, {})
+        self.assertEqual(world.paused, 0)
+        self.assertEqual(receipt["cleanup_errors"], [])
+
     def test_a_lost_submission_is_matched_by_its_exact_name(self):
         world, receipt, ours, [other] = self.lost_response("zip-copy")
         self.assertEqual(receipt["state"]["jobs"], {"zip": ours})
