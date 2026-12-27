@@ -5952,7 +5952,7 @@ async function parityNameSmoke(bucket, staging, settings) {
     const id = await addIndex(name, nzb, 0, { pp: "1", ...fields });
     lastJob = id;
     const result = await finished(id);
-    assert.equal(result.status, "Completed", result.fail_message);
+    assert.equal(result.status, "Completed", `${name}: ${result.fail_message}`);
     const prefix = `tv/${name}-${id}-1/`;
     const { objects } = await bucket.list({ prefix });
     const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
@@ -6729,10 +6729,11 @@ async function damagedStartSmoke(bucket, published, fetched) {
         // The pairs that nothing tells apart are above, without a checksum.
         ...known ? [[`other data in article ${lost} and checksums ${marks}`, files(other), null]] : []];
     }),
-    // It counts for every incomplete download.
+    ["scrambled film with a checksum on its second article",
+      [post(film, { ...lostStart, sums: [undefined, crc32(film)], raw: true }), ...parity()], null],
     ...[[film, repaired], [otherStart, null]].map(([body, expected]) => [`${expected ? "film" : "look-alike"} with a checksum on its second article`,
-      [post(body, { ...lostStart, sums: [undefined, crc32(body)], raw: true }), ...parity()], expected]),
-    ["film with two checksums", [post(film, { ...lostStart, sums: [undefined, crc32(film), 0x12345678], raw: true }), ...parity()], null],
+      [post(body, { ...lostStart, name: "film.bin", sums: [undefined, crc32(body)], raw: true }), ...parity()], expected]),
+    ["film with two checksums", [post(film, { ...lostStart, name: "film.bin", sums: [undefined, crc32(film), 0x12345678], raw: true }), ...parity()], null],
     // The other data is lost too. The article after it has the checksum, or the length is not that of packets.
     ...[["another checksum", [4_500, 1_000, 3_000, 732], true], ["another length", [4_500, 1_000, 3_736], false]].map(([place, sizes, summed]) => {
       const body = Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, 3_000), volume[1].subarray(8_500), Buffer.alloc(summed ? 0 : 4)]);
