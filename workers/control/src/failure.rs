@@ -80,6 +80,7 @@ pub fn safe_failure(message: &str) -> String {
             "Archive checksum mismatch".into()
         }
         message if message.starts_with("SFV checksum mismatch") => "SFV checksum mismatch".into(),
+        message if message.starts_with("MD5 checksum mismatch") => "MD5 checksum mismatch".into(),
         message if message.starts_with("invalid archive:") => "invalid archive or checksum".into(),
         message if message.starts_with("archive I/O failed:") => "Archive read failed".into(),
         message if message.starts_with("ZIP extraction failed:") => {
@@ -121,6 +122,7 @@ pub fn cause(message: &str) -> Option<&'static str> {
         "invalid archive or checksum"
         | "Archive checksum mismatch"
         | "SFV checksum mismatch"
+        | "MD5 checksum mismatch"
         | "ZIP extraction or checksum verification failed" => "archive_integrity",
         "A nested NZB could not be queued because it duplicates another job" => {
             "duplicate_nested_nzb"

@@ -12,11 +12,14 @@ use futures_util::{
     StreamExt, TryStreamExt,
 };
 use nzb_core::{
+    checksum_lists::ListKind,
     lane_slots::{Claim, Slots},
     observability::{self, Par2RecoveryDispatch},
 };
 use nzb_index::NzbDocument;
-use nzb_par2::{workers::ServiceExecutor, CheckedFile, DownloadDigest, FileNames, RecoverySet};
+use nzb_par2::{
+    workers::ServiceExecutor, CheckedFile, Damaged, DownloadDigest, FileNames, RecoverySet,
+};
 use nzb_storage::{
     cleanup_job,
     s3::S3Store,
@@ -32,7 +35,7 @@ use worker::{Delay, Env, Result, WorkerVersionMetadata};
 
 use crate::{
     config,
-    coordinator::{clean_outputs, REMOVED, REMOVED_LAST},
+    coordinator::{clean_outputs, REMOVED_LAST},
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
     download, error,
     runtime::{any_version_step, step, step_with_timeout, WorkflowStep},
@@ -50,6 +53,7 @@ mod publication;
 mod rar5;
 mod saved_names;
 mod staged_generation;
+mod stand_in;
 mod stored;
 mod volumes;
 
@@ -81,10 +85,8 @@ const MAX_FILES_PER_STEP: usize = 64;
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
 const STEP_D1_BUDGET: u32 = 400;
 const PROBES_IN_FLIGHT: usize = 6;
-const MAX_EARLY_ARCHIVES: usize = 32;
+const MAX_STAGED_ARCHIVES: usize = 32;
 const MAX_CHECKED_VOLUMES: usize = 8;
-const WITHDRAW_PAGES: usize = 12;
-const WITHDRAW_PHASE: &str = "Withdrawing early output";
 // Longer than a deploy leaves the queue on its old version, with the retries of the step.
 const NEW_ATTEMPT_REQUESTS: usize = 60;
 
@@ -405,6 +407,12 @@ struct Artifact {
     name: String,
     bytes: u64,
     complete: bool,
+    /// Published under this name, whatever the naming settings say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verbatim: bool,
+    /// What did not arrive, as [download::Loss] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<DownloadDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -414,10 +422,14 @@ struct Artifact {
     etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed_ms: Option<u64>,
-    /// PAR2 data which could not be read may describe this archive volume, so only unpacking it
-    /// shows that it is whole.
+    /// PAR2 data may describe this archive volume as another file or could not be read, so only
+    /// unpacking the volume shows that it is whole.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unproven: bool,
+    /// Every article of this download matched a checksum. An earlier version did not record it, and
+    /// this version also uses its downloads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    checked: bool,
 }
 
 impl Artifact {
@@ -428,11 +440,14 @@ impl Artifact {
             name,
             bytes: staged.bytes(),
             complete: true,
+            verbatim: false,
+            loss: None,
             digest: None,
             crcs: None,
             etag: staged.etag().map(str::to_owned),
             landed_ms: None,
             unproven: false,
+            checked: true,
         }
     }
 
@@ -440,7 +455,45 @@ impl Artifact {
         let recorded = || self.crcs.as_ref().map(|crcs| crcs.etag.clone());
         self.etag.clone().or_else(recorded)
     }
+
+    fn loss(&self) -> download::Loss {
+        match &self.loss {
+            Some(loss) => download::Loss::read(loss),
+            // An earlier version did not record what it lost or could not check.
+            None if !self.checked => download::Loss::read(&format!("0?{}", self.bytes)),
+            None => download::Loss::default(),
+        }
+    }
+
+    /// Whether all of it arrived, but the file does not have the checksum that the poster gave.
+    fn contradicted(&self) -> bool {
+        self.complete && !self.checked && !self.loss().checksums.is_empty()
+    }
+
+    fn download<'a>(&self, downloads: &'a Downloads) -> Option<&'a Download> {
+        downloads.get(&(self.scope.clone(), self.key.clone()))
+    }
+
+    /// The name that the download was posted with.
+    fn posted<'a>(&'a self, downloads: &'a Downloads) -> &'a str {
+        let download = self.download(downloads);
+        download.map_or(&self.name, |download| &download.name)
+    }
+
+    /// Whether both are the same staged object.
+    fn is(&self, other: &Self) -> bool {
+        (&self.scope, &self.key) == (&other.scope, &other.key)
+    }
 }
+
+/// A download as it came, by its scope and key.
+struct Download {
+    name: String,
+    /// The MD5 of its first 16 KiB. None for an empty file.
+    first_16k: Option<[u8; 16]>,
+}
+
+type Downloads = BTreeMap<(String, String), Download>;
 
 impl PartialEq for Artifact {
     fn eq(&self, other: &Self) -> bool {
@@ -548,24 +601,15 @@ enum Verified {
         retained: Vec<Artifact>,
     },
     NeedRecovery {
+        /// Blocks that the first damaged set needs, 0 if only the contents of the volumes are open.
+        /// Always written: without a required field, any other result would be read as this one.
         blocks: usize,
-        group: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checked: Vec<CheckedFile>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        deferred: Option<Vec<(usize, String)>>,
     },
     Unrepairable {
         repair_failure: String,
     },
-}
-
-/// The recovery volumes that are not downloaded yet, by file number and group. The group is
-/// the base name of the post, or the set ID once the volume's first article was `probed`.
-#[derive(Clone)]
-struct Deferred {
-    volumes: Vec<(usize, String)>,
-    probed: bool,
 }
 
 #[derive(Clone)]
@@ -588,6 +632,7 @@ pub struct Phase<'a> {
     snapshot: Option<String>,
     live: std::cell::RefCell<Option<LiveControls>>,
     alive_until: Rc<Cell<u64>>,
+    pub(crate) counters: download::StepCounters,
 }
 
 thread_local! {
@@ -796,7 +841,6 @@ impl Pipeline {
                 | "Retaining failed repair files"
         );
         let records_phase = name != "Publishing";
-        crate::download::flush_stats(&db, false).await;
         let claimed = loop {
             let claimed = db
                 .claim_phase(
@@ -860,13 +904,14 @@ impl Pipeline {
             snapshot,
             live: std::cell::RefCell::new(Some(live)),
             alive_until: Rc::default(),
+            counters: download::StepCounters::begin(),
         };
         let (result, cancelled) = match select(pin!(action(&context)), pin!(context.watch())).await
         {
             Either::Left((result, _)) => (result, context.cancel.is_cancelled()),
             Either::Right(((), action)) => (action.await, true),
         };
-        crate::download::flush_stats(&db, true).await;
+        context.counters.finish(&db).await;
         if cancelled {
             Ok(None)
         } else {
@@ -1339,15 +1384,16 @@ impl Pipeline {
                 };
                 checkpoint.checksum = checkpoint.checksum(source)?;
                 let journal = serde_json::to_string(&checkpoint)?;
-                context
+                let total = last.then_some(prior + receipt.cursor.received);
+                let (_writing, counters) = context.counters.checkpoint().await;
+                let saved = context
                     .db
-                    .file_progress(
-                        &self.id,
-                        &progress,
-                        last.then_some(prior + receipt.cursor.received),
-                        &journal,
-                    )
-                    .await
+                    .file_progress(&self.id, &progress, total, &journal, &counters)
+                    .await;
+                if saved.is_err() {
+                    context.counters.restore(counters);
+                }
+                saved
             };
             if last {
                 commit.await?;
@@ -1473,12 +1519,14 @@ impl Pipeline {
             .file_committed(&self.id, context.file_id(number), &name, complete, progress)
             .await?;
         let written = generation.as_ref().map(|object| object.etag.clone());
-        Ok(Artifact {
+        let mut artifact = Artifact {
             scope,
             key: "file".into(),
             name,
             bytes: cursor.offset,
             complete,
+            verbatim: false,
+            loss: cursor.loss(),
             // The digest describes the bytes that were sent. An object found by HEAD may hold
             // others, so PAR2 has to read it.
             digest: digest
@@ -1499,7 +1547,13 @@ impl Pipeline {
                 }),
             landed_ms: Some(landed),
             unproven: false,
-        })
+            checked: cursor.meta.as_ref().is_some_and(|meta| meta.checked),
+        };
+        if artifact.contradicted() {
+            let crc32 = checks::sfv_crc(context, &artifact).await?;
+            artifact.checked = artifact.loss().checksums.contains(&crc32);
+        }
+        Ok(artifact)
     }
 
     async fn unrecoverable(
@@ -1564,12 +1618,11 @@ impl Pipeline {
                 let settings = context.settings()?;
                 for &number in remaining {
                     let file = &index.files()[number];
-                    let probes = download::probe_files(&self.env, context, &[file], &settings, progress).await;
-                    let Some(probe) = probes.ok().and_then(|mut probes| probes.pop()?) else {
+                    let Some(probe) = download::probe_file(&self.env, context, file, &settings, progress).await else {
                         return Ok(None);
                     };
                     let name = output_name(&probe.meta.name, Some(&file.subject));
-                    if probe.parity_set.is_some() || parity_name(name).is_some() || damaged.contains_key(name.as_bytes()) {
+                    if probe.parity_header || parity_name(name).is_some() || damaged.contains_key(name.as_bytes()) {
                         return Ok(None);
                     }
                 }
@@ -1581,8 +1634,7 @@ impl Pipeline {
     async fn verify(
         &self,
         mut downloads: Vec<Artifact>,
-        mut deferred: Deferred,
-        parity_hints: &BTreeMap<String, String>,
+        deferred: bool,
         keep_parity: bool,
         mut reuse: &[CheckedFile],
     ) -> Result<Option<Verified>> {
@@ -1590,17 +1642,11 @@ impl Pipeline {
             use nzb_storage::RangeStore;
             let settings = context.settings()?;
             let policy = &settings.output;
-            let deferred_groups: BTreeSet<_> = deferred
-                .volumes
-                .iter()
-                .map(|(_, group)| group.clone())
-                .collect();
             let mut files = BTreeMap::new();
-            let mut parity = Vec::<ParityGroup>::new();
+            let mut volumes = Vec::new();
+            let mut groups = BTreeSet::new();
             let mut unknown = 0usize;
             let mut retained = Vec::new();
-            let mut verified_groups = BTreeSet::new();
-            let mut unread = false;
             let mut checked = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
@@ -1641,12 +1687,15 @@ impl Pipeline {
                 .buffered(PROBES_IN_FLIGHT)
                 .try_collect()
                 .await?;
-            let first_16k: BTreeMap<_, _> = downloads
+            let origins: Downloads = downloads
                 .iter()
                 .zip(&probes)
-                .filter_map(|(artifact, probe)| {
-                    let (_, _, digest) = probe.as_ref()?;
-                    Some(((artifact.scope.clone(), artifact.key.clone()), *digest))
+                .map(|(artifact, probe)| {
+                    let origin = Download {
+                        name: artifact.name.clone(),
+                        first_16k: probe.as_ref().map(|(_, _, digest)| *digest),
+                    };
+                    ((artifact.scope.clone(), artifact.key.clone()), origin)
                 })
                 .collect();
             let downloaded: BTreeSet<String> = probes
@@ -1655,28 +1704,10 @@ impl Pipeline {
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
-                let base = parity_name(&artifact.name);
-                let id = probe
-                    .as_ref()
-                    .and_then(|(_, prefix, _)| nzb_par2::probe_set_id(prefix));
-                let parity_volume = base.is_some() || id.is_some();
-                let base = base.unwrap_or_else(|| artifact.name.clone());
-                if parity_volume && probe.is_none() {
-                    unread = true;
-                    continue;
-                }
                 if let Some((staged, prefix, _)) = probe {
-                    if parity_volume {
-                        let key = id.map_or_else(|| artifact.scope.clone(), |id| hex_bytes(&id));
-                        let group = group_for(&mut parity, key);
-                        group.volumes.push(staged);
-                        group.names.insert(base);
-                        if let Some(base) = parity_hints.get(&artifact.scope) {
-                            group.names.insert(base.clone());
-                        }
-                        if keep_parity && artifact.complete && safe_name(&artifact.name) {
-                            retained.push(artifact);
-                        }
+                    if let Some(group) = parity_key(&artifact.name, &prefix) {
+                        groups.insert(group.clone());
+                        volumes.push((staged, artifact, group));
                         continue;
                     }
                     if !recognized_filename(&artifact.name) {
@@ -1696,24 +1727,28 @@ impl Pipeline {
                     return Err(error("duplicate downloaded filename"));
                 }
             }
-            let mut lent = Vec::new();
-            if parity.len() > 1 {
-                // A damaged first packet leaves a volume on its own or under a wrong set
-                // ID, so file each group under the set whose Main packet it holds. A
-                // group without one lends its volumes to every set.
-                for group in std::mem::take(&mut parity) {
-                    match RecoverySet::find_id(&context.store, &group.volumes, &context.cancel)
-                        .await
-                    {
-                        Err(err) => return Err(error(err.to_string())),
-                        Ok(Some(id)) => {
-                            let set = group_for(&mut parity, hex_bytes(&id));
-                            set.volumes.extend(group.volumes);
-                            set.names.extend(group.names.iter().cloned());
-                        }
-                        Ok(None) => lent.push(group),
+            if groups.len() > 1 {
+                // A damaged first packet can put a volume under a wrong set ID, so the Main packet
+                // decides. Volumes without one are lent to every set.
+                let mut found = BTreeMap::new();
+                for key in groups.iter().filter(|key| !key.starts_with(HEADLESS)) {
+                    let members = volumes.iter().filter(|part| part.2 == *key);
+                    let id = RecoverySet::find_id(
+                        &context.store,
+                        members.map(|part| &part.0),
+                        &context.cancel,
+                    )
+                    .await
+                    .map_err(|err| error(err.to_string()))?;
+                    let set = id.map_or_else(|| format!("{HEADLESS}{key}"), |id| hex_bytes(&id));
+                    found.insert(key.clone(), set);
+                }
+                for part in &mut volumes {
+                    if let Some(set) = found.get(&part.2) {
+                        part.2.clone_from(set);
                     }
                 }
+                groups = volumes.iter().map(|part| part.2.clone()).collect();
             }
             let scope = format!("{}-repair", self.id);
             let journal = context.journal();
@@ -1721,18 +1756,32 @@ impl Pipeline {
             let mut group = 0;
             let mut claimed = FileNames::default();
             let mut covered = BTreeSet::new();
-            let mut strays = lent.iter().collect::<Vec<_>>();
-            for parity_group in &parity {
-                let mut volumes = parity_group.volumes.iter().collect::<Vec<_>>();
-                for group in &lent {
-                    volumes.extend(&group.volumes);
+            let mut sizes = BTreeSet::new();
+            let mut held = BTreeSet::new();
+            let mut strays = BTreeSet::new();
+            let mut lenders = Vec::new();
+            let mut replaced = Vec::new();
+            let mut described = Vec::new();
+            let mut agreed = BTreeSet::new();
+            let mut identify_budget = stand_in::IDENTIFY_BYTES;
+            let mut accounted = BTreeSet::new();
+            for key in &groups {
+                // A volume without its first packet can hold packets of any set, or its own set. It
+                // comes last, because the first Main packet selects the set.
+                let mut members: Vec<_> = volumes.iter().filter(|part| part.2 == *key).collect();
+                if !key.starts_with(HEADLESS) {
+                    members.extend(volumes.iter().filter(|part| part.2.starts_with(HEADLESS)));
                 }
-                let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
+                if members
+                    .iter()
+                    .all(|(staged, ..)| accounted.contains(staged.key()))
+                {
+                    continue;
+                }
+                let staged: Vec<_> = members.iter().map(|(staged, ..)| staged).collect();
+                let set = match RecoverySet::read(&context.store, &staged, &context.cancel).await {
                     Ok(set) => set,
-                    Err(nzb_par2::Error::MissingIndex(_)) => {
-                        unread = true;
-                        continue;
-                    }
+                    Err(nzb_par2::Error::MissingIndex(_)) => continue,
                     Err(err @ nzb_par2::Error::Invalid("conflicting file descriptions")) => {
                         return failed::unrepairable(err, policy.retain_failed_output)
                             .map(|repair_failure| Verified::Unrepairable { repair_failure });
@@ -1746,14 +1795,42 @@ impl Pipeline {
                     )
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
-                verified_groups.extend(parity_group.names.iter().cloned());
-                let id = hex_bytes(&set.id());
-                verified_groups.insert(id.clone());
-                strays.retain(|group| !group.volumes.iter().any(|volume| set.holds(volume)));
-                match_parity_names(
+                sizes.extend(
+                    set.files()
+                        .iter()
+                        .map(|file| file.length)
+                        .filter(|&size| size != 0),
+                );
+                let mut unproven = Vec::new();
+                for (volume, (staged, artifact, _)) in members.iter().enumerate() {
+                    match set.holds(volume) {
+                        Some(true) => held.insert(staged.key().to_owned()),
+                        Some(false) => false,
+                        // Another try can read it. Without it, nothing shows what the volume is.
+                        None => return Err(error("a PAR2 volume could not be read")),
+                    };
+                    let download::Loss {
+                        gaps, checksums, ..
+                    } = artifact.loss();
+                    if !set.may_hold(volume, &gaps) || accounted.contains(staged.key()) {
+                        continue;
+                    }
+                    if gaps.is_empty() {
+                        accounted.insert(staged.key().to_owned());
+                    } else if let [crc32] = checksums[..] {
+                        unproven.push(Damaged {
+                            volume,
+                            gaps,
+                            exponent: recovery_volume(&artifact.name)
+                                .map_or(0, |slices| slices.start),
+                            crc32,
+                        });
+                    }
+                }
+                let taken = match_parity_names(
                     context,
                     &scopes,
-                    &first_16k,
+                    &origins,
                     &set,
                     &covered,
                     &mut files,
@@ -1766,6 +1843,15 @@ impl Pipeline {
                         .filter_map(|file| std::str::from_utf8(&file.name).ok())
                         .map(str::to_owned),
                 );
+                let absent = stand_in::lend(
+                    context,
+                    &scopes,
+                    &set,
+                    &covered,
+                    &mut identify_budget,
+                    &mut files,
+                )
+                .await?;
                 let mut inputs = BTreeMap::new();
                 for file in set.files() {
                     if let Ok(name) = std::str::from_utf8(&file.name) {
@@ -1806,8 +1892,24 @@ impl Pipeline {
                 for (position, file) in verified.files().iter().enumerate() {
                     if file.complete {
                         if let Ok(name) = std::str::from_utf8(&set.files()[position].name) {
-                            if let Some(artifact) = files.get_mut(name) {
-                                artifact.complete = true;
+                            let Some(artifact) = files.get_mut(name) else {
+                                continue;
+                            };
+                            if std::mem::replace(&mut artifact.complete, true) {
+                                continue;
+                            }
+                            // What is lost of it is zeros in the file. That does not prove that
+                            // the download is the file.
+                            let same = artifact.clone();
+                            agreed.insert(stand_in::pair(&same, name));
+                            if files
+                                .iter()
+                                .all(|(key, file)| key == name || !file.is(&same))
+                            {
+                                replaced.push(Artifact {
+                                    complete: false,
+                                    ..taken.get(name).unwrap_or(&same).clone()
+                                });
                             }
                         }
                     } else {
@@ -1821,21 +1923,15 @@ impl Pipeline {
                         missing.push((position, format!("group-{group}/file-{position}")));
                     }
                 }
-                if !missing.is_empty() {
-                    let plan = match verified.repair_plan(&context.store, &context.cancel).await {
+                if !missing.is_empty() || !unproven.is_empty() {
+                    if deferred {
+                        return Ok(Verified::NeedRecovery {
+                            blocks: verified.missing_blocks(),
+                            checked,
+                        });
+                    }
+                    let plan = match verified.repair_plan() {
                         Ok(plan) => plan,
-                        Err(nzb_par2::Error::InsufficientRecovery { missing, available })
-                            if !deferred_groups.is_empty() =>
-                        {
-                            return Ok(Verified::NeedRecovery {
-                                blocks: missing.saturating_sub(available).max(1),
-                                group: deferred_groups.into_iter().find(|group| {
-                                    *group == id || parity_group.names.contains(group)
-                                }),
-                                checked,
-                                deferred: None,
-                            });
-                        }
                         Err(err) => {
                             return failed::plan_failure(err, policy.retain_failed_output)
                                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
@@ -1863,98 +1959,167 @@ impl Pipeline {
                             .filter(|name| safe_name(name))
                             .ok_or_else(|| error("invalid PAR2 filename"))?
                             .to_owned();
-                        files.insert(name.clone(), Artifact::staged(&scope, key, name, &result));
+                        let old = files.insert(
+                            name.clone(),
+                            Artifact::staged(&scope, key, name.clone(), &result),
+                        );
+                        let Some(old) = old else {
+                            continue;
+                        };
+                        // Its name does not prove that a download is the file that takes its place,
+                        // so it comes back. It goes later, if it is proven to be that file.
+                        if !(old.complete && old.checked)
+                            && old.bytes != 0
+                            && stand_in::agrees(
+                                context,
+                                (&context.open_from(&scopes, &old).await?, &old.loss()),
+                                &result,
+                                (set.block_size(), &verified.files()[position].blocks),
+                            )
+                            .await?
+                        {
+                            agreed.insert(stand_in::pair(&old, &name));
+                        }
+                        if !files.values().any(|file| file.is(&old)) {
+                            replaced.push(taken.get(&name).unwrap_or(&old).clone());
+                        }
+                    }
+                    let proven = plan
+                        .accounts_for(&executor, &context.store, &unproven, &context.cancel)
+                        .await
+                        .map_err(|err| error(err.to_string()))?;
+                    for (volume, _) in unproven.iter().zip(proven).filter(|(_, proven)| *proven) {
+                        accounted.insert(members[volume.volume].0.key().to_owned());
                     }
                 }
+                if files.keys().any(|name| ListKind::of(name).is_some())
+                    || files
+                        .values()
+                        .chain(&replaced)
+                        .any(|download| !download.complete || !download.checked)
+                {
+                    described.extend(set.files().iter().filter_map(|file| {
+                        Some(stand_in::Described {
+                            name: std::str::from_utf8(&file.name).ok()?.to_owned(),
+                            first_16k: file.first_16k_md5,
+                            md5: file.md5,
+                            checksum: file.checksum(set.block_size()),
+                        })
+                    }));
+                }
+                lenders.extend(absent.into_iter().filter_map(|(position, lender)| {
+                    Some((lender?, verified.files()[position].complete))
+                }));
                 group += 1;
             }
-
-            if let Some(unverified) = deferred_groups.difference(&verified_groups).next() {
-                return Ok(Verified::NeedRecovery {
-                    blocks: 1,
-                    group: Some(unverified.clone()),
-                    checked,
-                    deferred: None,
-                });
+            // What no set accounts for as a volume is another file.
+            let mut unread = false;
+            for (staged, artifact, _) in volumes {
+                if !accounted.contains(staged.key()) {
+                    unread |= !held.contains(staged.key());
+                    sizes.insert(artifact.bytes);
+                    strays.insert(artifact.scope.clone());
+                    replaced.push(artifact);
+                } else if keep_parity
+                    && artifact.complete
+                    && !artifact.contradicted()
+                    && safe_name(&artifact.name)
+                {
+                    retained.push(artifact);
+                }
             }
-            // A lost volume, or one without a readable packet, may describe the files that no
-            // set covers. Its name proves nothing, because two sets can share a base name.
-            unread |= !strays.is_empty();
-            let unproven = |covered: &BTreeSet<String>| {
-                unread
-                    && files
-                        .keys()
-                        .any(|name| !covered.contains(name) && !checks_itself(policy, name))
+            // What was replaced comes back. It waits for the last set, because a set that finds two
+            // candidates for one file takes none.
+            for old in replaced {
+                unknown +=
+                    usize::from(!old.complete && old.name == format!("unknown-{}", old.scope));
+                let name = stand_in::keep(&mut files, old);
+                lenders.push((name, false));
+            }
+            // Neither the name of a file nor its packet headers prove what is in it, so the files that
+            // are named like volumes are downloaded and checked too, also if nothing needs repair.
+            if deferred {
+                return Ok(Verified::NeedRecovery { blocks: 0, checked });
+            }
+            // A list can prove a download that PAR2 takes for a damaged copy of another file.
+            let mut lists =
+                checks::Lists::read(context, &files, &retained, &origins, &described).await?;
+            let mut lent = Vec::new();
+            for (name, identical) in lenders {
+                if !identical {
+                    lent.push(name);
+                } else if !covered.contains(&name)
+                    && files.get(&name).is_some_and(|file| file.complete)
+                {
+                    files.remove(&name);
+                }
+            }
+            let dropped = stand_in::retire(
+                context,
+                &described,
+                stand_in::Evidence {
+                    scopes: &scopes,
+                    repair: &scope,
+                    downloads: &origins,
+                    covered: &covered,
+                    listed: &lists.proven,
+                    agreed: &agreed,
+                    sizes: &sizes,
+                },
+                &mut files,
+                &mut unknown,
+            )
+            .await?;
+            let listed = std::mem::take(&mut lists.proven);
+            let proven = |name: &str| covered.contains(name) || listed.contains(name);
+            // A volume that no set accounts for may describe the files that no set covers. Its name
+            // proves nothing, because two sets can share a base name. A file with the size of a
+            // described file can be a damaged copy of it. Only the checksums of its articles show that
+            // it is what was posted.
+            let doubtful = |name: &str, file: &Artifact| {
+                !proven(name)
+                    && (unread && !strays.contains(&file.scope)
+                        || !file.checked && sizes.contains(&file.bytes))
             };
-            let incomplete = unknown != 0 || files.values().any(|part| !part.complete);
-            // Two sets can share a base name, so a file that no verified set describes may
-            // belong to the set of a volume that was not downloaded.
-            if !deferred.probed
-                && !deferred.volumes.is_empty()
-                && files.keys().any(|name| !covered.contains(name))
-            {
-                let (index, _) = context.index().await?;
-                let volumes: Vec<_> = deferred
-                    .volumes
-                    .iter()
-                    .map(|(number, _)| &index.files()[*number])
-                    .collect();
-                let probes = download::probe_files(&self.env, context, &volumes, &settings, 0)
-                    .await
-                    .map_err(storage_error)?;
-                context.db.clear_download_rate(context.id).await?;
-                for ((_, group), probe) in deferred.volumes.iter_mut().zip(probes) {
-                    let set = probe.and_then(|probe| probe.parity_set);
-                    *group = set.map_or_else(String::new, |id| hex_bytes(&id));
-                }
-                let unverified = deferred
-                    .volumes
-                    .iter()
-                    .find(|(_, group)| !verified_groups.contains(group));
-                if let Some((_, group)) = unverified {
-                    return Ok(Verified::NeedRecovery {
-                        blocks: 1,
-                        group: Some(group.clone()),
-                        checked,
-                        deferred: Some(deferred.volumes),
-                    });
-                }
-            }
-            let failed = incomplete || files.is_empty() || files.len() > MAX_FILES;
-            if !failed && (group == 0 || unproven(&covered)) {
-                covered.extend(checks::verify_sfv(context, &files).await?);
-            }
-            if failed || unproven(&covered) {
+            // What lent its blocks is not unpacked, so no archive checksum vouches for it. An archive
+            // can have damage that unpacking does not find.
+            let failed = unknown != 0
+                || files.is_empty()
+                || files.len() > MAX_FILES
+                || files.iter().any(|(name, file)| {
+                    !file.complete
+                        || !proven(name) && file.contradicted()
+                        || doubtful(name, file)
+                            && (lent.contains(name) || !checks_itself(policy, name))
+                });
+            if failed {
                 return failed::unrepairable(
                     "download has missing or damaged files without usable recovery data",
                     policy.retain_failed_output,
                 )
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
-            for file in files.values_mut() {
-                file.unproven = unread && !covered.contains(&file.name);
+            lists.settle(context, &files, &dropped, &described).await?;
+            for (name, file) in &mut files {
+                file.unproven = doubtful(name, file);
             }
-            if group == 0 {
-                Ok(Verified::Fallback {
-                    unchecked_archives: files.into_values().chain(retained).collect(),
-                    verified: Vec::new(),
-                    retained: Vec::new(),
-                })
+            // What lent its blocks is published as it came, but not unpacked: an archive with damage
+            // would fail.
+            retained.extend(stand_in::copies(&lent, proven, &origins, &mut files));
+            // Without PAR2, only unpacking checks the archives, also those that a list proves.
+            let (verified, unchecked): (Vec<_>, Vec<_>) = files
+                .into_values()
+                .partition(|artifact| group != 0 && covered.contains(&artifact.name));
+            if unchecked.is_empty() && !retained.iter().any(|artifact| artifact.verbatim) {
+                Ok(Verified::Files(
+                    verified.into_iter().chain(retained).collect(),
+                ))
             } else {
-                let (verified, unchecked): (Vec<_>, Vec<_>) = files
-                    .into_values()
-                    .partition(|artifact| covered.contains(&artifact.name));
-                if unchecked.is_empty() {
-                    Ok(Verified::Files(
-                        verified.into_iter().chain(retained).collect(),
-                    ))
-                } else {
-                    Ok(Verified::Fallback {
-                        unchecked_archives: unchecked,
-                        verified,
-                        retained,
-                    })
-                }
+                Ok(Verified::Fallback {
+                    unchecked_archives: unchecked,
+                    verified,
+                    retained,
+                })
             }
         })
         .await
@@ -2145,47 +2310,6 @@ impl Pipeline {
                 Ok(true)
             },
         )
-        .await
-    }
-
-    async fn withdraw_published(&self, round: usize) -> Result<Option<bool>> {
-        self.phase(WITHDRAW_PHASE, async |context| {
-            if round == 0 {
-                context
-                    .db
-                    .leave_folder(context.id, context.job.folder_number)
-                    .await?;
-            }
-            for _ in 0..WITHDRAW_PAGES {
-                if context.cancel.is_cancelled() {
-                    return Err(error("withdrawal cancelled"));
-                }
-                if !clean_outputs(context.env, context.db, context.id, REMOVED).await? {
-                    continue;
-                }
-                let prefix = format!("_staging/{}-verified", self.id);
-                let markers: Vec<String> = context
-                    .db
-                    .sql(
-                        "SELECT object_key FROM staging_uploads WHERE job_id = ?1
-                         AND substr(object_key, 1, length(?2)) = ?2",
-                        &[self.id.as_str().into(), prefix.as_str().into()],
-                    )?
-                    .all()
-                    .await?
-                    .results::<StagedKey>()?
-                    .into_iter()
-                    .map(|row| row.object_key)
-                    .collect();
-                let journal = context.journal();
-                for key in markers {
-                    context.store.0.delete(&key).await?;
-                    journal.forget(&key).await.map_err(storage_error)?;
-                }
-                return Ok(true);
-            }
-            Ok(false)
-        })
         .await
     }
 
@@ -2423,30 +2547,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     } else {
         Vec::new()
     };
-    let (mut primary, volumes): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
+    let (mut primary, mut deferred): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
         pp == 0 || !sizes[index].defer_parity || recovery_volume(&sizes[index].hint).is_none()
     });
-    let mut deferred = Deferred {
-        volumes: volumes
-            .into_iter()
-            .filter_map(|index| Some((index, parity_name(&sizes[index].hint)?)))
-            .collect(),
-        probed: false,
-    };
-    let verified_parity = primary
-        .iter()
-        .copied()
-        .filter(|&index| parity_name(&sizes[index].hint).is_some())
-        .collect::<Vec<_>>();
-    let early_publication = direct_destination
-        && !keep_parity
-        && !verified_parity.is_empty()
-        && early_publication(&sizes, &all_plans, &policy);
+    let staged_unpack =
+        direct_destination && !keep_parity && unpacks_to_staging(&sizes, &all_plans, &policy);
     let mut plans = all_plans
         .into_iter()
         .filter(|plan| {
             archive_enabled(&policy, &plan.archive)
-                && (early_publication
+                && (staged_unpack
                     || !(direct_destination
                         && (!policy.deobfuscate || publication::has_path_catalog(&plan.archive))))
         })
@@ -2455,7 +2565,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let overlap_plan = if direct_destination
         && output_planning
         && sizes.first().is_some_and(|file| file.overlap_rar5)
-        && !early_publication
+        && !staged_unpack
         && !keep_parity
         && !policy.join_numbered_parts
         && !policy.join_transport_streams
@@ -2475,7 +2585,10 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let ready = Rc::new(direct::Ready::new(sizes.len()));
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
-        primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
+        let (parity, others): (Vec<_>, Vec<_>) = primary
+            .iter()
+            .partition(|&&index| parity_name(&sizes[index].hint).is_some());
+        primary = [parity, others].concat();
     }
     let pause_after = if policy.pause_download_during_processing {
         direct::pause_after(&mut plans, &primary)
@@ -2548,40 +2661,22 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     let mut completion = Completion::new(articles, minimum);
-    let parity_hints = Rc::new(if deferred.volumes.is_empty() {
-        BTreeMap::new()
-    } else {
-        sizes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, file)| {
-                parity_name(&file.hint).map(|name| (format!("{}-d{index}", pipeline.id), name))
-            })
-            .collect()
-    });
-    let verify_step = |name: String,
-                       downloads: Vec<Artifact>,
-                       deferred: Deferred,
-                       checked: Rc<Vec<CheckedFile>>| {
-        let (pipeline, parity_hints) = (pipeline.clone(), parity_hints.clone());
-        async move {
-            step_with_timeout(workflow, &name, "7 days", move || {
-                let (pipeline, downloads, deferred, parity_hints, checked) = (
-                    pipeline.clone(),
-                    downloads.clone(),
-                    deferred.clone(),
-                    parity_hints.clone(),
-                    checked.clone(),
-                );
-                async move {
-                    pipeline
-                        .verify(downloads, deferred, &parity_hints, keep_parity, &checked)
-                        .await
-                }
-            })
-            .await
-        }
-    };
+    let verify_step =
+        |name: String, downloads: Vec<Artifact>, deferred: bool, checked: Rc<Vec<CheckedFile>>| {
+            let pipeline = pipeline.clone();
+            async move {
+                step_with_timeout(workflow, &name, "7 days", move || {
+                    let (pipeline, downloads, checked) =
+                        (pipeline.clone(), downloads.clone(), checked.clone());
+                    async move {
+                        pipeline
+                            .verify(downloads, deferred, keep_parity, &checked)
+                            .await
+                    }
+                })
+                .await
+            }
+        };
     let initial_check = "PAR2 verification and repair";
     let inputs_unchanged = Rc::new(Cell::new(true));
     let downloads = async {
@@ -2597,7 +2692,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 concurrent: !plans_empty && policy.direct_unpack_concurrency > 1,
                 early_recovery: early_recovery
                     && policy.fast_fail
-                    && deferred.volumes.is_empty()
+                    && deferred.is_empty()
                     && (pp == 0 || !policy.retain_failed_output),
                 abort_download_only: early_recovery && pp == 0,
                 completion: &mut completion,
@@ -2613,7 +2708,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let verified = verify_step(
                 initial_check.into(),
                 state.artifacts.clone(),
-                deferred.clone(),
+                !deferred.is_empty(),
                 Rc::new(Vec::new()),
             )
             .await;
@@ -2631,38 +2726,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         };
         Ok::<_, worker::Error>((downloaded, verified))
     };
-    let direct_unpack = async {
-        if early_publication {
-            (
-                Vec::new(),
-                direct::publish_verified(
-                    &pipeline,
-                    workflow,
-                    ready.clone(),
-                    plans,
-                    verified_parity,
-                    sizes
-                        .iter()
-                        .map(|file| file.hint.to_ascii_lowercase())
-                        .collect(),
-                )
-                .await,
-            )
-        } else {
-            (
-                direct::run(
-                    &pipeline,
-                    workflow,
-                    ready.clone(),
-                    plans,
-                    output_planning,
-                    policy.direct_unpack_concurrency,
-                )
-                .await,
-                (Vec::new(), false),
-            )
-        }
-    };
+    let direct_unpack = direct::run(
+        &pipeline,
+        workflow,
+        ready.clone(),
+        plans,
+        output_planning,
+        policy.direct_unpack_concurrency,
+    );
     let overlap_scope = format!("{}{}", pipeline.id, rar5::OVERLAP_SUFFIX);
     let overlap = async {
         let Some(plan) = overlap_plan.as_ref() else {
@@ -2717,11 +2788,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             ),
         }
     };
-    let (
-        downloaded,
-        (mut extracted, (mut published, early_incomplete)),
-        (overlapped, attempted_overlap, direct_fallback),
-    ) = futures_util::future::join3(downloads, direct_unpack, overlap).await;
+    let (downloaded, mut extracted, (overlapped, attempted_overlap, direct_fallback)) =
+        futures_util::future::join3(downloads, direct_unpack, overlap).await;
     extracted.extend(direct_fallback);
     let (downloaded, mut first_verified) = downloaded?;
     if !downloaded {
@@ -2731,7 +2799,10 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let (files, verify_only, covered, retained) = if pp == 0 {
         let mut names = BTreeSet::new();
         if state.artifacts.iter().any(|file| {
-            !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
+            !file.complete
+                || file.contradicted()
+                || !safe_name(&file.name)
+                || !names.insert(file.name.as_str())
         }) {
             return Err(error(
                 "download has missing or damaged files or invalid filenames",
@@ -2758,22 +2829,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     verify_step(
                         name.clone(),
                         state.artifacts.clone(),
-                        deferred.clone(),
+                        !deferred.is_empty(),
                         checked.clone(),
                     )
                     .await
                 }
             };
-            if verified.is_err()
-                && (early_incomplete || !published.is_empty())
-                && withdraw_early(&pipeline, workflow).await?.is_none()
-            {
-                return Ok(cancelled);
-            }
             let Some(verified) = verified? else {
                 return Ok(cancelled);
             };
-            let (blocks, group) = match verified {
+            let blocks = match verified {
                 Verified::Files(files) => break (files, false, BTreeSet::new(), Vec::new()),
                 Verified::Fallback {
                     mut unchecked_archives,
@@ -2788,63 +2853,22 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     if pp == 1 {
                         break (unchecked_archives, true, covered, retained);
                     }
-                    unchecked_archives.extend(retained);
-                    break (unchecked_archives, false, BTreeSet::new(), Vec::new());
+                    break (unchecked_archives, false, BTreeSet::new(), retained);
                 }
                 Verified::NeedRecovery {
                     blocks,
-                    group,
                     checked: results,
-                    deferred: probed,
                 } => {
                     checked = Rc::new(results);
-                    if let Some(volumes) = probed {
-                        deferred = Deferred {
-                            volumes,
-                            probed: true,
-                        };
-                    }
-                    (blocks, group)
+                    blocks
                 }
                 Verified::Unrepairable { repair_failure } => {
-                    if (early_incomplete || !published.is_empty())
-                        && withdraw_early(&pipeline, workflow).await?.is_none()
-                    {
-                        return Ok(cancelled);
-                    }
                     return pipeline
                         .retain_failed(workflow, state.artifacts, repair_failure, &name, cancelled)
                         .await;
                 }
             };
-            let mut limit = deferred.volumes.len();
-            if let Some(group) = group {
-                let (mut volumes, others): (Vec<_>, Vec<_>) = deferred
-                    .volumes
-                    .into_iter()
-                    .partition(|(_, name)| *name == group);
-                if deferred.probed {
-                    limit = volumes.len();
-                }
-                volumes.extend(others);
-                deferred.volumes = volumes;
-            }
-            let mut advertised = 0usize;
-            let minimum = 1usize << round.min(9);
-            let take = deferred.volumes[..limit]
-                .iter()
-                .enumerate()
-                .find_map(|(position, &(index, _))| {
-                    advertised =
-                        advertised.saturating_add(recovery_volume(&sizes[index].hint).unwrap_or(0));
-                    (position + 1 >= minimum && advertised >= blocks).then_some(position + 1)
-                })
-                .unwrap_or(limit);
-            let batch = deferred
-                .volumes
-                .drain(..take)
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
+            let batch = std::mem::take(&mut deferred);
             if !download_batch(
                 &pipeline,
                 workflow,
@@ -2885,12 +2909,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         })
         .await;
-        if joined.is_err()
-            && (early_incomplete || !published.is_empty())
-            && withdraw_early(&pipeline, workflow).await?.is_none()
-        {
-            return Ok(cancelled);
-        }
         let Some(joined) = joined? else {
             return Ok(cancelled);
         };
@@ -2910,11 +2928,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
         if unordered {
-            if (early_incomplete || !published.is_empty())
-                && withdraw_early(&pipeline, workflow).await?.is_none()
-            {
-                return Ok(cancelled);
-            }
             let repair_failure = failed::unrepairable(
                 "two files claim the same archive volume",
                 policy.retain_failed_output,
@@ -2993,8 +3006,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && output_planning
         && archives.len() == 1
         && singles.is_empty()
-        && published.is_empty()
-        && !early_incomplete;
+        && extracted.is_empty();
     if attempted_overlap {
         if direct_rar5 && !verify_only && overlapped.as_ref() == archives.first() {
             let Some(path) = publish_rar5(&pipeline, workflow, &overlap_scope).await? else {
@@ -3022,9 +3034,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         for (position, archive) in archives.iter().enumerate() {
             if archive.format != "rar"
                 || extracted.iter().any(|(candidate, _)| candidate == archive)
-                || published
-                    .iter()
-                    .any(|early| same_archive(archive, &early.archive))
             {
                 continue;
             }
@@ -3051,6 +3060,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     let mut stream_destination = resumed_rar5.is_empty()
+        && extracted.is_empty()
         && direct_destination
         && !verify_only
         && !archives.is_empty()
@@ -3059,8 +3069,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     if stream_destination && policy.deobfuscate {
         stream_destination = false;
         if archives.iter().all(publication::has_path_catalog)
-            && published.is_empty()
-            && !early_incomplete
             && (archives.len() == 1 || check_multi_archive_paths)
             && archives
                 .iter()
@@ -3089,20 +3097,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             };
             stream_destination = static_names;
         }
-    }
-    if early_incomplete
-        || !published.is_empty()
-            && !(stream_destination
-                && published.iter().all(|early| {
-                    archives
-                        .iter()
-                        .any(|archive| same_archive(archive, &early.archive))
-                }))
-    {
-        if withdraw_early(&pipeline, workflow).await?.is_none() {
-            return Ok(cancelled);
-        }
-        published.clear();
     }
     let mut checked = None;
     if check_in_publication {
@@ -3136,22 +3130,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     if stream_destination {
-        let mut completed = published
-            .iter()
-            .map(|early| early.scope.clone())
-            .collect::<Vec<_>>();
-        let mut output = published.last().map(|early| early.path.clone());
+        let mut completed = Vec::new();
+        let mut output = None;
         let first_checked = checked.is_some();
         if let Some((scope, path)) = checked {
             output = Some(path);
             completed.push(scope);
         }
         for (position, archive) in archives.into_iter().enumerate() {
-            if (first_checked && position == 0)
-                || published
-                    .iter()
-                    .any(|early| same_archive(&archive, &early.archive))
-            {
+            if first_checked && position == 0 {
                 continue;
             }
             let scope = format!("{}-destination{position}", pipeline.id);
@@ -3478,10 +3465,6 @@ fn prepared_outcome(
     }))
 }
 
-fn same_archive(left: &Archive, right: &Archive) -> bool {
-    left == right
-}
-
 fn same_slot(left: &str, right: &str) -> bool {
     let (left, right) = (left.to_ascii_lowercase(), right.to_ascii_lowercase());
     left == right
@@ -3563,28 +3546,10 @@ async fn remove_other_files(pipeline: &Pipeline, workflow: &WorkflowStep) -> Res
     .await
 }
 
-async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<Option<()>> {
-    let rounds = publication::MAX_OUTPUTS.div_ceil(24 * WITHDRAW_PAGES) + 1;
-    for round in 0..rounds {
-        let Some(done) = step(workflow, &format!("withdraw early publication {round}"), {
-            let pipeline = pipeline.clone();
-            move || {
-                let pipeline = pipeline.clone();
-                async move { pipeline.withdraw_published(round).await }
-            }
-        })
-        .await?
-        else {
-            return Ok(None);
-        };
-        if done {
-            return Ok(Some(()));
-        }
-    }
-    Err(error("early publication could not be withdrawn"))
-}
-
-fn early_publication(
+/// Whether to unpack the archives of a job to staging during the download, and not straight to the
+/// destination after it. Nothing may go to the destination before all files are verified. A single
+/// archive is only whole at the end of the download, so it would gain nothing from this.
+fn unpacks_to_staging(
     sizes: &[FilePlan],
     plans: &[direct::PlannedArchive],
     policy: &crate::output::Policy,
@@ -3597,8 +3562,8 @@ fn early_publication(
         .iter()
         .filter(|plan| plan.archive.format == "rar" && plan.indices.len() == 1)
         .count();
-    !plans.is_empty()
-        && plans.len() <= MAX_EARLY_ARCHIVES
+    planned.len() < sizes.len()
+        && (2..=MAX_STAGED_ARCHIVES).contains(&plans.len())
         && single_rar < 2
         && plans.iter().all(|plan| {
             archive_enabled(policy, &plan.archive)
@@ -4091,17 +4056,15 @@ fn safe_name(name: &str) -> bool {
         && !matches!(name, "." | "..")
 }
 
-fn recovery_volume(name: &str) -> Option<usize> {
+/// The exponents of the recovery slices that the name of a volume announces.
+fn recovery_volume(name: &str) -> Option<std::ops::Range<u32>> {
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".par2")?;
     let (_, suffix) = stem.rsplit_once(".vol")?;
     let (start, count) = suffix.split_once('+')?;
-    start.parse::<u32>().ok()?;
-    count
-        .parse::<u32>()
-        .ok()
-        .filter(|&count| count > 0)
-        .map(|count| count as usize)
+    let start = start.parse::<u32>().ok()?;
+    let count = count.parse::<u32>().ok().filter(|&count| count > 0)?;
+    Some(start..start.checked_add(count)?)
 }
 
 pub(crate) fn parity_name(name: &str) -> Option<String> {
@@ -4113,34 +4076,14 @@ pub(crate) fn parity_name(name: &str) -> Option<String> {
     Some(stem.to_owned())
 }
 
-#[derive(Default)]
-struct ParityGroup {
-    key: String,
-    volumes: Vec<StagedArtifact>,
-    names: BTreeSet<String>,
-}
-
-/// The group filed under `key`, kept in key order.
-fn group_for(parity: &mut Vec<ParityGroup>, key: String) -> &mut ParityGroup {
-    let position = parity
-        .binary_search_by(|group| group.key.cmp(&key))
-        .unwrap_or_else(|position| {
-            parity.insert(
-                position,
-                ParityGroup {
-                    key,
-                    ..ParityGroup::default()
-                },
-            );
-            position
-        });
-    &mut parity[position]
-}
+/// Starts the key of volumes that share only a name: other files, or volumes that lost their first
+/// packet. It sorts after set IDs.
+const HEADLESS: char = '~';
 
 fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {
     nzb_par2::probe_set_id(prefix)
         .map(|id| hex_bytes(&id))
-        .or_else(|| parity_name(name))
+        .or_else(|| parity_name(name).map(|base| format!("{HEADLESS}{base}")))
 }
 
 fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
@@ -4257,15 +4200,17 @@ fn reusable(checked: &[CheckedFile]) -> usize {
         .count()
 }
 
+/// Gives each download with the length and the first 16 KiB of a PAR2 file the name of that file.
+/// Returns those downloads as they came, each with its new name.
 async fn match_parity_names(
     context: &Phase<'_>,
     scopes: &StagedScopes,
-    first_16k: &BTreeMap<(String, String), [u8; 16]>,
+    downloads: &Downloads,
     set: &RecoverySet<'_>,
     earlier: &BTreeSet<String>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) -> Result<()> {
+) -> Result<BTreeMap<String, Artifact>> {
     use md5::{Digest, Md5};
     use nzb_storage::RangeStore;
 
@@ -4299,8 +4244,9 @@ async fn match_parity_names(
         {
             continue;
         }
-        let digest = match first_16k.get(&(artifact.scope.clone(), artifact.key.clone())) {
-            Some(&digest) => digest,
+        let first_16k = artifact.download(downloads);
+        let digest = match first_16k.and_then(|download| download.first_16k) {
+            Some(digest) => digest,
             None => {
                 let staged = context.open_from(scopes, artifact).await?;
                 let bytes = context
@@ -4315,13 +4261,15 @@ async fn match_parity_names(
             matches.entry(*target).or_default().push(name.clone());
         }
     }
+    let mut taken = BTreeMap::new();
     for (target, mut names) in matches {
         let objects = names
             .iter()
             .map(|name| (&files[name].scope, &files[name].key))
             .collect::<BTreeSet<_>>();
         if objects.len() == 1 {
-            names.sort_by_key(|name| earlier.contains(name));
+            let new = names.iter().position(|name| !earlier.contains(name));
+            names.swap(0, new.unwrap_or(0));
             names.truncate(1);
         }
         if let [old] = names.as_slice() {
@@ -4335,11 +4283,12 @@ async fn match_parity_names(
             if old == &format!("unknown-{}", artifact.scope) {
                 *unknown -= 1;
             }
+            taken.insert(target.to_owned(), artifact.clone());
             artifact.name = target.into();
             files.insert(artifact.name.clone(), artifact);
         }
     }
-    Ok(())
+    Ok(taken)
 }
 
 async fn normalize_archive_outputs(

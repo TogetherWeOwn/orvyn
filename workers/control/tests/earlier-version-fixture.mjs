@@ -1,15 +1,16 @@
-/// Saves the results of a job's first attempt the way an earlier version did. That version accepted
-/// every file, and it did not say which object it checked. In "kept", "planned" and "extra" it took
-/// over after this version's check: it kept a damaged archive, saved a publication plan, or published
-/// two files and lost that result. In "early" it published an archive before its PAR2 check, and in
-/// "recorded" it ended the attempt. In "returned" it also took over the next attempt. In "early",
-/// "extra" and "returned" its last writes land when the job is about to end. In "cleaned" only its
-/// cleanup is left. A step that ran out of time does not stop, so it goes on beside this version.
-/// In "late" and "denied" its queue had also read how the first attempt ended, and it saves that
-/// when the second attempt has published. In "cleared" its cleanup ends between two publications,
-/// and then it takes over the second one. In "beside" it put the job in history while the first
-/// attempt still ran, and it publishes that attempt to the folder of the owner's retry. In "replaced"
-/// it started the retry itself beside the first attempt, and this version takes over both runs.
+/// Saves the results of a job's first attempt the way an earlier version did. That version
+/// accepted every file, and it did not say which object it checked, or which download had
+/// checksums. In "kept", "planned" and "extra" it took over after this version's check: it kept a
+/// damaged archive, saved a publication plan, or published two files and lost that result. In
+/// "early" it published an archive before its PAR2 check, and in "recorded" it ended the attempt.
+/// In "returned" it also took over the next attempt. In "early", "extra" and "returned" its last
+/// writes land when the job is about to end. In "cleaned" only its cleanup is left. A step that
+/// ran out of time does not stop, so it goes on beside this version. In "late" and "denied" its
+/// queue had also read how the first attempt ended, and it saves that when the second attempt has
+/// published. In "cleared" its cleanup ends between two publications, and then it takes over the
+/// second one. In "beside" it put the job in history while the first attempt still ran, and it
+/// publishes that attempt to the folder of the owner's retry. In "replaced" it started the retry
+/// itself beside the first attempt, and this version takes over both runs.
 export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
   const { DB, STAGING, COMPLETED, PIPELINE } = env;
   const state = `_staging/${id}-overlap0-rar5/manifest.json`;
@@ -105,8 +106,12 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
     }
     if (name.startsWith("download from file ")) {
       const result = await callback(context);
+      if (mode === "early" && !lost) {
+        lost = true;
+        await publish("first/first.txt", "published by the earlier version");
+      }
       for (const committed of result.committed) {
-        const { etag, ...artifact } = committed.artifact;
+        const { etag, checked: known, ...artifact } = committed.artifact;
         if (mode === "digest" && artifact.name === "film.bin") {
           delete artifact.crcs;
           const key = `_staging/${artifact.scope}/${artifact.key}`;
@@ -133,10 +138,6 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
           .bind(`job-${id.slice(4).split("").reverse().join("")}`, id).run();
       }
       return files.filter((file) => !file.name.endsWith(".par2"));
-    }
-    if (name === "publish verified archive 0" && mode === "early") {
-      await publish("first/first.txt", "published by the earlier version");
-      return { Published: "" };
     }
     if (name === "extract archive 0" && mode === "kept") {
       await publish("stale.bin", "published by the earlier version");

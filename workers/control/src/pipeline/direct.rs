@@ -3,9 +3,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use futures_channel::oneshot;
 use futures_util::{stream, StreamExt};
 
-use super::{
-    checks::EarlyIndexes, volumes, Archive, Artifact, FilePlan, Phase, Pipeline, WorkflowStep,
-};
+use super::{volumes, Archive, Artifact, FilePlan, Phase, Pipeline, WorkflowStep};
 use crate::runtime::step;
 
 #[derive(Default)]
@@ -80,11 +78,14 @@ pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
                             name: name.into(),
                             bytes: 0,
                             complete: false,
+                            verbatim: false,
+                            loss: None,
                             digest: None,
                             crcs: None,
                             etag: None,
                             landed_ms: None,
                             unproven: false,
+                            checked: false,
                         },
                     )
                 })
@@ -189,6 +190,9 @@ impl nzb_unpack::VolumeSource for DirectVolumes<'_, '_> {
     }
 }
 
+/// Unpacks archives to staging as soon as they are downloaded. Nobody has verified them yet, so the
+/// caller publishes this output only after the whole job is verified, and only that of archives that
+/// PAR2 did not replace.
 pub(super) async fn run(
     pipeline: &Pipeline,
     workflow: &WorkflowStep,
@@ -253,108 +257,4 @@ pub(super) async fn run(
         .filter_map(std::future::ready)
         .collect()
         .await
-}
-
-pub(super) struct Published {
-    pub(super) archive: Archive,
-    pub(super) scope: String,
-    pub(super) path: String,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-enum Early {
-    Published(String),
-    Skipped,
-    Incomplete,
-}
-
-pub(super) async fn publish_verified(
-    pipeline: &Pipeline,
-    workflow: &WorkflowStep,
-    files: Rc<Ready>,
-    plans: Vec<PlannedArchive>,
-    parity: Vec<usize>,
-    job_files: std::collections::BTreeSet<String>,
-) -> (Vec<Published>, bool) {
-    let parity = Rc::new(parity);
-    let job_files = Rc::new(job_files);
-    let indexes = Rc::new(EarlyIndexes::default());
-    let mut published: Vec<Published> = Vec::new();
-    for (number, plan) in plans.into_iter().enumerate() {
-        let plan = Rc::new(plan);
-        let scope = format!("{}-verified{number}", pipeline.id);
-        let completed = published
-            .iter()
-            .map(|entry| entry.scope.clone())
-            .collect::<Vec<_>>();
-        let early = step(workflow, &format!("publish verified archive {number}"), {
-            let (pipeline, files, plan, parity, scope, job_files, indexes) = (
-                pipeline.clone(),
-                files.clone(),
-                plan.clone(),
-                parity.clone(),
-                scope.clone(),
-                job_files.clone(),
-                indexes.clone(),
-            );
-            move || {
-                let (pipeline, files, plan, parity, scope, completed, job_files, indexes) = (
-                    pipeline.clone(),
-                    files.clone(),
-                    plan.clone(),
-                    parity.clone(),
-                    scope.clone(),
-                    completed.clone(),
-                    job_files.clone(),
-                    indexes.clone(),
-                );
-                async move {
-                    let Some(archive) = plan.ready_archive(&files).await else {
-                        return Ok(Early::Skipped);
-                    };
-                    let mut parity_files = Vec::new();
-                    for &index in parity.iter() {
-                        parity_files.extend(files.wait(index).await);
-                    }
-                    Ok(
-                        match pipeline
-                            .publish_verified(
-                                &scope,
-                                &archive,
-                                &parity_files,
-                                &completed,
-                                &job_files,
-                                &indexes,
-                            )
-                            .await
-                        {
-                            Ok(Some(Some(path))) => Early::Published(path),
-                            Ok(Some(None)) => Early::Skipped,
-                            Ok(None) | Err(_) => {
-                                worker::console_warn!(
-                                    "Could not finish publishing a verified archive early"
-                                );
-                                Early::Incomplete
-                            }
-                        },
-                    )
-                }
-            }
-        })
-        .await
-        .unwrap_or(Early::Incomplete);
-        match early {
-            Early::Skipped => {}
-            Early::Published(path) => match plan.ready_archive(&files).await {
-                Some(archive) => published.push(Published {
-                    archive,
-                    scope,
-                    path,
-                }),
-                None => return (published, true),
-            },
-            Early::Incomplete => return (published, true),
-        }
-    }
-    (published, false)
 }

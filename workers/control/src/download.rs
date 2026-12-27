@@ -9,6 +9,7 @@ use std::{
 
 use futures_util::{
     future::{join_all, select, Either},
+    lock::{Mutex, MutexGuard},
     StreamExt,
 };
 #[cfg(feature = "articles-worker")]
@@ -36,7 +37,7 @@ mod provider_gate;
 
 use crate::{
     bounded, config,
-    db::{Db, ServerCounters},
+    db::{Db, PendingCounters, ServerCounters, ServerTotals},
     error,
     part_crc::PartCrc,
     pipeline::{DigestCheckpoint, DownloadHash, Phase},
@@ -72,52 +73,78 @@ const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
 const STATS_FLUSH_MS: u64 = 15_000;
 
-#[derive(Default)]
-struct PendingStats {
-    servers: BTreeMap<(String, u16), crate::db::ServerTotals>,
-    since: u64,
-}
-
 thread_local! {
-    static PENDING_STATS: RefCell<PendingStats> = RefCell::new(PendingStats::default());
+    static UNSAVED_COUNTERS: RefCell<PendingCounters> = const { RefCell::new(PendingCounters::new()) };
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
     static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
 }
 
-fn add_stats(server: &config::Server, counters: &ServerCounters) {
-    PENDING_STATS.with_borrow_mut(|pending| {
-        if pending.servers.is_empty() {
-            pending.since = worker::Date::now().as_millis();
-        }
-        pending
-            .servers
-            .entry((server.host_key(), server.port))
-            .or_default()
-            .add(counters);
-    });
+/// Server counters one step has not written yet. Lanes share an isolate, so each step keeps its
+/// own: no other lane can take them, and a checkpoint covers everything its step has read.
+pub(crate) struct StepCounters {
+    servers: RefCell<PendingCounters>,
+    since: Cell<u64>,
+    /// Held while counters are being written, so a checkpoint waits for a write that has them.
+    writing: Mutex<()>,
 }
 
-pub(crate) async fn flush_stats(db: &Db, force: bool) {
-    let now = worker::Date::now().as_millis();
-    let servers = PENDING_STATS.with_borrow_mut(|pending| {
-        if pending.servers.is_empty()
-            || (!force && now.saturating_sub(pending.since) < STATS_FLUSH_MS)
-        {
-            return BTreeMap::new();
+impl StepCounters {
+    /// Starts with what the last write of an earlier step could not save.
+    pub(crate) fn begin() -> Self {
+        Self {
+            servers: RefCell::new(UNSAVED_COUNTERS.take()),
+            since: Cell::new(worker::Date::now().as_millis()),
+            writing: Mutex::new(()),
         }
-        std::mem::take(&mut pending.servers)
-    });
-    if servers.is_empty() {
-        return;
     }
-    if db.add_server_stats(&servers).await.is_err() {
-        observability::note("server_counters_write_failed");
-        PENDING_STATS.with_borrow_mut(|pending| {
-            pending.since = now;
-            for (key, totals) in servers {
-                pending.servers.entry(key).or_default().merge(&totals);
-            }
-        });
+
+    fn add(&self, server: &config::Server, generation: u32, counters: &ServerCounters) {
+        let mut servers = self.servers.borrow_mut();
+        if servers.is_empty() {
+            self.since.set(worker::Date::now().as_millis());
+        }
+        let mut totals = ServerTotals::default();
+        totals.add(counters);
+        servers.add((server.host_key(), server.port, Some(generation)), &totals);
+    }
+
+    /// Puts back counters that could not be written.
+    pub(crate) fn restore(&self, unsaved: PendingCounters) {
+        self.since.set(worker::Date::now().as_millis());
+        self.servers.borrow_mut().append(unsaved);
+    }
+
+    async fn flush(&self, db: &Db) {
+        let servers = self.servers.take();
+        if db.add_server_stats(&servers).await.is_err() {
+            observability::note("server_counters_write_failed");
+            self.restore(servers);
+        }
+    }
+
+    async fn flush_due(&self, db: &Db) {
+        let age = worker::Date::now()
+            .as_millis()
+            .saturating_sub(self.since.get());
+        if self.servers.borrow().is_empty() || age < STATS_FLUSH_MS {
+            return;
+        }
+        if let Some(_writing) = self.writing.try_lock() {
+            self.flush(db).await;
+        }
+    }
+
+    pub(crate) async fn finish(self, db: &Db) {
+        self.flush(db).await;
+        UNSAVED_COUNTERS.with_borrow_mut(|unsaved| unsaved.append(self.servers.into_inner()));
+    }
+
+    /// Takes the counters to write together with a part checkpoint, once no other write has them.
+    /// A resumed step does not read a checkpointed part again, so its counters must not live only
+    /// in this isolate. Keep the guard until they are written or restored.
+    pub(crate) async fn checkpoint(&self) -> (MutexGuard<'_, ()>, PendingCounters) {
+        let writing = self.writing.lock().await;
+        (writing, self.servers.take())
     }
 }
 
@@ -224,6 +251,13 @@ pub struct ArticleMeta {
     pub bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
+    /// The article matched a checksum that its poster gave it. In [`Cursor::meta`], every article
+    /// of the file so far did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
+    /// The checksum of the whole file, when the poster gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_crc32: Option<u32>,
 }
 
 struct Article {
@@ -2003,6 +2037,8 @@ fn decode(body: &[u8]) -> Option<Article> {
             size: info.file_size,
             bytes: info.bytes_written,
             crc32: Some(info.crc32),
+            checked: info.checked,
+            file_crc32: info.file_crc32,
         },
         body: decoded,
     })
@@ -2050,6 +2086,8 @@ impl LaneProvider {
             }
             _ => {
                 let live = source.db.live_controls().await?;
+                let mut generations = source.generations.borrow_mut();
+                generations.observe(source.servers, &live);
                 config::decode_cached(source.env, "live", live.sealed)?
             }
         };
@@ -2083,6 +2121,7 @@ impl LaneProvider {
             .map(|(_, client)| client);
         let charged = Cell::new(crate::provider_usage::Transfer::default());
         let ids = ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let generation = source.counter_generation(index).await;
         let ReadBatch {
             envelope,
             output,
@@ -2130,7 +2169,7 @@ impl LaneProvider {
                 Reply::Missing
             })
             .collect();
-        add_stats(server, &counters);
+        source.counters.add(server, generation, &counters);
         let bytes = u64::from(envelope.batch.wire_bytes);
         if let Some(ms) = envelope.batch.wire_ms {
             crate::meter::wire(bytes, u64::from(ms));
@@ -2178,7 +2217,12 @@ async fn fetch_batch(
         "articles"
     };
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
-    let mut result = loop {
+    let (mut result, generation) = loop {
+        let generation = if batch.stat {
+            0
+        } else {
+            source.counter_generation(server).await
+        };
         crate::meter::service_call();
         let result = if source.providers {
             provider_batch(source.env, target, route, &body, batch.shard).await
@@ -2198,7 +2242,7 @@ async fn fetch_batch(
             429 => {}
             // Halfway through a deploy or a revert the provider object can be older than this lane.
             404 if source.share > 1 && !waited => {}
-            _ => break result,
+            _ => break (result, generation),
         }
         source
             .wait(1_000)
@@ -2237,13 +2281,13 @@ async fn fetch_batch(
         let (envelope, bodies, counters) =
             decode_batch(source.env, &mut payload, ids.len(), batch.stat).await?;
         if !batch.stat {
-            add_stats(&source.servers[server], &counters);
+            source.counters.add(target, generation, &counters);
         }
         (envelope, bodies.into_iter())
     } else {
         let mut envelope = payload.header::<Envelope<ArticleMeta>>().await?;
         if let Some(counters) = envelope.counters.take() {
-            add_stats(&source.servers[server], &counters);
+            source.counters.add(target, generation, &counters);
         }
         (envelope, Vec::new().into_iter())
     };
@@ -2378,7 +2422,36 @@ struct DownloadControls {
     settings: Rc<config::Settings>,
 }
 
+/// The counter reset generation of each server, as of `read_at`.
+#[derive(Default)]
+struct CounterGenerations {
+    read_at: u64,
+    servers: [u32; config::MAX_SERVERS],
+}
+
+impl CounterGenerations {
+    fn observe(&mut self, servers: &[config::Server], live: &crate::db::LiveControls) {
+        if live.read_at < self.read_at {
+            return;
+        }
+        for (generation, server) in self.servers.iter_mut().zip(servers) {
+            let name = format!("{}:{}", server.host_key(), server.port);
+            *generation = live
+                .counter_resets
+                .lines()
+                .filter_map(|line| line.rsplit_once('='))
+                .find(|(reset, _)| *reset == name)
+                .and_then(|(_, generation)| generation.parse().ok())
+                .unwrap_or(0);
+        }
+        self.read_at = live.read_at;
+    }
+}
+
 struct ArticleSource<'a> {
+    counters: &'a StepCounters,
+    generations: RefCell<CounterGenerations>,
+    reading_generations: Mutex<()>,
     service: Fetcher,
     env: &'a Env,
     db: &'a Db,
@@ -2420,6 +2493,25 @@ fn shared_limit(limit: u32, share: u32) -> u32 {
 }
 
 impl ArticleSource<'_> {
+    /// The generation to count a batch in, checked right before the batch is sent. It is read again
+    /// once a control refresh (five seconds) has passed since the last successful read started. That
+    /// is a refresh interval, not a bound on its age: after a reset, a slow answer or repeated errors
+    /// can leave batches uncounted until a fresh read succeeds. Batches that wait together share one
+    /// read.
+    async fn counter_generation(&self, server: usize) -> u32 {
+        let _reading = self.reading_generations.lock().await;
+        let age = worker::Date::now()
+            .as_millis()
+            .saturating_sub(self.generations.borrow().read_at);
+        if age >= self.control_refresh_ms() {
+            match self.db.live_controls().await {
+                Ok(live) => self.generations.borrow_mut().observe(self.servers, &live),
+                Err(_) => observability::note("counter_generation_read_failed"),
+            }
+        }
+        self.generations.borrow().servers[server]
+    }
+
     fn control_refresh_ms(&self) -> u64 {
         let interval = Duration::from_millis(CONTROL_REFRESH_MS);
         crate::runtime::poll_interval(self.env, interval).as_millis() as u64
@@ -2435,6 +2527,7 @@ impl ArticleSource<'_> {
                 .await
                 .map_err(|_| download_error("could not read the bandwidth limit"))?,
         };
+        self.generations.get_mut().observe(self.servers, &live);
         let settings = config::decode_cached(self.env, "live", live.sealed)
             .map_err(|_| download_error("could not read the bandwidth limit"))?;
         let bandwidth = settings.bandwidth(live.speed_limit, now);
@@ -2773,7 +2866,7 @@ impl ArticleSource<'_> {
                 remaining.div_ceil(u64::from(limit))
             };
             let delay = global_delay.max(deadline.saturating_sub(now));
-            flush_stats(self.db, false).await;
+            self.counters.flush_due(self.db).await;
             if wire_bytes != 0 && rate_sample_due(self.id, now) {
                 let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay)
                     * u64::from(self.share);
@@ -2845,9 +2938,107 @@ pub struct Cursor {
     pub partial: bool,
     #[serde(default)]
     pub missing_articles: usize,
+    /// The ranges that did not arrive, in order, each as `start end`. Between them are the ranges that
+    /// had no checksum, each as `start?end`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss: Option<String>,
+}
+
+/// What is known of a file with lost or unchecked articles. A checkpoint holds it as text, because the
+/// code for one more serialized type does not fit in the size limit of the archive Worker.
+#[derive(Default)]
+pub struct Loss {
+    /// The ranges that did not arrive, in order.
+    pub gaps: Vec<(u64, u64)>,
+    /// The ranges that arrived without a checksum, in order.
+    unchecked: Vec<(u64, u64)>,
+    /// The checksums that the poster gave for the whole file. Two of them contradict each other, and
+    /// the file has at most one of them.
+    pub checksums: Vec<u32>,
+}
+
+const MAX_LOSS_TEXT: usize = 64 * 1024;
+
+impl Loss {
+    /// Reads what [Cursor::loss] writes.
+    pub fn read(text: &str) -> Self {
+        let (gaps, checksums) = text.split_once('=').unwrap_or((text, ""));
+        let numbers = |text: &str| -> Vec<u64> {
+            text.split_ascii_whitespace().flat_map(str::parse).collect()
+        };
+        let mut loss = Self::default();
+        for gap in numbers(gaps).as_chunks::<2>().0 {
+            match loss.gaps.last_mut() {
+                Some(last) if last.1 == gap[0] => last.1 = gap[1],
+                _ => loss.gaps.push((gap[0], gap[1])),
+            }
+        }
+        loss.unchecked = gaps
+            .split_ascii_whitespace()
+            .filter_map(|range| {
+                let (start, end) = range.split_once('?')?;
+                Some((start.parse().ok()?, end.parse().ok()?))
+            })
+            .collect();
+        loss.checksums = numbers(checksums)
+            .into_iter()
+            .map(|crc32| crc32 as u32)
+            .collect();
+        loss
+    }
+
+    /// The ranges whose bytes nothing vouches for, in order.
+    pub fn unknown(&self) -> Vec<(u64, u64)> {
+        let mut unknown = [&self.gaps[..], &self.unchecked].concat();
+        unknown.sort_unstable();
+        unknown
+    }
 }
 
 impl Cursor {
+    /// What did not arrive or had no checksum, as [Loss] reads it.
+    pub fn loss(&self) -> Option<String> {
+        let mut text = self.loss.clone()? + "=";
+        let checksums = self
+            .meta
+            .iter()
+            .flat_map(|meta| [meta.file_crc32, meta.crc32]);
+        for crc32 in checksums.flatten() {
+            text.push_str(&format!(" {crc32}"));
+        }
+        Some(text)
+    }
+
+    /// Notes a range that arrived without a checksum. Many posters give none, so neighbours are joined.
+    fn doubt(&mut self, start: u64, end: u64) {
+        let loss = self.loss.get_or_insert_default();
+        let joined = loss.strip_suffix(&format!("?{start} ")).map(str::len);
+        match joined {
+            Some(length) => loss.truncate(length),
+            None if loss.len() < MAX_LOSS_TEXT => loss.push_str(&start.to_string()),
+            None => return,
+        }
+        loss.push_str(&format!("?{end} "));
+    }
+
+    /// Keeps the checksum of the whole file that this article gives. Any article can have it, and
+    /// articles can be lost before or after it.
+    fn record(&mut self, article: &ArticleMeta) {
+        // Some posters repeat the checksum of the article here.
+        let Some(crc32) = article
+            .file_crc32
+            .filter(|_| article.file_crc32 != article.crc32)
+        else {
+            return;
+        };
+        if let Some(meta) = &mut self.meta {
+            if *meta.file_crc32.get_or_insert(crc32) != crc32 {
+                // The meta of a file has no checksum of an article, so the field has room for this.
+                meta.crc32 = Some(crc32);
+            }
+        }
+    }
+
     pub fn at_end(&self, file: &nzb_index::NzbFile) -> bool {
         self.segment == file.segments().len()
             && self.consumed == 0
@@ -2884,7 +3075,7 @@ impl FileStream<'_> {
         let mut body = Vec::with_capacity(PART_SIZE);
         let mut crc = PartCrc::new(tracked && !self.cursor.partial);
         let appended = self.append(&mut body, &mut crc, more_parts).await;
-        flush_stats(self.source.db, appended.is_err()).await;
+        self.source.counters.flush_due(self.source.db).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
         Ok((body, done, crc))
     }
@@ -2935,6 +3126,8 @@ impl FileStream<'_> {
                 offset: cursor.offset,
                 bytes: body.len(),
                 crc32: None,
+                // The cursor already has what is known of this article.
+                checked: true,
                 ..meta.clone()
             },
             body,
@@ -2995,12 +3188,13 @@ impl FileStream<'_> {
                 continue;
             };
             let meta = &article.meta;
-            if let Some(first) = &self.cursor.meta {
+            if let Some(first) = &mut self.cursor.meta {
                 if first.name != meta.name || first.size != meta.size {
                     return Err(download_error(
                         "yEnc filename or size changed within a file",
                     ));
                 }
+                first.checked &= meta.checked;
             } else {
                 if meta.size > self.max_size {
                     return Err(download_error(
@@ -3009,6 +3203,7 @@ impl FileStream<'_> {
                 }
                 self.cursor.meta = Some(ArticleMeta {
                     crc32: None,
+                    file_crc32: None,
                     ..meta.clone()
                 });
                 if self.output.quick_verify_ignored(&meta.name)
@@ -3017,6 +3212,7 @@ impl FileStream<'_> {
                     self.hash = None;
                 }
             }
+            self.cursor.record(meta);
             let accounted = meta.offset + self.cursor.consumed as u64;
             if accounted < self.cursor.offset || self.cursor.consumed > article.body.len() {
                 return Err(download_error("overlapping or out-of-order yEnc segments"));
@@ -3026,6 +3222,10 @@ impl FileStream<'_> {
                 continue;
             }
             let start = self.cursor.consumed;
+            if start == 0 && !meta.checked {
+                let from = self.cursor.offset;
+                self.cursor.doubt(from, from + article.body.len() as u64);
+            }
             let end = (start + remaining).min(article.body.len());
             let decoded = &article.body[start..end];
             if let Some(hash) = self.hash.as_mut().filter(|_| !self.cursor.partial) {
@@ -3055,9 +3255,14 @@ impl FileStream<'_> {
 
     fn fill_gap(&mut self, end: u64, remaining: usize, body: &mut Vec<u8>, crc: &mut PartCrc) {
         let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
-        self.cursor.partial |= count != 0;
+        let start = self.cursor.offset;
         self.cursor.offset += count;
         if count != 0 {
+            self.cursor.partial = true;
+            let loss = self.cursor.loss.get_or_insert_default();
+            if loss.len() < MAX_LOSS_TEXT {
+                loss.push_str(&format!("{start} {} ", start + count));
+            }
             crc.skip();
         }
         body.resize(body.len() + count as usize, 0);
@@ -3147,6 +3352,9 @@ impl<'a> ArticleSource<'a> {
             stat,
             cancel: &context.cancel,
             controls: None,
+            counters: &context.counters,
+            generations: RefCell::default(),
+            reading_generations: Mutex::new(()),
             next_peer: 0,
             snapshot: context.snapshot_digest(),
             local: None,
@@ -3165,53 +3373,30 @@ impl<'a> ArticleSource<'a> {
 
 pub struct FileProbe {
     pub meta: ArticleMeta,
-    pub parity_set: Option<[u8; 16]>,
+    pub parity_header: bool,
 }
 
-/// Read the first article of each file. A file has no probe when that article is missing.
-/// Files share a request only while the same providers can still have their posts.
-pub async fn probe_files(
+pub async fn probe_file(
     env: &Env,
     context: &crate::pipeline::Phase<'_>,
-    files: &[&nzb_index::NzbFile],
+    file: &nzb_index::NzbFile,
     settings: &config::Settings,
     progress: u64,
-) -> nzb_storage::Result<Vec<Option<FileProbe>>> {
-    let mut probes: Vec<_> = files.iter().map(|_| None).collect();
-    let now = worker::Date::now().as_millis();
-    let mut firsts: Vec<_> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(position, file)| Some((position, file.date, file.segments().first()?)))
-        .collect();
-    while let Some(&(_, date, _)) = firsts.first() {
-        let age = config::age_days(date, now);
-        let (posts, others): (Vec<_>, Vec<_>) = firsts
-            .into_iter()
-            .partition(|&(_, other, _)| config::age_days(other, now) == age);
-        firsts = others;
-        // Time passes before each request, so the newest post decides who can still have them.
-        let newest = posts.iter().map(|&(_, date, _)| date).max();
-        let posted_at = newest.unwrap_or(date);
-        let mut source = ArticleSource::new(env, context, settings, posted_at, false)
-            .map_err(|_| download_error("could not open an article source"))?;
-        for wave in posts.chunks(MAX_WAVE) {
-            let segments: Vec<_> = wave.iter().map(|&(_, _, first)| first.clone()).collect();
-            let articles = source.fetch_bodies(&segments, progress).await?;
-            for (&(position, ..), article) in wave.iter().zip(articles) {
-                probes[position] = article
-                    .filter(|article| {
-                        article.meta.offset == 0
-                            && (article.body.len() >= 64 || article.meta.size < 64)
-                    })
-                    .map(|article| FileProbe {
-                        parity_set: nzb_par2::probe_set_id(&article.body),
-                        meta: article.meta,
-                    });
-            }
-        }
+) -> Option<FileProbe> {
+    let first = file.segments().first()?;
+    let mut source = ArticleSource::new(env, context, settings, file.date, false).ok()?;
+    let article = source
+        .fetch_bodies(std::slice::from_ref(first), progress)
+        .await
+        .ok()?
+        .pop_front()??;
+    if article.meta.offset != 0 || (article.body.len() < 64 && article.meta.size >= 64) {
+        return None;
     }
-    Ok(probes)
+    Some(FileProbe {
+        meta: article.meta,
+        parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
+    })
 }
 
 pub async fn missing_articles(

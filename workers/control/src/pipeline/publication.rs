@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use worker::Result;
 
 use super::{
-    checks, manifest_key, saved_names, storage_error, Archive, Artifact, Hold, Phase, Pipeline,
-    MAX_INDEX, MAX_MANIFEST,
+    manifest_key, saved_names, storage_error, Archive, Artifact, Hold, Phase, Pipeline, MAX_INDEX,
+    MAX_MANIFEST,
 };
 use crate::{
     api::{self, Params},
@@ -220,45 +220,6 @@ impl Pipeline {
                 }
             }
             Ok(true)
-        })
-        .await
-    }
-
-    pub(super) async fn publish_verified(
-        &self,
-        scope: &str,
-        archive: &Archive,
-        parity: &[Artifact],
-        completed: &[String],
-        job_files: &BTreeSet<String>,
-        indexes: &checks::EarlyIndexes,
-    ) -> Result<Option<Option<String>>> {
-        self.phase("Publishing", async |context| {
-            let settings = context.settings()?;
-            if !checks::volumes_match_parity(
-                self,
-                context,
-                &settings.output,
-                archive,
-                parity,
-                job_files,
-                indexes,
-            )
-            .await?
-                || (settings.output.deobfuscate
-                    && !archive_names_are_static(context, &settings.output, archive).await?)
-                || context.resumable_rar5(archive).await?.is_some()
-            {
-                return Ok(None);
-            }
-            context
-                .journal()
-                .track(&manifest_key(scope), None)
-                .await
-                .map_err(storage_error)?;
-            self.destination_sink(context, &settings, scope, archive, completed)
-                .await
-                .map(Some)
         })
         .await
     }
@@ -1019,7 +980,9 @@ async fn rename(
     {
         let mut signatures = stream::iter(batch.iter().enumerate())
             .filter(|(_, artifact)| {
-                futures_util::future::ready(!policy.rename_ignored(&artifact.name))
+                futures_util::future::ready(
+                    !artifact.verbatim && !policy.rename_ignored(&artifact.name),
+                )
             })
             .map(|(index, artifact)| async move {
                 let (stem, extension) = output::stem_ext(&artifact.name);
@@ -1071,7 +1034,7 @@ async fn rename(
         artifact.name = policy.file_path(folder, &name, &extension);
     }
     for (index, artifact) in batch.iter_mut().enumerate() {
-        if renamed.contains(&index) {
+        if renamed.contains(&index) || artifact.verbatim {
             continue;
         }
         let (folder, leaf) = artifact

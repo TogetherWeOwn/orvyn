@@ -698,11 +698,14 @@ async fn run_slice(
                 name: path,
                 bytes: catalog.member.size,
                 complete: true,
+                verbatim: false,
+                loss: None,
                 digest: None,
                 crcs: None,
                 etag: None,
                 landed_ms: None,
                 unproven: false,
+                checked: true,
             };
             finish_member(context, scope, &object, output, &catalog, &state).await?;
         }
