@@ -422,6 +422,15 @@ impl Lists {
     }
 }
 
+pub(super) fn combine_parts(bytes: u64, parts: &[u32]) -> u32 {
+    let runs = parts
+        .iter()
+        .zip((0..bytes).step_by(PART_SIZE))
+        .map(|(&crc, offset)| (crc, (bytes - offset).min(PART_SIZE as u64)))
+        .collect::<Vec<_>>();
+    nzb_unpack::combine_crc32(&runs)
+}
+
 pub(super) async fn sfv_crc(
     context: &Phase<'_>,
     file: &Artifact,
@@ -446,13 +455,7 @@ pub(super) async fn sfv_crc(
                 && object.version() == version
                 && object.etag() == recorded.etag
         }) {
-            let runs = recorded
-                .parts
-                .iter()
-                .zip((0..file.bytes).step_by(PART_SIZE))
-                .map(|(&crc, offset)| (crc, (file.bytes - offset).min(part_size)))
-                .collect::<Vec<_>>();
-            return Ok(nzb_unpack::combine_crc32(&runs));
+            return Ok(combine_parts(file.bytes, &recorded.parts));
         }
     }
     if let Some(lists) = lists {

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 const hash = (body) => createHash("sha256").update(body).digest("hex");
 
 export async function promisedBytesSmoke(context) {
-  const { addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, save, settings, staging, yencFrame } = context;
+  const { addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, save, settings, stagedHeads, staging, yencFrame } = context;
   let posted = 0;
   // A file in articles of the given sizes. Lost articles are in the NZB, but not on the server. `sums` has one
   // mark for each article: the checksum of the whole file that it gives. `w` is the one of the film, `b` the
@@ -333,7 +333,7 @@ export async function promisedBytesSmoke(context) {
 
   check("independent checked CRC alone", [extraFile(extra, { sums: "--b", bare: [] })], true, []);
   check("independent checked CRC first", [extraFile(extra, { sums: "b--", bare: [] })], true, []);
-  check("independent matching CRC alone", [extraFile(received, { sums: "--b", bare: [] })], false, []);
+  check("independent matching CRC alone", [{ ...extraFile(received, { sums: "--b", bare: [] }), noHead: true }], false, []);
   check("independent matching CRC first", [extraFile(received, { sums: "b--", bare: [] })], false, []);
 
   // Each case runs in one of the four modes: with articles that the lane decodes or that arrive decoded, and
@@ -364,6 +364,9 @@ export async function promisedBytesSmoke(context) {
       const found = new Map(await Promise.all(objects.map(async ({ key }) =>
         [key.startsWith(folder) ? key.slice(folder.length) : `outside ${key}`, hash(Buffer.from(await (await bucket.get(key)).arrayBuffer()))])));
       const problems = [];
+      if (downloads[0].noHead && stagedHeads.some((key) => key.startsWith(`_staging/${id}-d`))) {
+        problems.push("unexpected HEAD for a fresh single PUT");
+      }
       if (status === "Failed") {
         if (objects.length) problems.push(`failed with ${[...found.keys()].join(", ")}`);
         if (refuse === false) problems.push(`refused: ${fail_message}`);

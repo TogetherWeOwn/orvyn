@@ -6914,7 +6914,7 @@ const publishClaim = (db, bucket, settings) => publishClaimSmoke({
 });
 
 const promisedBytes = (bucket, staging, settings) => promisedBytesSmoke({
-  addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, settings, staging, yencFrame,
+  addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, settings, stagedHeads, staging, yencFrame,
   save: () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) }),
 });
 

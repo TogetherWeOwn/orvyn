@@ -19,6 +19,8 @@ Checkouts can share one `CARGO_TARGET_DIR`: `.cargo/config.toml` gives each chec
 
 Run `bash ops/workerd-smoke.sh` alone for a local build without the size-optimization pass, or `--built` after `bash .github/scripts/build-workers.sh`. Set `NZB_SMOKE_BYTES=2147483661` for a 2 GiB multipart transfer or `NZB_SMOKE_ACTIVE=1` to exercise pause, resume and cancellation.
 
+The `promised-bytes` workerd shard rotates cases across four modes by default, so each case runs once. For a full check after building the Workers, run `PROMISED_BYTES=0,1,2,3 node workers/control/tests/workerd.mjs "$(command -v wrangler)" promised-bytes`. This runs every case with raw and decoded articles, each with recovery volumes fetched up front and on demand. Set `PROMISED_CASE` to a regular expression to select case names.
+
 ## Running the Workers locally
 
 Put local settings in `workers/control/.dev.vars` (ignored by git; see `.env.example` for the names), then from the workspace root:

@@ -498,14 +498,19 @@ impl Artifact {
         }
     }
 
-    async fn check_whole_crc(&mut self, context: &Phase<'_>) -> Result<()> {
+    async fn check_whole_crc(&mut self, context: &Phase<'_>, fresh: bool) -> Result<()> {
         if !self.complete {
             return Ok(());
         }
         // Individually valid articles can come from different versions of the file.
         let claims = self.loss().checksums;
         if !claims.is_empty() {
-            let crc32 = checks::sfv_crc(context, self, None).await?;
+            // The write response binds the part CRCs to this generation. Later checks
+            // must confirm that storage still has it before reusing them.
+            let crc32 = match &self.crcs {
+                Some(crcs) if fresh => checks::combine_parts(self.bytes, &crcs.parts),
+                _ => checks::sfv_crc(context, self, None).await?,
+            };
             self.checked = claims == [crc32];
         }
         Ok(())
@@ -1549,6 +1554,7 @@ impl Pipeline {
                 }
             }
         }
+        let fresh = generation.is_some() && (!single || found.is_none());
         let landed = landed.unwrap_or_else(crate::meter::now);
         if !single {
             journal.track(&key, None).await.map_err(storage_error)?;
@@ -1611,7 +1617,7 @@ impl Pipeline {
         {
             return Err(error("download has conflicting whole-file checksums"));
         }
-        artifact.check_whole_crc(context).await?;
+        artifact.check_whole_crc(context, fresh).await?;
         Ok(artifact)
     }
 
@@ -1965,7 +1971,7 @@ impl Pipeline {
                             // What is lost of it is zeros in the file. That does not prove that
                             // the download is the file.
                             let same = artifact.clone();
-                            artifact.check_whole_crc(context).await?;
+                            artifact.check_whole_crc(context, false).await?;
                             agreed.insert(stand_in::pair(&same, name));
                             if files
                                 .iter()
