@@ -2,12 +2,15 @@
 //   node paused-download.mjs <wrangler> [case...]     VERBOSE=1 prints what happens
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { migrate } from "./migrations.mjs";
+import { par2Index } from "./par2-index.mjs";
 
 const [, , wrangler, ...wanted] = process.argv;
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(wrangler))("miniflare");
@@ -41,7 +44,11 @@ class Bench {
   }
 
   async start() {
+    const restart = Boolean(this.mf);
+    if (restart) await this.mf.dispose();
+    else this.storage = await mkdtemp(join(tmpdir(), "paused-"));
     this.mf = new Miniflare(convertV4MiniflareOptions({
+      resourcePersistencePath: this.storage,
       handleStructuredLogs() {},
       workers: [{
         name: "control", compatibilityDate: "2026-04-01", modulesRoot: fileURLToPath(root), modules: control,
@@ -63,11 +70,11 @@ class Bench {
       }],
     }));
     this.db = await this.mf.getD1Database("DB", "control");
-    await migrate(this.db, wrangler);
+    if (!restart) await migrate(this.db, wrangler);
     this.staging = await this.mf.getR2Bucket("STAGING", "control");
     this.completed = await this.mf.getR2Bucket("COMPLETED", "control");
     this.pipeline = (await this.mf.getBindings("control")).PIPELINE;
-    await this.configure();
+    if (!restart) await this.configure();
   }
 
   configure(settings = {}) {
@@ -270,6 +277,39 @@ const finished = async (bench, job, from) => {
 };
 
 const cases = {
+  async "restart after two pauses"(bench) {
+    const files = [2, 2, 184, 20, 2, 2].map((size, i) => [`inner${i}.bin`, noise(size * MiB, String(i))]);
+    const archives = files.map((file, i) => [`a${i}.zip`, zip([file])]);
+    const job = await bench.submit("replay", [...archives, ["set.par2", par2Index(archives, MiB)]], { pp: 3 });
+    const at = (when, name) => bench.hold(name, { call: e => e.when === when && e.name === name });
+    const first = at("done", "publish verified archive 0");
+    const publish = at("step", "publish verified archive 2");
+    const skipped = at("done", "publish verified archive 5");
+    const last = at("step", "extract to destination 4");
+    const part = await bench.holdPart(job, "a2.zip", 5);
+    await first.reached();
+    await bench.user("pause", job);
+    first.release();
+    part.release();
+    await bench.paused(job);
+    await bench.user("resume", job);
+    // Let publication catch up with a2 while a3 is still downloading.
+    const next = await bench.holdPart(job, "a3.zip", 2);
+    await publish.reached();
+    publish.release();
+    await skipped.reached();
+    skipped.release();
+    next.release();
+    await last.reached();
+    assert.deepEqual(await bench.published(job), Object.fromEntries(files.slice(0, 4).map(([name, data]) => [name, sha(data)])));
+    await bench.user("pause", job);
+    last.release();
+    await bench.paused(job);
+    await bench.start();
+    await bench.user("resume", job);
+    await bench.exact(job, files);
+  },
+
   async "pause in a step"(bench) {
     const first = await parked(bench), from = Date.now();
     await bench.user("resume", first);
@@ -429,6 +469,7 @@ async function check(names) {
     } finally {
       for (const hold of bench.holds) hold.release();
       await bench.mf?.dispose();
+      if (bench.storage) await rm(bench.storage, { recursive: true, force: true });
     }
   }
   assert.deepEqual(failed, [], "paused download cases failed");
