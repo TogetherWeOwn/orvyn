@@ -746,8 +746,6 @@ impl Pipeline {
         result
     }
 
-    /// Waits a little while post-processing is paused. Returns `false` if the job is paused too, so
-    /// that the step ends. This is not part of `metered_phase`, which is compiled for every phase.
     async fn wait_for_post_processing(
         &self,
         db: &Db,
@@ -770,13 +768,12 @@ impl Pipeline {
         Ok(true)
     }
 
-    async fn metered_phase<T>(
+    async fn start_phase(
         &self,
+        db: &Db,
         name: &str,
         can_hold: bool,
-        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
-    ) -> Result<Option<T>> {
-        let db = Db::new(&self.env)?;
+    ) -> Result<Option<ClaimedPhase>> {
         let post_processing = matches!(
             name,
             "Verifying and repairing"
@@ -786,7 +783,7 @@ impl Pipeline {
                 | "Retaining failed repair files"
         );
         let records_phase = name != "Publishing";
-        crate::download::flush_stats(&db, false).await;
+        crate::download::flush_stats(db, false).await;
         let claimed = loop {
             let claimed = db
                 .claim_phase(&self.id, records_phase.then_some(name), post_processing)
@@ -802,20 +799,15 @@ impl Pipeline {
             if !post_processing || !claimed.post_processing_paused {
                 break claimed;
             }
-            if !self.wait_for_post_processing(&db, active, can_hold).await? {
+            if !self.wait_for_post_processing(db, active, can_hold).await? {
                 return Ok(None);
             }
         };
-        let ClaimedPhase {
-            job: active,
-            snapshot,
-            live,
-            ..
-        } = claimed;
+        let active = &claimed.job;
         crate::meter::started(active.attempt);
         if post_processing {
             use crate::notifications::{events, Kind};
-            if events::from_job(&self.env, &db, &active, Kind::Processing)
+            if events::from_job(&self.env, db, active, Kind::Processing)
                 .await
                 .is_err()
             {
@@ -825,6 +817,25 @@ impl Pipeline {
         if name == "Publishing" && !db.begin_publication(&self.env, &self.id).await? {
             return Ok(None);
         }
+        Ok(Some(claimed))
+    }
+
+    async fn metered_phase<T>(
+        &self,
+        name: &str,
+        can_hold: bool,
+        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let db = Db::new(&self.env)?;
+        let Some(ClaimedPhase {
+            job: active,
+            snapshot,
+            live,
+            ..
+        }) = self.start_phase(&db, name, can_hold).await?
+        else {
+            return Ok(None);
+        };
         let context = Phase {
             db: &db,
             id: &self.id,
