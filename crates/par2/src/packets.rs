@@ -247,9 +247,21 @@ fn after(
         .take_while(move |pair| pair.0 == packet)
 }
 
+/// Which packets of a volume are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Find {
+    /// All packets of one set.
+    Set,
+    /// The first Main packet.
+    Main,
+    /// The packets that show which files a set has. Only their set IDs are kept.
+    Sets,
+}
+
 #[derive(Default)]
 struct Index {
     id: Option<Digest>,
+    sets: BTreeSet<Digest>,
     main: Option<Main>,
     files: BTreeMap<Digest, File>,
     checksums: BTreeMap<Digest, Vec<SliceChecksum>>,
@@ -269,15 +281,40 @@ impl<'a> RecoverySet<'a> {
         volumes: &'a [&'a StagedArtifact],
         cancel: &CancellationToken,
     ) -> Result<Self> {
+        Self::read_index(store, Index::default(), volumes, cancel).await
+    }
+
+    /// Like `read`, for the set with this ID. The volumes can also hold packets of other sets.
+    pub async fn read_set(
+        store: &impl RangeStore,
+        id: Digest,
+        volumes: &'a [&'a StagedArtifact],
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        let index = Index {
+            id: Some(id),
+            ..Index::default()
+        };
+        Self::read_index(store, index, volumes, cancel).await
+    }
+
+    async fn read_index(
+        store: &impl RangeStore,
+        mut index: Index,
+        volumes: &'a [&'a StagedArtifact],
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
         if cancel.is_cancelled() {
             return Err(StorageError::Cancelled.into());
         }
-        let mut index = Index::default();
         let mut first_reader = None;
         let mut unread = None;
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::new(store, volume);
-            match index.read_volume(&mut reader, number, cancel, true).await {
+            match index
+                .read_volume(&mut reader, number, cancel, Find::Main)
+                .await
+            {
                 Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
                     unread = Some(error);
                 }
@@ -296,7 +333,9 @@ impl<'a> RecoverySet<'a> {
                 let mut reader = first_reader
                     .take()
                     .unwrap_or_else(|| Window::new(store, volume));
-                let result = index.read_volume(&mut reader, number, cancel, false).await;
+                let result = index
+                    .read_volume(&mut reader, number, cancel, Find::Set)
+                    .await;
                 match result {
                     Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
                         index.layouts.push(Vec::new());
@@ -314,26 +353,40 @@ impl<'a> RecoverySet<'a> {
         }
     }
 
-    /// The ID in the first valid Main packet; `None` when no volume holds one.
-    /// An unreadable volume is an error only when no other volume holds a Main packet,
-    /// and then the storage error is the one returned.
-    pub async fn find_id(
+    /// The IDs of the sets of which a volume has an intact Main or file description packet. The
+    /// first packet header proves nothing, because its checksum may not match, and one file can hold
+    /// the packets of several sets.
+    pub async fn find_sets(
         store: &impl RangeStore,
-        volumes: impl IntoIterator<Item = &StagedArtifact>,
+        volume: &StagedArtifact,
         cancel: &CancellationToken,
-    ) -> Result<Option<Digest>> {
-        let mut result = Ok(None);
-        for volume in volumes {
-            let mut index = Index::default();
+    ) -> Result<BTreeSet<Digest>> {
+        let mut index = Index::default();
+        let mut reader = Window::new(store, volume);
+        index
+            .read_volume(&mut reader, 0, cancel, Find::Sets)
+            .await?;
+        Ok(index.sets)
+    }
+
+    /// The files that the intact packets of a set describe, also when the set has no Main packet.
+    pub async fn described(
+        store: &impl RangeStore,
+        id: Digest,
+        volumes: &[&StagedArtifact],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<File>> {
+        let mut index = Index {
+            id: Some(id),
+            ..Index::default()
+        };
+        for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::new(store, volume);
-            match index.read_volume(&mut reader, 0, cancel, true).await {
-                Ok(()) if index.main.is_some() => return Ok(index.id),
-                Err(error @ Error::Storage(StorageError::Cancelled)) => return Err(error),
-                Err(error) if !matches!(result, Err(Error::Storage(_))) => result = Err(error),
-                Ok(()) | Err(_) => {}
-            }
+            index
+                .read_volume(&mut reader, number, cancel, Find::Set)
+                .await?;
         }
-        result
+        Ok(index.files.into_values().collect())
     }
 
     pub fn id(&self) -> Digest {
@@ -400,7 +453,7 @@ impl Index {
         reader: &mut Window<'_, impl RangeStore>,
         volume: usize,
         cancel: &CancellationToken,
-        find_main: bool,
+        find: Find,
     ) -> Result<()> {
         let size = reader.artifact.bytes();
         let mut parts: Vec<Part> = Vec::new();
@@ -425,7 +478,14 @@ impl Index {
                 continue;
             }
             let packet_type: &[u8; 16] = &array_at(&header, 48);
-            if find_main && packet_type != MAIN {
+            let wanted = match find {
+                Find::Set => true,
+                Find::Main => packet_type == MAIN,
+                Find::Sets => {
+                    [MAIN, FILE_DESC].contains(&packet_type) && !self.sets.contains(&set_id)
+                }
+            };
+            if !wanted {
                 continue;
             }
             let start = candidate + HEADER as u64;
@@ -488,6 +548,10 @@ impl Index {
                 continue;
             }
             position = end;
+            if find == Find::Sets {
+                self.sets.insert(set_id);
+                continue;
+            }
             if packet_type != RECOVERY {
                 self.copies
                     .entry(expected)
@@ -503,7 +567,7 @@ impl Index {
             match packet_type {
                 MAIN => {
                     self.add_main(set_id, &body)?;
-                    if find_main {
+                    if find == Find::Main {
                         return Ok(());
                     }
                 }

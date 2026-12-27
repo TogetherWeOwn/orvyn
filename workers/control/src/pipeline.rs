@@ -814,6 +814,13 @@ impl Phase<'_> {
         }
     }
 
+    /// The IDs of the PAR2 sets that a volume holds packets of.
+    async fn parity_sets(&self, volume: &StagedArtifact) -> Result<BTreeSet<[u8; 16]>> {
+        RecoverySet::find_sets(&self.store, volume, &self.cancel)
+            .await
+            .map_err(|err| error(err.to_string()))
+    }
+
     async fn open_archive(&self, archive: &Archive) -> Result<Vec<StagedArtifact>> {
         let scopes = StagedScopes::load(
             &self.journal(),
@@ -1817,9 +1824,10 @@ impl Pipeline {
             let late = volumes::late_volumes(&mut downloads.iter().map(|file| file.name.as_str()));
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if let Some((staged, prefix, _)) = probe {
-                    if let Some(group) = parity_key(&artifact.name, &prefix) {
-                        groups.insert(group.clone());
-                        volumes.push((staged, artifact, group));
+                    if parity_key(&artifact.name, &prefix).is_some() {
+                        let sets = context.parity_sets(&staged).await?;
+                        groups.extend(&sets);
+                        volumes.push((staged, artifact, sets));
                         continue;
                     }
                     let lower = artifact.name.to_ascii_lowercase();
@@ -1843,29 +1851,6 @@ impl Pipeline {
                     return Err(error("output filenames collide"));
                 }
             }
-            if groups.len() > 1 {
-                // A damaged first packet can put a volume under a wrong set ID, so the Main packet
-                // decides. Volumes without one are lent to every set.
-                let mut found = BTreeMap::new();
-                for key in groups.iter().filter(|key| !key.starts_with(HEADLESS)) {
-                    let members = volumes.iter().filter(|part| part.2 == *key);
-                    let id = RecoverySet::find_id(
-                        &context.store,
-                        members.map(|part| &part.0),
-                        &context.cancel,
-                    )
-                    .await
-                    .map_err(|err| error(err.to_string()))?;
-                    let set = id.map_or_else(|| format!("{HEADLESS}{key}"), |id| hex_bytes(&id));
-                    found.insert(key.clone(), set);
-                }
-                for part in &mut volumes {
-                    if let Some(set) = found.get(&part.2) {
-                        part.2.clone_from(set);
-                    }
-                }
-                groups = volumes.iter().map(|part| part.2.clone()).collect();
-            }
             let scope = format!("{}-repair", self.id);
             let journal = context.journal();
             let mut job = context.fresh(&journal, &scope).await?;
@@ -1881,23 +1866,25 @@ impl Pipeline {
             let mut agreed = BTreeSet::new();
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
             let mut accounted = BTreeSet::new();
-            for key in &groups {
-                // A volume without its first packet can hold packets of any set, or its own set. It
-                // comes last, because the first Main packet selects the set.
-                let mut members: Vec<_> = volumes.iter().filter(|part| part.2 == *key).collect();
-                if !key.starts_with(HEADLESS) {
-                    members.extend(volumes.iter().filter(|part| part.2.starts_with(HEADLESS)));
-                }
-                if members
+            let mut lost = Vec::new();
+            for &id in &groups {
+                // A volume that shows no set can hold recovery slices of any set.
+                let members: Vec<_> = volumes
                     .iter()
-                    .all(|(staged, ..)| accounted.contains(staged.key()))
-                {
-                    continue;
-                }
+                    .filter(|(_, _, sets)| sets.is_empty() || sets.contains(&id))
+                    .collect();
                 let staged: Vec<_> = members.iter().map(|(staged, ..)| staged).collect();
-                let set = match RecoverySet::read(&context.store, &staged, &context.cancel).await {
+                let read = RecoverySet::read_set(&context.store, id, &staged, &context.cancel);
+                let set = match read.await {
                     Ok(set) => set,
-                    Err(nzb_par2::Error::MissingIndex(_)) => continue,
+                    Err(nzb_par2::Error::MissingIndex(_)) => {
+                        let files =
+                            RecoverySet::described(&context.store, id, &staged, &context.cancel)
+                                .await
+                                .map_err(|err| error(err.to_string()))?;
+                        lost.extend(files);
+                        continue;
+                    }
                     Err(err @ nzb_par2::Error::Invalid("conflicting file descriptions")) => {
                         return failed::unrepairable(err, policy.retain_failed_output)
                             .map(|repair_failure| Verified::Unrepairable { repair_failure });
@@ -2198,10 +2185,21 @@ impl Pipeline {
                     && (unread && !strays.contains(&file.scope)
                         || !file.checked && sizes.contains(&file.bytes))
             };
+            // A set that cannot be read can still name a file that never arrived.
+            let present = |file: &nzb_par2::File| {
+                std::str::from_utf8(&file.name).is_ok_and(|name| files.contains_key(name))
+                    || files.values().any(|artifact| {
+                        artifact.bytes == file.length
+                            && artifact
+                                .download(&origins)
+                                .is_some_and(|origin| origin.first_16k == Some(file.first_16k_md5))
+                    })
+            };
             // What lent its blocks is not unpacked, so no archive checksum vouches for it. An archive
             // can have damage that unpacking does not find.
             let failed = unknown != 0
                 || files.is_empty()
+                || !lost.iter().all(present)
                 || files.len() > MAX_FILES
                 || files.iter().any(|(name, file)| {
                     !file.complete
@@ -4205,7 +4203,7 @@ pub(crate) fn parity_name(name: &str) -> Option<String> {
 }
 
 /// Starts the key of volumes that share only a name: other files, or volumes that lost their first
-/// packet. It sorts after set IDs.
+/// packet.
 const HEADLESS: char = '~';
 
 fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {

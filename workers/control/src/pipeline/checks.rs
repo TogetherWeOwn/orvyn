@@ -148,18 +148,22 @@ impl Pipeline {
                         named_set = nzb_par2::probe_set_id(&prefix).is_some();
                         Some(staged)
                     };
-                    // A damaged header can name another real set. Only this volume's
-                    // own Main packet can place it in a set.
-                    match RecoverySet::find_id(&context.store, &volume, &context.cancel)
-                        .await
-                        .map_err(|err| error(err.to_string()))?
-                    {
-                        Some(id) => sets.entry((directory, id)).or_default().extend(volume),
-                        None => lent.push(LentVolume {
+                    let ids = match &volume {
+                        Some(volume) => context.parity_sets(volume).await?,
+                        None => BTreeSet::new(),
+                    };
+                    if ids.is_empty() {
+                        lent.push(LentVolume {
                             directory,
                             named_set,
                             volume,
-                        }),
+                        });
+                    } else {
+                        for id in ids {
+                            sets.entry((directory.clone(), id))
+                                .or_default()
+                                .extend(volume.clone());
+                        }
                     }
                     if !keep_parity {
                         continue;
@@ -189,7 +193,14 @@ impl Pipeline {
                 ServiceExecutor(context.env.service("PAR2")?, crate::meter::service_call);
             let mut covered = BTreeSet::new();
             let mut checked_bytes = 0u64;
-            for (group, ((directory, _), volumes)) in sets.iter().enumerate() {
+            let damaged = || {
+                super::failed::unrepairable(
+                    "extracted PAR2 data is damaged and leaves files unchecked",
+                    retain,
+                )
+                .map(|repair_failure| ExtractedVerification::Unrepairable { repair_failure })
+            };
+            for (group, ((directory, id), volumes)) in sets.iter().enumerate() {
                 let own = volumes.len();
                 let volumes = volumes
                     .iter()
@@ -199,9 +210,14 @@ impl Pipeline {
                             .filter_map(|lender| lender.volume.as_ref()),
                     )
                     .collect::<Vec<_>>();
-                let set = RecoverySet::read(&context.store, &volumes, &context.cancel)
-                    .await
-                    .map_err(|err| error(err.to_string()))?;
+                let set =
+                    match RecoverySet::read_set(&context.store, *id, &volumes, &context.cancel)
+                        .await
+                    {
+                        Ok(set) => set,
+                        Err(nzb_par2::Error::MissingIndex(_)) => return damaged(),
+                        Err(err) => return Err(error(err.to_string())),
+                    };
                 for index in 0..own {
                     if set.holds(index).is_none() {
                         return Err(error("a PAR2 volume could not be read"));
@@ -322,11 +338,7 @@ impl Pipeline {
                         }))
             });
             if unchecked {
-                return super::failed::unrepairable(
-                    "extracted PAR2 data is damaged and leaves files unchecked",
-                    retain,
-                )
-                .map(|repair_failure| ExtractedVerification::Unrepairable { repair_failure });
+                return damaged();
             }
             context
                 .write_manifest(target, &files.into_values().collect::<Vec<_>>())

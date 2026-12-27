@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, reason = "tests drive stores directly")]
 #![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
 
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeSet};
 
 use futures_util::stream;
 use nzb_storage::{run_job, CancellationToken, StagingStore};
@@ -264,7 +264,7 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 Err(Error::Storage(StorageError::SizeMismatch { .. }))
             ));
             assert!(matches!(
-                RecoverySet::find_id(&ranges, std::slice::from_ref(&volume), &cancel).await,
+                RecoverySet::find_sets(&ranges, &volume, &cancel).await,
                 Err(Error::Storage(StorageError::SizeMismatch { .. }))
             ));
 
@@ -276,10 +276,6 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 Err(Error::Storage(StorageError::Cancelled))
             ));
 
-            let gone = job
-                .stage("gone", stream::iter([Ok(PARITY.to_vec())]))
-                .await?;
-            storage.delete(gone.key()).await?;
             let blank = job
                 .stage("blank", stream::iter([Ok(vec![0; MAX_RANGE_BYTES + 1])]))
                 .await?;
@@ -290,9 +286,63 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 cancel_on_read: Some(&during_lookup),
             };
             assert!(matches!(
-                RecoverySet::find_id(&ranges, &[gone, blank], &during_lookup).await,
+                RecoverySet::find_sets(&ranges, &blank, &during_lookup).await,
                 Err(Error::Storage(StorageError::Cancelled))
             ));
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
+#[test]
+fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "two-sets",
+        &cancel,
+        async |job| {
+            let main = [4u64.to_le_bytes().as_slice(), &[0; 4]].concat();
+            let other: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&main).into();
+            let mut both = Vec::new();
+            append_packet(&mut both, &other, b"PAR 2.0\0Main\0\0\0\0", &main);
+            both.extend_from_slice(PARITY);
+            // The first header names the set of the packets after it.
+            let first = <[u8; 16]>::try_from(&PARITY[32..48]).unwrap();
+            both[32..48].copy_from_slice(&first);
+            append_packet(&mut both, &other, b"PAR 2.0\0Main\0\0\0\0", &main);
+            let both = job.stage("both", stream::iter([Ok(both)])).await?;
+            let found = RecoverySet::find_sets(&storage, &both, &cancel).await;
+            assert_eq!(found.unwrap(), BTreeSet::from([first, other]));
+            for (id, files) in [(first, 2), (other, 0)] {
+                let volumes = [&both];
+                let set = RecoverySet::read_set(&storage, id, &volumes, &cancel)
+                    .await
+                    .unwrap();
+                assert_eq!((set.id(), set.files().len()), (id, files));
+                assert_eq!(set.holds(0), Some(true));
+            }
+
+            let mut named = PARITY.to_vec();
+            while let Some(at) = memchr::memmem::find(&named, b"PAR 2.0\0Main") {
+                named[at..at + 16].fill(0);
+            }
+            let named = job.stage("named", stream::iter([Ok(named)])).await?;
+            let found = RecoverySet::find_sets(&storage, &named, &cancel).await;
+            assert_eq!(found.unwrap(), BTreeSet::from([first]));
+            let volumes = [&named];
+            assert!(matches!(
+                RecoverySet::read_set(&storage, first, &volumes, &cancel).await,
+                Err(Error::MissingIndex(_))
+            ));
+            let files = RecoverySet::described(&storage, first, &volumes, &cancel)
+                .await
+                .unwrap();
+            let names: BTreeSet<_> = files.iter().map(|file| file.name.as_slice()).collect();
+            assert_eq!(names, BTreeSet::from([&b"alpha.bin"[..], b"beta.bin"]));
             Ok(())
         },
     ))
@@ -332,31 +382,10 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
                 [0, 1, 2].map(|number| set.holds(number)),
                 [Some(true), None, Some(true)]
             );
-            let id = set.id();
-            let volumes = [unreadable, volume, index];
-            let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
-            assert_eq!(found.unwrap(), Some(id));
-
-            let mut forged = Vec::new();
-            append_packet(
-                &mut forged,
-                &<md5::Md5 as md5::Digest>::digest([0; 12]),
-                b"PAR 2.0\0Main\0\0\0\0",
-                &[0; 12],
-            );
-            let forged = job.stage("forged", stream::iter([Ok(forged)])).await?;
-            let [unreadable, _, index] = volumes;
-            let volumes = [forged, index];
-            let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
-            assert_eq!(found.unwrap(), Some(id));
-
-            let [forged, _] = volumes;
-            let mut volumes = [unreadable, forged];
-            for _ in 0..2 {
-                let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
-                assert!(matches!(found, Err(Error::Storage(_))), "{found:?}");
-                volumes.reverse();
-            }
+            let found = RecoverySet::find_sets(&storage, &volume, &cancel).await;
+            assert_eq!(found.unwrap(), BTreeSet::from([set.id()]));
+            let found = RecoverySet::find_sets(&storage, &unreadable, &cancel).await;
+            assert!(matches!(found, Err(Error::Storage(_))), "{found:?}");
             Ok(())
         },
     ))
