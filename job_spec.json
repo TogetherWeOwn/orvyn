@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-try-orvyn-344-2271e28-r1-a1-dad8c79cffc1",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-try-orvyn-344-2271e28-r1",
+  "repo": "TogetherWeOwn/orvyn",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "229916e6cb3610b63b1ff323189684900fb5e0ab",
+  "setup": "full",
+  "start_by": 1798378464,
+  "task": "job-try-orvyn-344-2271e28-r1",
+  "timeout_seconds": 3600
+}
