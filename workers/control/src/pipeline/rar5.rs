@@ -824,6 +824,7 @@ struct SequentialInput<'a> {
 }
 
 struct PackedBody {
+    etag: String,
     key: String,
     offset: u64,
     size: u64,
@@ -837,6 +838,16 @@ impl RangeStore for SequentialInput<'_> {
         offset: u64,
         length: usize,
     ) -> nzb_storage::Result<Vec<u8>> {
+        self.read_staged(key, None, offset, length).await
+    }
+
+    async fn read_staged(
+        &self,
+        key: &str,
+        etag: Option<&str>,
+        offset: u64,
+        length: usize,
+    ) -> nzb_storage::Result<Vec<u8>> {
         let backend = |error: worker::Error| StorageError::Backend {
             operation: "stream packed RAR5 input",
             message: error.to_string(),
@@ -846,7 +857,10 @@ impl RangeStore for SequentialInput<'_> {
             .take()
             .filter(|body| body.key == key && body.offset == offset)
         {
-            Some(body) => body,
+            Some(body) => {
+                nzb_storage::check_etag(etag, &body.etag)?;
+                body
+            }
             None => {
                 let object = self
                     .store
@@ -857,6 +871,8 @@ impl RangeStore for SequentialInput<'_> {
                     .await
                     .map_err(backend)?
                     .ok_or(StorageError::MissingObject)?;
+                let actual = object.etag();
+                nzb_storage::check_etag(etag, &actual)?;
                 let size = object.size();
                 let worker::ResponseBody::Stream(stream) = object
                     .body()
@@ -864,12 +880,13 @@ impl RangeStore for SequentialInput<'_> {
                     .response_body()
                     .map_err(backend)?
                 else {
-                    return self.store.read_range(key, offset, length).await;
+                    return self.store.read_staged(key, etag, offset, length).await;
                 };
                 let Ok(reader) = ByobReader::new(&stream, 1024 * 1024) else {
-                    return self.store.read_range(key, offset, length).await;
+                    return self.store.read_staged(key, etag, offset, length).await;
                 };
                 PackedBody {
+                    etag: actual,
                     key: key.to_owned(),
                     offset,
                     size,

@@ -331,6 +331,39 @@ struct OpenFile {
     next: u16,
 }
 
+impl OpenFile {
+    // A retry can find a different object of the same size after losing the
+    // completion response. Check it before trusting the cursor's article checks.
+    async fn check_completed_parts(
+        &self,
+        context: &Phase<'_>,
+        key: &str,
+        etag: &str,
+    ) -> Result<()> {
+        use nzb_storage::{RangeStore, StorageError, PART_SIZE};
+        let crcs = self
+            .crcs
+            .as_deref()
+            .filter(|parts| parts.len() as u64 == self.cursor.offset.div_ceil(PART_SIZE as u64))
+            .ok_or_else(|| error("missing checksums for resumed download"))?;
+        for (offset, expected) in (0..self.cursor.offset).step_by(PART_SIZE).zip(crcs) {
+            if context.cancel.is_cancelled() {
+                return Err(storage_error(StorageError::Cancelled));
+            }
+            let length = (self.cursor.offset - offset).min(PART_SIZE as u64) as usize;
+            let bytes = context
+                .store
+                .read_staged(key, Some(etag), offset, length)
+                .await
+                .map_err(storage_error)?;
+            if crc32fast::hash(&bytes) != *expected {
+                return Err(storage_error(StorageError::ChangedObject));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct StepRequest {
     files: Vec<(usize, u64, u64)>,
@@ -1434,6 +1467,7 @@ impl Pipeline {
         let journal = context.journal();
         let single = file.upload.is_empty();
         let mut landed = None;
+        let mut checked = cursor.meta.as_ref().is_some_and(|meta| meta.checked);
         let mut found = None;
         // Only a write response can bind CRCs to an object. A HEAD after an already
         // completed multipart upload can confirm its size but cannot supply that binding.
@@ -1489,7 +1523,14 @@ impl Pipeline {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
                         landed = Some(object.uploaded().as_millis());
-                        found = Some(object.etag());
+                        let etag = object.etag();
+                        if file.crcs.is_none() || cursor.partial {
+                            // Legacy and incomplete downloads have no complete set of part CRCs.
+                            checked = false;
+                        } else {
+                            file.check_completed_parts(context, &key, &etag).await?;
+                        }
+                        found = Some(etag);
                     }
                     _ => return Err(error("staged file size does not match its checkpoint")),
                 }
@@ -1547,7 +1588,7 @@ impl Pipeline {
                 }),
             landed_ms: Some(landed),
             unproven: false,
-            checked: cursor.meta.as_ref().is_some_and(|meta| meta.checked),
+            checked,
         };
         if complete
             && cursor

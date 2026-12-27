@@ -524,7 +524,7 @@ function segment(id) {
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
   }
-  const largeSegment = /^<(large|abort-fixture|legacy|stripped|relabel|relabeldone|double-rollback|dbl0)-(\d+)>$/.exec(id);
+  const largeSegment = /^<(large|abort-fixture|receipt-ok|receipt-changed|legacy|stripped|relabel|relabeldone|double-rollback|dbl0)-(\d+)>$/.exec(id);
   if (!largeSegment) return parts.get(id);
   const bytes = multipartSize(largeSegment[1]);
   const offset = Number(largeSegment[2]) * segmentBytes;
@@ -1781,6 +1781,23 @@ export class DownloadPipeline extends Pipeline {
     const staging = new Proxy(stagingBucket, {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
+        if (property === "resumeMultipartUpload" && jobName.startsWith("receipt-")) return (key, id) => {
+          const upload = bucket.resumeMultipartUpload(key, id);
+          return {
+            uploadPart: upload.uploadPart.bind(upload),
+            abort: upload.abort.bind(upload),
+            async complete(parts) {
+              await upload.complete(parts);
+              if (jobName === "receipt-changed") {
+                const bytes = new Uint8Array(await (await bucket.get(key)).arrayBuffer());
+                bytes[bytes.length - 1] ^= 1;
+                await bucket.put(key, bytes);
+              }
+              // Replay after the first completion response was lost.
+              return upload.complete(parts);
+            },
+          };
+        };
         if (property === "put" && signatureProof) return (...args) => {
           signatureProof.puts += 1;
           return bucket.put(...args);
@@ -5029,6 +5046,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual((await staging.list()).objects, []);
   for (const [name, status, reads] of [
     ["legacy", "Completed", 2], ["stripped", "Failed", 1],
+    ["receipt-ok", "Completed", 1], ["receipt-changed", "Failed", 1],
     ["relabel", "Completed", 2], ["relabeldone", "Completed", 1],
     ["double-rollback", "Completed", 3], ["dbl0", "Completed", 3],
   ]) {
@@ -5036,7 +5054,11 @@ async function queueSmoke(db, bucket, staging, runSweep) {
       method: "POST", body: largeIndex(name),
     });
     const result = await finished(id);
-    assert.equal(result.status, status, result.fail_message);
+    assert.equal(result.status, status, `${name}: ${result.fail_message}`);
+    if (name === "receipt-changed") {
+      assert.equal(result.fail_message, "staged object changed after it was written");
+      assert.deepEqual((await bucket.list({ prefix: `default/${name}-${id}-` })).objects, []);
+    }
     assert.equal(calls.filter(([article]) => article === `<${name}-0>`).length, reads);
     const object = await bucket.head(`default/${name}-${id}-1/large.bin`);
     assert.equal(object?.size, status === "Completed" ? multipartSize(name) : undefined);

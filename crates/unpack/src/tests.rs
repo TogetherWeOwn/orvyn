@@ -270,6 +270,19 @@ fn rar5_catalog_reads_only_requested_tails() {
                 .drain(..)
                 .all(|(_, offset)| offset == 0));
 
+            let original = &volumes[0];
+            let bytes = store.get(original.key()).unwrap();
+            let mut replacement = bytes.clone();
+            replacement[0] ^= 1;
+            store.put(original.key(), replacement);
+            for inputs in [vec![original], vec![original, &volumes[1]]] {
+                assert!(matches!(
+                    crate::rar5::catalog_member(&store, &inputs, &cancel, 0).await,
+                    Err(Error::Storage(StorageError::ChangedObject))
+                ));
+            }
+            store.put(original.key(), bytes);
+
             let last = SPLIT_RAR5.last().unwrap();
             let (prefix, end) = last.split_at(last.len() - 8);
             let mut delayed_end = prefix.to_vec();

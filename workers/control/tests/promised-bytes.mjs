@@ -305,6 +305,8 @@ export async function promisedBytesSmoke(context) {
 
   check("conflicting whole checksums with checked articles", [extraFile(received, { sums: "o-b", bare: [] })], true, []);
 
+  check("SFV conflict across case variants", [extraFile(extra),
+    list("sums.sfv", `EXTRA.MKV ${hex(extra)}\nextra.mkv ${hex(received)}\n`)], true, []);
   check("CRC conflict", [extraFile(extra, { sums: "--b" }),
     list("sums.md5", `${md5(received)} *extra.mkv\n`)], true, []);
   check("same path twice", [extraFile(extra),

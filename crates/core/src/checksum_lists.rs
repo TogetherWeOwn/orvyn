@@ -77,7 +77,7 @@ pub struct Claim {
 // The post has no folders. Distinct directories can contribute alternative checksums,
 // but two different checksums in one directory contradict each other.
 struct Ranked {
-    rank: usize,
+    in_folder: bool,
     directories: BTreeMap<String, Option<Checksum>>,
 }
 
@@ -103,7 +103,7 @@ impl<'a> Claims<'a> {
     }
 
     /// The files with this name, or else with the same name in another case if only one name is.
-    fn named(&self, name: &str) -> Option<(usize, Vec<usize>)> {
+    fn named(&self, name: &str) -> Option<Vec<usize>> {
         let names = self.names.get(&name.to_lowercase())?;
         let exact = names.iter().any(|(known, _)| *known == name);
         let name = if exact { name } else { names[0].0 };
@@ -111,7 +111,7 @@ impl<'a> Claims<'a> {
             return None;
         }
         let same = names.iter().filter(|(known, _)| *known == name);
-        Some((usize::from(!exact), same.map(|&(_, file)| file).collect()))
+        Some(same.map(|&(_, file)| file).collect())
     }
 
     /// Reads the list that is file `own`. Returns whether it has a line that can be used.
@@ -122,13 +122,13 @@ impl<'a> Claims<'a> {
             .lines()
             .filter_map(|line| kind.line(line))
         {
-            let (rank, files, folder) = if let Some((rank, files)) = self.named(path) {
-                (rank, files, String::new())
+            let (files, folder) = if let Some(files) = self.named(path) {
+                (files, String::new())
             } else {
                 let Some((folder, leaf)) = path.rsplit_once(['/', '\\']) else {
                     continue;
                 };
-                let Some((rank, files)) = self.named(leaf) else {
+                let Some(files) = self.named(leaf) else {
                     continue;
                 };
                 let folder = folder
@@ -136,22 +136,25 @@ impl<'a> Claims<'a> {
                     .filter(|part| !matches!(*part, "" | "."))
                     .collect::<Vec<_>>()
                     .join("/");
-                (rank + if folder.is_empty() { 0 } else { 2 }, files, folder)
+                (files, folder)
             };
             // Many tools add the list to itself before it is finished.
             if files.contains(&own) {
                 continue;
             }
             usable = true;
+            // Case variants resolved to the same files carry equal weight. Only a
+            // folder can refer to an archive member instead of the posted file.
+            let in_folder = !folder.is_empty();
             let claim = self.claims.entry((kind, files)).or_insert_with(|| Ranked {
-                rank,
+                in_folder,
                 directories: BTreeMap::new(),
             });
-            if rank < claim.rank {
-                claim.rank = rank;
+            if claim.in_folder && !in_folder {
+                claim.in_folder = false;
                 claim.directories.clear();
             }
-            if rank == claim.rank {
+            if in_folder == claim.in_folder {
                 let prior = claim.directories.entry(folder).or_insert(Some(checksum));
                 if *prior != Some(checksum) {
                     *prior = None;
@@ -257,7 +260,7 @@ mod tests {
         assert_eq!(
             claims(
                 &["a.bin"],
-                &list(format!("{B} A.BIN\n{A} a.bin\n{B} x/a.bin\n"))
+                &list(format!("{A} A.BIN\n{A} a.bin\n{B} x/a.bin\n"))
             ),
             one(0, A)
         );
@@ -290,6 +293,9 @@ mod tests {
             ("a", ".\\a"),
             ("x/a", "./x\\a"),
             ("x/A", "x/A"),
+            ("x/A", "x/a"),
+            ("A", "a"),
+            ("a", "A"),
         ] {
             let line = |sum: &str, path: &str| (ListKind::Md5, format!("{sum} *{path}"));
             assert_eq!(
@@ -307,7 +313,10 @@ mod tests {
         );
         let other = |sum| (ListKind::Md5, format!("{sum} A\n"));
         assert_eq!(claims(&["a"], &[other(A), other(B)]), Err(Conflict));
-        assert!(claims(&["a"], &[other(A), other(B), list(A)]).is_ok());
+        assert_eq!(
+            claims(&["a"], &[other(A), other(B), list(A)]),
+            Err(Conflict)
+        );
         assert!(claims(
             &["a"],
             &[list(A), list(A), (ListKind::Sfv, "a 0badcafe".into())]
