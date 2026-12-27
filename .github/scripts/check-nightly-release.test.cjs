@@ -194,8 +194,8 @@ function liveFixture(statusesBySha, shas = Object.keys(statusesBySha)) {
     github: {
       rest: {
         repos: {
-          async listCommits() {
-            return { data: shas.map((sha) => ({ sha })) };
+          async listCommits({ per_page }) {
+            return { data: shas.slice(0, per_page).map((sha) => ({ sha })) };
           },
           async listCommitStatusesForRef({ ref }) {
             return { data: (statusesBySha[ref] ?? []).map(([context, state]) => ({ context, state })) };
@@ -222,6 +222,12 @@ test("a commit whose latest production deploy status is a failure is not live", 
     earlier: [["deploy / production", "success"]],
   });
   assert.equal(await resolveLiveCommit(options), "earlier");
+});
+
+test("the live commit is found behind a run of merges that deployed nothing", async () => {
+  const statuses = Object.fromEntries(Array.from({ length: 99 }, (_, n) => [`tests-only-${n}`, []]));
+  const options = liveFixture({ ...statuses, live: [["deploy / production", "success"]] });
+  assert.equal(await resolveLiveCommit(options), "live");
 });
 
 test("no deployed commit among the recent ones is an error", async () => {

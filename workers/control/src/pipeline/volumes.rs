@@ -38,13 +38,62 @@ pub fn all_archive_or_parity(
         .all(|(index, volume)| volume || is_parity(index))
 }
 
+/// The old-style RAR volumes that follow the `.r99` of their set without a gap, `.s00` to `.y99`, by
+/// their lowercase names. The iterator is `dyn` to keep one copy of this in the Workers.
+pub fn late_volumes(names: &mut dyn Iterator<Item = &str>) -> BTreeSet<String> {
+    let mut present = BTreeSet::new();
+    for name in names {
+        present.insert(name.to_ascii_lowercase());
+    }
+    let mut late = BTreeSet::new();
+    for name in &present {
+        let Some(base) = name.strip_suffix(".r99") else {
+            continue;
+        };
+        for number in 0..700 {
+            let letter = char::from(b"stuvwxy"[number / 100]);
+            let next = format!("{base}.{letter}{:02}", number % 100);
+            if !present.contains(&next) {
+                break;
+            }
+            late.insert(next);
+        }
+    }
+    late
+}
+
+/// Like `archive_volume`, but also knows the volumes in `late`. The extension of any other file
+/// proves nothing: `setup.x64` is a program, also next to `setup.r99`.
+pub fn volume_among<'a>(
+    name: &'a str,
+    late: &BTreeSet<String>,
+) -> Option<(&'a str, &'static str, u32)> {
+    archive_volume(name).or_else(|| {
+        if !late.contains(name) {
+            return None;
+        }
+        let (base, extension) = name.rsplit_once('.')?;
+        let (letter, number) = extension.split_at_checked(1)?;
+        let hundreds = "rstuvwxy".find(letter)? as u32;
+        Some((
+            base,
+            "rar",
+            hundreds * 100 + number.parse::<u32>().ok()? + 1,
+        ))
+    })
+}
+
 pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
+    let files: Vec<_> = files
+        .into_iter()
+        .map(|file| (name(&file).to_ascii_lowercase(), file))
+        .collect();
+    let late = late_volumes(&mut files.iter().map(|(lower, _)| lower.as_str()));
     let mut found = BTreeMap::<(String, &'static str), Vec<(u32, T)>>::new();
     let mut singles = Vec::new();
     let mut occupied = BTreeSet::new();
-    for file in files {
-        let lower = name(&file).to_ascii_lowercase();
-        let Some((base, format, number)) = archive_volume(&lower) else {
+    for (lower, file) in files {
+        let Some((base, format, number)) = volume_among(&lower, &late) else {
             occupied.insert(lower);
             singles.push(file);
             continue;
