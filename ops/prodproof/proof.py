@@ -149,8 +149,9 @@ class Run:
         self.journal()
 
     @staticmethod
-    def grant_seconds(jobs):
-        return GRANT_SECONDS + GRANT_SECONDS_PER_JOB * jobs
+    def grant_seconds(jobs, keys):
+        # Reserve ten minutes for fixed work and one second per listing (objects and uploads).
+        return GRANT_SECONDS_PER_JOB * jobs + max(GRANT_SECONDS, 600 + 2 * keys)
 
     def settings_unproven(self):
         return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
@@ -468,7 +469,7 @@ class Run:
         self.step("cleanup_audit", clean=not leftovers)
         check(not leftovers, "cleanup_audit", f"leftovers {leftovers}")
 
-    def restore(self, s3):
+    def restore(self, s3, *, recovery_stack=None):
         errors = self.receipt["cleanup_errors"]
 
         def attempt(label, action):
@@ -567,18 +568,27 @@ class Run:
             attempt(f"quota {job}", lambda job=job: self.cloud.sql(
                 self.database, """UPDATE jobs SET quota_epoch = -1 WHERE id = ? AND substr(name, 1, ?) = ?
                                   AND history_removed = 1""", job, len(self.tag) + 1, self.tag + "-"))
+        if recovery_stack is not None:
+            # Settling interrupted jobs above may have recorded their keys for the first time.
+            try:
+                keys = sum(len(self.state.get("observed_keys", {}).get(job, [])) for job in self.jobs.values())
+                s3 = recovery_stack.enter_context(self.cloud.r2_grant(
+                    (self.deployment.staging_bucket, self.deployment.completed_bucket),
+                    f"proof {self.tag} recovery", self.grant_seconds(len(self.jobs), keys)))
+            except Exception as error:  # noqa: BLE001 - index deletion uses independent account access
+                errors.append(redact(f"R2 access: {type(error).__name__}: {error}"))
         for label, job in self.jobs.items():
             entry = self.receipt["jobs"][label]
-            if s3 is None:
-                errors.append(f"cleanup audit {job}: R2 access unavailable, cleanup unverified")
-                continue
 
             def history_index(job=job):
                 bucket, key = self.deployment.completed_bucket, f"_indexes/{job}.nzb"
                 self.cloud.delete_object(bucket, key)
-                if s3.list(bucket, key):
+                if s3 is not None and s3.list(bucket, key):
                     raise RuntimeError("the object remains")
             attempt(f"history index {job}", history_index)
+            if s3 is None:
+                errors.append(f"cleanup audit {job}: R2 access unavailable, cleanup unverified")
+                continue
             if "cleanup" not in entry:
                 def audit_job(job=job, label=label, entry=entry):
                     entry["cleanup"] = self.leftovers(s3, label, job, self.state["prefixes"].get(label))
@@ -619,9 +629,10 @@ class Run:
                             current = "fixtures"
                             self.prepare()
                             current = "publish"
+                            keys = sum(len(m["members"]) for m in self.manifests.values())
                             s3 = stack.enter_context(self.cloud.r2_grant(
                                 (self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                f"proof {self.tag}", self.timeout + self.grant_seconds(len(self.indexes))))
+                                f"proof {self.tag}", self.timeout + self.grant_seconds(len(self.indexes), keys)))
                             self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4),
                                                        socks5=self.transport == "socks5")
                             register_secret(self.endpoint["credentials"]["password"])
@@ -678,21 +689,13 @@ class Run:
                 lease = None
                 errors.append(redact(f"origin lease: {type(error).__name__}: {error}"))
             grant = f"proof {self.tag}"
-            access, s3 = None, None
+            access = ExitStack()
             try:
-                access = self.cloud.r2_grant((self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                             f"{grant} recovery", self.grant_seconds(
-                                                 len(self.jobs) + len(self.state.get("submitting", {}))))
-                s3 = access.__enter__()
-            except Exception as error:  # noqa: BLE001 - every other recovery step still runs
-                access = None
-                errors.append(redact(f"R2 access: {type(error).__name__}: {error}"))
-            try:
-                self.restore(s3)
+                self.restore(None, recovery_stack=access)
                 if lease:
                     errors += [redact(e) for e in lease.retire()]
             finally:
-                for label, action in (("R2 recovery grant", lambda: access and access.__exit__(None, None, None)),
+                for label, action in (("R2 recovery grant", access.close),
                                       ("R2 grant", lambda: self.cloud.revoke_tokens(grant))):
                     try:
                         action()
