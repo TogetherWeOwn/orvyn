@@ -1,6 +1,6 @@
 name: Deploy preview
 
-on:
+on: # zizmor: ignore[dangerous-triggers] build job has no secrets and gates on same-repo + preview label; deploy uses artifact + default branch
   pull_request_target:
     types: [labeled, synchronize, reopened]
 
@@ -57,10 +57,9 @@ jobs:
           tool_root="$RUNNER_TEMP/worker-build"
           test -x "$tool_root/bin/worker-build" ||
             cargo install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
-          echo "$tool_root/bin" >> "$GITHUB_PATH"
 
       - name: Build Workers
-        run: bash .github/scripts/build-workers.sh
+        run: PATH="$RUNNER_TEMP/worker-build/bin:$PATH" bash .github/scripts/build-workers.sh
 
       # Wrangler configs and dotfiles stay behind: a config can run a build command
       # with the credentials.

@@ -37,4 +37,6 @@ check: fmt-check lint typecheck test deny
 check-changed:
 	bash scripts/check-changed.sh
 
-staged: fmt-check lint
+staged:
+	bash scripts/lint-workflows.sh --staged
+	$(MAKE) fmt-check lint
