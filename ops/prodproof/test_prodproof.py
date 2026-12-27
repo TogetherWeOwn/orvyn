@@ -1204,6 +1204,28 @@ class RecoveryJournalTest(unittest.TestCase):
             status = prodproof.main(["recover", str(crashed.directory.parent)])
         return status, output.getvalue()
 
+    def test_large_recovery_audits_every_key_before_expiry(self):
+        members = {f"{i}.bin": b"x" for i in range(4000)}
+        with patch.object(fixtures, "_members", return_value=members):
+            run, world = self.crashed_run()
+        keys = [key for _, key in world.s3.objects if not key.startswith("_")]
+        world.journaled[run.jobs["zip"]] = keys
+        checked = []
+
+        def uploads(bucket, prefix):
+            # Two sequential 250 ms listings per scope.
+            if len(checked) * 0.5 >= world.r2_grant.call_args.args[2]:
+                raise cloud.HttpError("GET", "uploads", 403)
+            checked.append(prefix)
+            return []
+
+        world.s3.uploads = uploads
+        with patch.object(origin, "Lease", return_value=Mock(state={}, retire=list)):
+            status, output = self.recover("cli", run, world)
+        self.assertEqual(status, 0, output)
+        self.assertTrue(set(keys).issubset(checked))
+        self.assertEqual(world.s3.objects, {})
+
     def test_recovers_legacy_journal_twice(self):
         for entry in ("cli", "locked"):
             with self.subTest(entry=entry):
@@ -1507,6 +1529,7 @@ class RoundTwoTest(RunTest):
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
             finally:
                 origin.Lease = original
+        self.assertNotIn((world.plan.completed_bucket, f"_indexes/{job}.nzb"), world.s3.objects)
         self.assertFalse(receipt["ok"])
         self.assertEqual(world.paused, 0)
         self.assertEqual([s["host"] for s in world.config["servers"]], ["real"])
