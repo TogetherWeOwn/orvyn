@@ -118,19 +118,29 @@ fn legacy_paths_revalidate() {
 }
 
 #[test]
-fn other_build_fingerprints_are_never_cached() {
-    let stale = if Asset::Script.fingerprint() == "0000000000000000" {
-        "1111111111111111"
-    } else {
-        "0000000000000000"
-    };
+fn another_builds_code_and_styles_are_not_served() {
+    const OTHER: &str = "0000000000000000";
+    for asset in [Asset::Script, Asset::Settings, Asset::Stylesheet] {
+        assert_ne!(asset.fingerprint(), OTHER);
+    }
+    for path in [
+        format!("/app.{OTHER}.js"),
+        format!("/settings.{OTHER}.js"),
+        format!("/app.{OTHER}.css"),
+    ] {
+        assert_eq!(route(&path), None, "{path}");
+    }
+}
+
+#[test]
+fn another_builds_catalog_is_served_uncached() {
     assert_eq!(
-        route(&format!("/app.{stale}.js")),
-        Some((Asset::Script, UNCACHEABLE))
+        route("/translations/es.0000000000000000.json"),
+        Some((Asset::SpanishCatalog, UNCACHEABLE))
     );
     assert_eq!(
-        route(&format!("/translations/es.{stale}.json")),
-        Some((Asset::SpanishCatalog, UNCACHEABLE))
+        route("/translations/es-jobs.0000000000000000.json"),
+        Some((Asset::SpanishJobsCatalog, UNCACHEABLE))
     );
 }
 
@@ -150,10 +160,7 @@ fn malformed_asset_paths_are_unknown() {
     ] {
         assert_eq!(route(path), None, "{path}");
     }
-    assert_eq!(
-        route(&format!("/app.{current}.css")).map(|(asset, _)| asset),
-        Some(Asset::Stylesheet)
-    );
+    assert_eq!(route(&format!("/app.{current}.css")), None);
 }
 
 #[test]
