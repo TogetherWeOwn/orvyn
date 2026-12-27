@@ -2954,9 +2954,12 @@ pub struct Cursor {
 const MAX_LOSS_TEXT: usize = 64 * 1024;
 
 impl Cursor {
-    /// What did not arrive or had no checksum, as [Loss] reads it.
+    /// Missing and unchecked ranges, plus whole-file claims even when every article was checked.
     pub fn loss(&self) -> Option<String> {
-        let mut text = self.loss.clone()? + "=";
+        if self.loss.is_none() && self.meta.as_ref()?.file_crc32.is_none() {
+            return None;
+        }
+        let mut text = self.loss.clone().unwrap_or_default() + "=";
         let checksums = self
             .meta
             .iter()

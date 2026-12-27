@@ -499,9 +499,14 @@ impl Artifact {
     }
 
     async fn check_whole_crc(&mut self, context: &Phase<'_>) -> Result<()> {
-        if self.contradicted() {
+        if !self.complete {
+            return Ok(());
+        }
+        // Individually valid articles can come from different versions of the file.
+        let claims = self.loss().checksums;
+        if !claims.is_empty() {
             let crc32 = checks::sfv_crc(context, self, None).await?;
-            self.checked = self.loss().checksums == [crc32];
+            self.checked = claims == [crc32];
         }
         Ok(())
     }

@@ -315,6 +315,10 @@ export async function promisedBytesSmoke(context) {
 
   check("SFV conflict across case variants", [extraFile(extra),
     list("sums.sfv", `EXTRA.MKV ${hex(extra)}\nextra.mkv ${hex(received)}\n`)], true, []);
+  check("checked CRC mismatch", [extraFile(extra, { sums: "--b", bare: [] }),
+    list("sums.md5", `${md5(received)} *extra.mkv\n`)], true, []);
+  check("checked CRC match", [extraFile(received, { sums: "--b", bare: [] }),
+    list("sums.md5", `${md5(received)} *extra.mkv\n`)], false, []);
   check("CRC vs MD5", [extraFile(extra, { sums: "--b" }),
     list("sums.md5", `${md5(received)} *extra.mkv\n`)], true, []);
   check("CRC vs SFV", [extraFile(extra, { sums: "--b" }),
