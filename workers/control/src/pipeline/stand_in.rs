@@ -3,8 +3,6 @@
 //!
 //! One equal block is enough to borrow the blocks of a download, because the repaired file is
 //! checked. It does not prove that the download is that file, so nothing is dropped for it.
-use nzb_par2::FileChecksum;
-
 use super::*;
 
 /// The most that one check reads to recognize downloads.
@@ -61,47 +59,6 @@ pub(super) async fn lend(
         }
     }
     Ok(absent)
-}
-
-/// Drops the incomplete downloads whose poster gave them the checksum of a finished file.
-///
-/// The lost part can hold anything, so the bytes that arrived prove nothing, even when all of them
-/// are in the finished file. Without the checksum the download stays, and it fails the job.
-pub(super) async fn retire(
-    env: &Env,
-    context: &Phase<'_>,
-    finished: &[FileChecksum],
-    files: &mut BTreeMap<String, Artifact>,
-    unknown: &mut usize,
-) -> Result<()> {
-    let incomplete: Vec<_> = files
-        .values()
-        .filter(|download| !download.complete)
-        .cloned()
-        .collect();
-    if finished.is_empty() || incomplete.is_empty() {
-        return Ok(());
-    }
-    let settings = context.settings()?;
-    let (index, _) = context.index().await?;
-    for Artifact {
-        scope, name, bytes, ..
-    } in incomplete
-    {
-        let file = scope
-            .rsplit_once("-d")
-            .and_then(|(_, number)| index.files().get(number.parse::<usize>().ok()?));
-        let (Some(file), true) = (file, finished.iter().any(|file| file.length() == bytes)) else {
-            break;
-        };
-        let crc32 = download::file_crc32(env, context, file, &settings, bytes).await?;
-        if !crc32.is_some_and(|crc32| finished.iter().any(|file| file.matches(bytes, crc32))) {
-            break;
-        }
-        *unknown -= usize::from(name == format!("unknown-{scope}"));
-        files.remove(&name);
-    }
-    Ok(())
 }
 
 /// Takes the downloads that lent their blocks out of `files`, except those that PAR2 names.
