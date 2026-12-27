@@ -37,10 +37,11 @@ pub trait RangeStore {
     async fn prepare_range<'a>(
         &'a self,
         key: &'a str,
+        etag: Option<&'a str>,
         offset: u64,
         length: usize,
     ) -> Result<impl Future<Output = Result<Vec<u8>>> + 'a> {
-        Ok(self.read_range(key, offset, length))
+        Ok(self.read_staged(key, etag, offset, length))
     }
 }
 

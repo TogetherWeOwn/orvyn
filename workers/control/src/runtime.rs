@@ -436,7 +436,12 @@ async fn run_step(
                     Ok(value)
                 }
                 Err(err) => {
-                    let message = safe_failure(&err.to_string());
+                    let text = err.to_string();
+                    let message = if text == FOREIGN_STEP {
+                        text
+                    } else {
+                        safe_failure(&text)
+                    };
                     context.failure(
                         crate::failure::cause(&message).unwrap_or("workflow_attempt_failed"),
                     );
@@ -485,10 +490,14 @@ async fn run_step(
 }
 
 pub fn checkpoint_failure(name: &str, err: worker::Error) -> worker::Error {
+    let text = err.to_string();
+    if text.strip_prefix("Error: ").unwrap_or(&text) == FOREIGN_STEP {
+        return error(FOREIGN_STEP);
+    }
     let context = observability::current()
         .expect("Workflow observation")
         .step(name);
-    let message = safe_failure(&err.to_string());
+    let message = safe_failure(&text);
     context.failure(crate::failure::cause(&message).unwrap_or("workflow_step_failed"));
     error(context.reference().failure(&message))
 }

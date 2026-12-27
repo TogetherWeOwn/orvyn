@@ -220,10 +220,11 @@ export async function promisedBytesSmoke(context) {
   const md5 = (body) => createHash("md5").update(body).digest("hex");
   const list = (name, text) => ({ name, body: Buffer.from(text) });
   const extraFile = (body, more) => ({ name: "extra.mkv", body, arrives: received, sizes: [4_096, 4_096, 5_808], bare: [1], ...more });
+  const conflicting = "two checksums of the file";
   const posts = {
     "the checksum of the file in its last article": (body) => [extraFile(body, { sums: "--b" })],
     "the checksum of the file in every article": (body) => [extraFile(body, { sums: "bbb", bare: [0, 1, 2] })],
-    "two checksums of the file": (body) => [extraFile(body, { sums: "b-o" })],
+    [conflicting]: (body) => [extraFile(body, { sums: "b-o" })],
     "the checksum of each article in the wrong place": (body) => [extraFile(body, { own: true, bare: [0, 1, 2] })],
     "an SFV": (body) => [extraFile(body), list("extra.sfv", `extra.mkv ${hex(body)}\n`)],
     "an MD5 list": (body) => [extraFile(body, { bare: [0, 1, 2] }), list("sums.md5", `${md5(body)} *extra.mkv\n`)],
@@ -237,7 +238,7 @@ export async function promisedBytesSmoke(context) {
   for (const [title, post] of Object.entries(posts)) {
     for (const [beside, others, files] of settings3) {
       check(`extra file with ${title}, damaged, ${beside}`, [...others, ...post(extra)], true, files);
-      check(`extra file with ${title}, healthy, ${beside}`, [...others, ...post(received)], false, files);
+      check(`extra file with ${title}, healthy, ${beside}`, [...others, ...post(received)], title === conflicting, files);
     }
   }
   check("extra file that is not repaired, damaged", posts["the checksum of the file in its last article"](extra), true, [], "0");
@@ -302,11 +303,16 @@ export async function promisedBytesSmoke(context) {
   const kept = parity(["list.par2", par2Index([["film.md5", line]], 100, true)]);
   check("healthy extra file and a damaged MD5 list that PAR2 repairs", [...healthy, { ...both[1], sizes: [30, line.length - 30], lost: 1 }, kept], false, [...described, ["film.md5", line]]);
 
+  check("conflicting whole checksums with checked articles", [extraFile(received, { sums: "o-b", bare: [] })], true, []);
+
   // Each case runs in one of the four modes: with articles that the lane decodes or that arrive decoded, and
   // with all volumes from the start or on demand. The digest of a download is known in two of them.
   // `PROMISED_BYTES=0,1` runs all cases in these modes.
   const modes = [[false, false], [true, true], [false, true], [true, false]];
-  const chosen = process.env.PROMISED_BYTES?.split(",").map(Number);
+  const chosen = process.env.PROMISED_BYTES?.split(",").map((mode) => {
+    assert.match(mode, /^[0-3]$/, "PROMISED_BYTES must select modes 0–3");
+    return Number(mode);
+  });
   const wanted = new RegExp(process.env.PROMISED_CASE ?? "");
   const { output, reject_duplicates } = settings;
   settings.reject_duplicates = false;
@@ -331,6 +337,7 @@ export async function promisedBytesSmoke(context) {
         if (objects.length) problems.push(`failed with ${[...found.keys()].join(", ")}`);
         if (refuse === false) problems.push(`refused: ${fail_message}`);
       } else {
+        if (objects.some(({ key }) => !key.startsWith(folder))) problems.push("output outside history folder");
         if (!storage?.startsWith(path)) problems.push(`history names ${storage}`);
         const known = new Map([...files, ...downloads.map(({ name, body }) => [name, body])].map(([name, body]) => [hash(body), name]));
         for (const [name, body] of files) if (found.get(name) !== hash(body)) problems.push(`lost ${name}`);
@@ -349,6 +356,7 @@ export async function promisedBytesSmoke(context) {
   }
   Object.assign(settings, { output, reject_duplicates });
   await save();
+  assert.ok(jobs > 0, "no promised-bytes cases selected");
   console.log(`Every posted file accounted for in ${jobs - wrong.length} of ${jobs} jobs`);
   assert.deepEqual(wrong, [], `${wrong.length} of ${jobs} jobs`);
 }

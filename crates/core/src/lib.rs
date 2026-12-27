@@ -1,5 +1,6 @@
 pub mod checksum_lists;
 pub mod lane_slots;
+pub mod loss;
 pub mod observability;
 pub mod provider_shards;
 

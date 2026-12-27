@@ -82,12 +82,12 @@ impl<'a, S: RangeStore> Window<'a, S> {
             let (offset, length) = part_range(position, self.artifact.bytes());
             self.pieces = Vec::new();
             let piece = (length as u64).div_ceil(WINDOW_READS).max(MIN_WINDOW_READ);
-            let (store, key) = (self.store, self.artifact.key());
+            let (store, key, etag) = (self.store, self.artifact.key(), self.artifact.etag());
             self.pieces =
                 futures_util::future::try_join_all((0..length as u64).step_by(piece as usize).map(
                     |start| async move {
                         let bytes = piece.min(length as u64 - start) as usize;
-                        let data = store.read_range(key, offset + start, bytes).await?;
+                        let data = store.read_staged(key, etag, offset + start, bytes).await?;
                         if data.len() != bytes {
                             return Err(Error::from(StorageError::SizeMismatch {
                                 expected: bytes as u64,

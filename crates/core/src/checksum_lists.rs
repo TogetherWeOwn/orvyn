@@ -117,7 +117,6 @@ impl<'a> Claims<'a> {
             .lines()
             .filter_map(|line| kind.line(line))
         {
-            usable = true;
             let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path);
             let named = self.named(path);
             let Some((rank, files)) = named.or_else(|| {
@@ -130,6 +129,7 @@ impl<'a> Claims<'a> {
             if files.contains(&own) {
                 continue;
             }
+            usable = true;
             let claim = self
                 .claims
                 .entry((kind, files))
@@ -281,7 +281,8 @@ mod tests {
     #[test]
     fn a_list_says_nothing_about_itself() {
         let mut claims = Claims::new([("MD5SUMS", 0), ("a", 1)]);
-        assert!(claims.read(0, ListKind::Md5, &format!("{B}  MD5SUMS\n")));
+        assert!(!claims.read(0, ListKind::Md5, &format!("{B}  MD5SUMS\n")));
+        assert!(!claims.read(0, ListKind::Md5, &format!("{B}  absent")));
         assert!(!claims.read(0, ListKind::Md5, "no list"));
         assert_eq!(claims.finish(), Ok(vec![]));
     }

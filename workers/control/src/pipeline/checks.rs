@@ -115,7 +115,7 @@ impl Pipeline {
                     let staged = context.open_from(&scopes, &artifact).await?;
                     let prefix = context
                         .store
-                        .read_range(staged.key(), 0, 64)
+                        .read_staged(staged.key(), staged.etag(), 0, 64)
                         .await
                         .map_err(storage_error)?;
                     if let Some(set) = nzb_par2::probe_set_id(&prefix) {
@@ -311,7 +311,7 @@ impl Lists {
                 let staged = context.open(file).await?;
                 context
                     .store
-                    .read_range(staged.key(), 0, file.bytes as usize)
+                    .read_staged(staged.key(), staged.etag(), 0, file.bytes as usize)
                     .await
                     .map(|bytes| (number, kind, bytes))
                     .map_err(storage_error)
@@ -320,7 +320,7 @@ impl Lists {
         while let Some(text) = texts.next().await {
             let (number, kind, bytes) = text?;
             let (name, file) = files[number];
-            if claims.read(number, kind, &String::from_utf8_lossy(&bytes)) && !file.contradicted() {
+            if claims.read(number, kind, &String::from_utf8_lossy(&bytes)) && file.checked {
                 lists.proven.insert(name.clone());
             }
         }
@@ -410,10 +410,8 @@ impl Lists {
                 return Ok(true);
             }
         }
-        if file.crcs.is_none() {
-            self.spend(file)?;
-        }
-        Ok(checksums.contains(&Checksum::Crc32(sfv_crc(context, file).await?)))
+        let crc = sfv_crc(context, file, Some(self)).await?;
+        Ok(checksums.contains(&Checksum::Crc32(crc)))
     }
 
     fn spend(&mut self, file: &Artifact) -> Result<()> {
@@ -424,7 +422,11 @@ impl Lists {
     }
 }
 
-pub(super) async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {
+pub(super) async fn sfv_crc(
+    context: &Phase<'_>,
+    file: &Artifact,
+    lists: Option<&mut Lists>,
+) -> Result<u32> {
     if context.cancel.is_cancelled() {
         return Err(error("SFV verification cancelled"));
     }
@@ -453,7 +455,12 @@ pub(super) async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32>
             return Ok(nzb_unpack::combine_crc32(&runs));
         }
     }
-    let check_size = |size| {
+    if let Some(lists) = lists {
+        lists.spend(file)?;
+    }
+    let check_object = |object: &worker::Object| {
+        nzb_storage::check_etag(staged.etag(), &object.etag()).map_err(storage_error)?;
+        let size = object.size();
         if size == file.bytes {
             Ok(())
         } else {
@@ -470,7 +477,7 @@ pub(super) async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32>
             .head(key)
             .await?
             .ok_or_else(|| storage_error(StorageError::MissingObject))?;
-        check_size(object.size())?;
+        check_object(&object)?;
     }
     let mut crc = crc32fast::Hasher::new();
     let mut generation = None;
@@ -484,7 +491,7 @@ pub(super) async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32>
             .read_range_with_metadata(key, offset, length)
             .await
             .map_err(storage_error)?;
-        check_size(object.size())?;
+        check_object(&object)?;
         let version = object.version();
         if *generation.get_or_insert_with(|| version.clone()) != version {
             return Err(error("staged object changed during SFV verification"));

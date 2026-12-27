@@ -337,6 +337,7 @@ impl RangeStore for R2Store {
     async fn prepare_range<'a>(
         &'a self,
         key: &'a str,
+        etag: Option<&'a str>,
         offset: u64,
         length: usize,
     ) -> Result<impl Future<Output = Result<Vec<u8>>> + 'a> {
@@ -344,7 +345,9 @@ impl RangeStore for R2Store {
             crate::range::validate_range(offset, length)?;
             None
         } else {
-            Some(self.range_object(key, offset, length).await?)
+            let object = self.range_object(key, offset, length).await?;
+            check_etag(etag, &object.etag())?;
+            Some(object)
         };
         Ok(PreparedRange(object).read(length))
     }

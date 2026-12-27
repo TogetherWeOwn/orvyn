@@ -97,7 +97,9 @@ pub(crate) async fn hash_range(
             return Err(StorageError::Cancelled.into());
         }
         let length = (range.end - position).min(MAX_RANGE_BYTES as u64) as usize;
-        let bytes = store.read_range(artifact.key(), position, length).await?;
+        let bytes = store
+            .read_staged(artifact.key(), artifact.etag(), position, length)
+            .await?;
         if bytes.len() != length {
             return Err(StorageError::SizeMismatch {
                 expected: length as u64,

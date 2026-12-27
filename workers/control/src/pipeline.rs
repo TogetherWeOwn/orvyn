@@ -1549,9 +1549,17 @@ impl Pipeline {
             unproven: false,
             checked: cursor.meta.as_ref().is_some_and(|meta| meta.checked),
         };
+        if complete
+            && cursor
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.crc32.is_some())
+        {
+            return Err(error("download has conflicting whole-file checksums"));
+        }
         if artifact.contradicted() {
-            let crc32 = checks::sfv_crc(context, &artifact).await?;
-            artifact.checked = artifact.loss().checksums.contains(&crc32);
+            let crc32 = checks::sfv_crc(context, &artifact, None).await?;
+            artifact.checked = artifact.loss().checksums == [crc32];
         }
         Ok(artifact)
     }
@@ -1575,7 +1583,7 @@ impl Pipeline {
                 let prefix = if artifact.bytes == 0 {
                     Vec::new()
                 } else {
-                    context.store.read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
+                    context.store.read_staged(staged.key(), staged.etag(), 0, artifact.bytes.min(64) as usize)
                         .await.map_err(storage_error)?
                 };
                 if let Some(key) = parity_key(&artifact.name, &prefix) {
@@ -1677,7 +1685,12 @@ impl Pipeline {
                     let staged = context.open_from(&scopes, artifact).await?;
                     let head = context
                         .store
-                        .read_range(staged.key(), 0, artifact.bytes.min(16_384) as usize)
+                        .read_staged(
+                            staged.key(),
+                            staged.etag(),
+                            0,
+                            artifact.bytes.min(16_384) as usize,
+                        )
                         .await
                         .map_err(storage_error)?;
                     let first_16k: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&head).into();
@@ -4251,7 +4264,12 @@ async fn match_parity_names(
                 let staged = context.open_from(scopes, artifact).await?;
                 let bytes = context
                     .store
-                    .read_range(staged.key(), 0, artifact.bytes.min(16_384) as usize)
+                    .read_staged(
+                        staged.key(),
+                        staged.etag(),
+                        0,
+                        artifact.bytes.min(16_384) as usize,
+                    )
                     .await
                     .map_err(storage_error)?;
                 Md5::digest(&bytes).into()

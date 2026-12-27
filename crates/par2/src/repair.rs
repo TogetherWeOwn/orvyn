@@ -40,6 +40,8 @@ const ZEROES: [u8; 8192] = [0; 8192];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Term {
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     offset: u64,
     bytes: usize,
     factors: Vec<u16>,
@@ -48,6 +50,7 @@ struct Term {
 #[derive(Clone, Copy)]
 pub(crate) struct ReadRange<'a> {
     pub(crate) key: &'a str,
+    pub(crate) etag: Option<&'a str>,
     pub(crate) offset: u64,
     pub(crate) length: usize,
 }
@@ -55,6 +58,7 @@ pub(crate) struct ReadRange<'a> {
 impl ReadRange<'_> {
     fn extend(&mut self, next: Self) -> bool {
         if self.key != next.key
+            || self.etag != next.etag
             || self.offset.checked_add(self.length as u64) != Some(next.offset)
             || next.length > MAX_STRIPE_BYTES - self.length
         {
@@ -72,7 +76,9 @@ impl ReadRange<'_> {
         if cancel.is_cancelled() {
             return Err(StorageError::Cancelled.into());
         }
-        let bytes = store.read_range(self.key, self.offset, self.length).await?;
+        let bytes = store
+            .read_staged(self.key, self.etag, self.offset, self.length)
+            .await?;
         if bytes.len() != self.length {
             return Err(Error::Invalid("short repair input range"));
         }
@@ -84,6 +90,7 @@ impl Term {
     fn range(&self) -> ReadRange<'_> {
         ReadRange {
             key: &self.key,
+            etag: self.etag.as_deref(),
             offset: self.offset,
             length: self.bytes,
         }
@@ -189,6 +196,8 @@ fn staged_key(key: &str) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Span {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) etag: Option<String>,
     pub(crate) key: String,
     pub(crate) offset: u64,
     pub(crate) length: usize,
@@ -210,6 +219,7 @@ impl PartJob {
             ranges: ranges
                 .into_iter()
                 .map(|(key, offset, length)| Span {
+                    etag: None,
                     key,
                     offset,
                     length,
@@ -238,7 +248,10 @@ impl PartJob {
         let mut merged: Vec<Span> = Vec::new();
         for span in std::mem::take(&mut self.ranges) {
             if let Some(last) = merged.last_mut() {
-                if last.key == span.key && last.offset + last.length as u64 == span.offset {
+                if last.key == span.key
+                    && last.etag == span.etag
+                    && last.offset + last.length as u64 == span.offset
+                {
                     last.length += span.length;
                     continue;
                 }
@@ -286,6 +299,7 @@ impl PartJob {
             .map(|span| {
                 ReadRange {
                     key: &span.key,
+                    etag: span.etag.as_deref(),
                     offset: span.offset,
                     length: span.length,
                 }
@@ -564,6 +578,14 @@ impl<'a> RepairPlan<'a> {
         length: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
+        if !offset.is_multiple_of(2)
+            || !length.is_multiple_of(2)
+            || offset
+                .checked_add(length as u64)
+                .is_none_or(|end| end > self.set().block_size())
+        {
+            return Err(Error::Invalid("recovery stripe range"));
+        }
         let terms = self.slice_terms(&[(exponent % FIELD_ORDER) as u16]);
         stripe(executor, &terms, 1, offset, length, IN_FLIGHT, cancel).await
     }
@@ -689,27 +711,22 @@ impl<'a> RepairPlan<'a> {
                 let size = (file.length - index as u64 * block_size).min(block_size);
                 let block = &self.blocks[start + index];
                 let (width, source) = if let Some(source) = block.source {
-                    (
-                        MAX_STRIPE_BYTES,
-                        (source.artifact.key(), source.offset, None),
-                    )
+                    (MAX_STRIPE_BYTES, (source.artifact, source.offset, None))
                 } else {
                     let (artifact, slot) = block
                         .missing
                         .and_then(|index| locations[index])
                         .expect("a block without a source was planned for repair");
                     let scratch = &scratch[artifact];
-                    (
-                        scratch.width,
-                        (scratch.artifact.key(), 0, Some((scratch, slot))),
-                    )
+                    (scratch.width, (&scratch.artifact, 0, Some((scratch, slot))))
                 };
                 stripe_ranges(size, width).map(move |(offset, length)| {
                     let position = source.2.map_or(source.1 + offset, |(scratch, slot)| {
                         scratch.offset(slot, offset)
                     });
                     ReadRange {
-                        key: source.0,
+                        key: source.0.key(),
+                        etag: source.0.etag(),
                         offset: position,
                         length,
                     }
@@ -727,7 +744,7 @@ impl<'a> RepairPlan<'a> {
             }
             let merged: Vec<Layout<'_>> = merged
                 .iter()
-                .map(|range| (range.key, range.offset, range.length as u64))
+                .map(|range| (range.key, range.offset, range.length as u64, range.etag))
                 .collect();
             let starts = range_starts(&merged);
             let part_bytes = file
@@ -739,25 +756,33 @@ impl<'a> RepairPlan<'a> {
                 return Err(Error::Limit("repaired file size"));
             }
             let mut long: Vec<Layout<'_>> = Vec::new();
-            for &(key, offset, length) in &merged {
+            for &(key, offset, length, etag) in &merged {
                 match long.last_mut() {
-                    Some(last) if last.0 == key && last.1.checked_add(last.2) == Some(offset) => {
+                    Some(last)
+                        if last.0 == key
+                            && last.3 == etag
+                            && last.1.checked_add(last.2) == Some(offset) =>
+                    {
                         last.2 += length;
                     }
-                    _ => long.push((key, offset, length)),
+                    _ => long.push((key, offset, length, etag)),
                 }
             }
             let long_starts = range_starts(&long);
             let laid_out = !long.is_empty()
                 && long.len() <= MAX_PART_RANGES
-                && long.iter().map(|range| range.0.len() + 64).sum::<usize>() <= MAX_PART_REQUEST;
+                && long
+                    .iter()
+                    .map(|range| range.0.len() + range.3.map_or(0, str::len) + 80)
+                    .sum::<usize>()
+                    <= MAX_PART_REQUEST;
             let hash = async {
                 if !laid_out {
                     return Ok(None);
                 }
                 hash_chain(
                     executor,
-                    long[0].0,
+                    (long[0].0, None),
                     (file.length, Some(file.first_16k_md5)),
                     |offset, end| window(&long, &long_starts, offset, end),
                     cancel,
@@ -780,7 +805,11 @@ impl<'a> RepairPlan<'a> {
                         ranges,
                         coalesce_reads: false,
                     };
-                    let request: usize = part.ranges.iter().map(|span| span.key.len() + 64).sum();
+                    let request: usize = part
+                        .ranges
+                        .iter()
+                        .map(|span| span.key.len() + span.etag.as_ref().map_or(0, String::len) + 80)
+                        .sum();
                     let copied = &copied;
                     async move {
                         let (etag, crc32) =
@@ -833,12 +862,12 @@ impl<'a> RepairPlan<'a> {
     }
 }
 
-type Layout<'a> = (&'a str, u64, u64);
+pub(crate) type Layout<'a> = (&'a str, u64, u64, Option<&'a str>);
 
 fn range_starts(ranges: &[Layout<'_>]) -> Vec<u64> {
     ranges
         .iter()
-        .scan(0, |position, &(_, _, length)| {
+        .scan(0, |position, &(_, _, length, _)| {
             let start = *position;
             *position += length;
             Some(start)
@@ -852,11 +881,12 @@ fn window(ranges: &[Layout<'_>], starts: &[u64], offset: u64, end: u64) -> Vec<S
         .iter()
         .zip(&starts[first..])
         .take_while(|&(_, &start)| start < end)
-        .map(|(&(key, position, length), &start)| {
+        .map(|(&(key, position, length, etag), &start)| {
             let skip = offset.saturating_sub(start);
             let stop = (start + length).min(end);
             Span {
                 key: key.to_owned(),
+                etag: etag.map(str::to_owned),
                 offset: position + skip,
                 length: (stop - start - skip) as usize,
             }
@@ -944,6 +974,7 @@ pub(crate) async fn stripe(
                     let bytes = source.bytes.saturating_sub(offset).min(length as u64) as usize;
                     (bytes != 0 && factors.iter().any(|&factor| factor != 0)).then(|| Term {
                         key: source.artifact.key().to_owned(),
+                        etag: source.artifact.etag().map(str::to_owned),
                         offset: source.offset + offset,
                         bytes,
                         factors: factors.clone(),
@@ -1057,9 +1088,9 @@ mod tests {
     fn layouts_past_four_gib_keep_exact_offsets() {
         const GIB: u64 = 1 << 30;
         let layout: Vec<Layout<'_>> = vec![
-            ("_staging/a", 0, 5 * GIB),
-            ("_staging/b", 64, 16 << 20),
-            ("_staging/a", 5 * GIB + (16 << 20), GIB),
+            ("_staging/a", 0, 5 * GIB, None),
+            ("_staging/b", 64, 16 << 20, None),
+            ("_staging/a", 5 * GIB + (16 << 20), GIB, None),
         ];
         let starts = range_starts(&layout);
         assert_eq!(starts, [0, 5 * GIB, 5 * GIB + (16 << 20)]);
@@ -1125,6 +1156,7 @@ mod tests {
     #[test]
     fn part_jobs_reject_layouts_the_coordinator_never_sends() {
         let span = |key: &str, offset, length| Span {
+            etag: None,
             key: key.into(),
             offset,
             length,
@@ -1239,6 +1271,7 @@ mod tests {
             terms: [(0, [1, 0]), (2, [0, 1]), (6, [1, 1])]
                 .into_iter()
                 .map(|(offset, factors)| Term {
+                    etag: None,
                     key: "_staging/archive".into(),
                     offset,
                     bytes: 2,
@@ -1262,6 +1295,7 @@ mod tests {
             length: 256 * 1024,
             outputs: 32,
             terms: vec![Term {
+                etag: None,
                 key: "_staging/a".into(),
                 offset: 0,
                 bytes: 2,

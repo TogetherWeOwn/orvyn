@@ -6004,12 +6004,14 @@ async function parityNameSmoke(bucket, staging, settings) {
   await save();
   parts.set("<parity-note-sfv>", ["note.sfv", Buffer.from(`note.txt ${crc32(note[1]).toString(16).padStart(8, "0")}\n`)]);
   subjects.set("parity-lost", "lost.par2").set("parity-lost-volume", "swap.vol2+2.par2");
+  parts.set("<parity-unrelated-sfv>", ["other.sfv", Buffer.from("absent.bin 12345678\n")]);
   parts.set("<parity-damaged-other>", ["a.bin", Buffer.from(sharedBytes).fill(0, 0, 16)]);
   parts.set("<parity-silent-volume>", ["swap.vol2+2.par2", Buffer.alloc(parts.get("<shared-a-par2>")[1].length)]);
   for (const [name, articles] of [
     ["PAR2 lost volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"]],
     ["PAR2 unreadable volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-damaged-other"]],
     ["PAR2 lost volume beside another file", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-note"]],
+    ["PAR2 unreadable beside a list of unrelated files", ["parity-blank-index", "parity-unrelated-sfv", "shared-a-par2", "shared-a"]],
     ["PAR2 without a readable index", ["parity-damaged-film", "parity-blank-index"]],
     // The unreadable file may describe the download that is not the film.
     ["PAR2 without a readable index beside a repaired film",
@@ -7430,7 +7432,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     ["bad", 0, true],
     ["legacybad", 1, true],
     ["stale", 1, false],
-    ["rewritten", 1, true],
+    // The initial 16 KiB probe rejects a replaced object before the SFV scan.
+    ["rewritten", 0, true],
     ["repaired", 1, false],
   ]) {
     const tag = `sfvproof-${mode}`;
@@ -7451,7 +7454,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const sfvJob = await addIndex(tag, nzb + "</nzb>", 0, { pp: "1" });
     const result = await finished(sfvJob);
     assert.equal(result.status, fails ? "Failed" : "Completed", `${mode}: ${result.fail_message}`);
-    if (fails) assert.equal(result.fail_message, "SFV checksum mismatch");
+    if (fails) assert.equal(result.fail_message, mode === "rewritten" ? "staged object changed after it was written" : "SFV checksum mismatch", mode);
     assert.equal(sfvReads.get(sfvJob), reads, `${mode} SFV data range GETs`);
   }
   console.log("SFV validation used 0 candidate versus 3 legacy data range GETs and preserved checksum failures");

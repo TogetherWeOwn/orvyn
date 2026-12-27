@@ -33,6 +33,8 @@ const ZEROES: [u8; 8192] = [0; 8192];
 pub enum VerificationJob {
     Blocks {
         key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        etag: Option<String>,
         length: u64,
         available: u64,
         first: u64,
@@ -41,6 +43,8 @@ pub enum VerificationJob {
     },
     Hash {
         key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        etag: Option<String>,
         length: u64,
         offset: u64,
         state: Option<Vec<u8>>,
@@ -104,6 +108,7 @@ impl VerificationJob {
         }
         match self {
             Self::Blocks {
+                etag,
                 length,
                 available,
                 first,
@@ -130,7 +135,7 @@ impl VerificationJob {
                     })
                     .max()
                     .unwrap_or(start);
-                let mut reader = StripeReader::blocks(store, key, start, stop);
+                let mut reader = StripeReader::blocks(store, key, etag.as_deref(), start, stop);
                 for (index, expected) in checksums.iter().enumerate() {
                     let offset = first
                         .checked_add(index as u64)
@@ -176,6 +181,7 @@ impl VerificationJob {
             }
             Self::Hash {
                 key,
+                etag,
                 length,
                 offset,
                 state,
@@ -206,7 +212,7 @@ impl VerificationJob {
                 let mut crc = (!spans.is_empty()).then(crc32fast::Hasher::new);
                 let end = offset.saturating_add(span).min(*length);
                 let layout = if spans.is_empty() {
-                    vec![(key.as_str(), *offset, end - offset)]
+                    vec![(key.as_str(), *offset, end - offset, etag.as_deref())]
                 } else {
                     let staged = spans.iter().try_fold(0u64, |total, span| {
                         (span.key.starts_with("_staging/")
@@ -224,7 +230,14 @@ impl VerificationJob {
                     }
                     spans
                         .iter()
-                        .map(|span| (span.key.as_str(), span.offset, span.length as u64))
+                        .map(|span| {
+                            (
+                                span.key.as_str(),
+                                span.offset,
+                                span.length as u64,
+                                span.etag.as_deref(),
+                            )
+                        })
                         .collect()
                 };
                 let mut reader = StripeReader::over(
@@ -267,12 +280,18 @@ struct StripeReader<'a> {
 }
 
 impl<'a> StripeReader<'a> {
-    fn blocks<S: RangeStore>(store: &'a S, key: &'a str, start: u64, stop: u64) -> Self {
+    fn blocks<S: RangeStore>(
+        store: &'a S,
+        key: &'a str,
+        etag: Option<&'a str>,
+        start: u64,
+        stop: u64,
+    ) -> Self {
         let offsets = (start..stop).step_by(BLOCK_READ_BYTES as usize);
         let chunks = stream::iter(offsets)
             .map(move |offset| async move {
                 let length = (stop - offset).min(BLOCK_READ_BYTES) as usize;
-                let body = store.prepare_range(key, offset, length).await;
+                let body = store.prepare_range(key, etag, offset, length).await;
                 (offset, length, body)
             })
             .buffered(BLOCK_OPENS_IN_FLIGHT)
@@ -294,23 +313,23 @@ impl<'a> StripeReader<'a> {
     fn over<S: RangeStore>(
         store: &'a S,
         start: u64,
-        layout: Vec<(&'a str, u64, u64)>,
+        layout: Vec<crate::repair::Layout<'a>>,
         (read_bytes, in_flight): (u64, usize),
     ) -> Self {
         let reads = layout
             .into_iter()
-            .scan(start, move |position, (key, offset, length)| {
+            .scan(start, move |position, (key, offset, length, etag)| {
                 let first = *position;
                 *position += length;
                 Some((0..length).step_by(read_bytes as usize).map(move |skip| {
                     let bytes = (length - skip).min(read_bytes) as usize;
-                    (first + skip, key, offset + skip, bytes)
+                    (first + skip, key, offset + skip, bytes, etag)
                 }))
             })
             .flatten();
         let chunks = stream::iter(reads)
-            .map(move |(position, key, offset, length)| async move {
-                let bytes = store.read_range(key, offset, length).await?;
+            .map(move |(position, key, offset, length, etag)| async move {
+                let bytes = store.read_staged(key, etag, offset, length).await?;
                 if bytes.len() != length {
                     return Err(Error::Invalid("short verification stripe range"));
                 }
@@ -436,6 +455,7 @@ impl RecoverySet<'_> {
             let description = self.description(index);
             if let Some(known) = checked
                 .get(&(source.key(), source.bytes(), description))
+                .filter(|known| known.etag.as_deref() == source.etag())
                 .and_then(|known| known.blocks(checksums.len()))
             {
                 statuses.push(FileStatus {
@@ -463,6 +483,7 @@ impl RecoverySet<'_> {
                 .map(|(index, checksums)| async move {
                     let job = VerificationJob::Blocks {
                         key: source.key().into(),
+                        etag: source.etag().map(str::to_owned),
                         length: file.length,
                         available: source.bytes(),
                         first: (index * batch) as u64,
@@ -524,10 +545,12 @@ impl RecoverySet<'_> {
 }
 
 /// The verification result of one staged file. Staged objects are immutable,
-/// so a later pass over the same key, length and PAR2 description reuses it.
+/// so a later pass over the same key, ETag, length and PAR2 description reuses it.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct CheckedFile {
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     bytes: u64,
     description: Digest,
     complete: bool,
@@ -566,6 +589,7 @@ impl Verification<'_> {
                 let artifact = file.artifact?;
                 Some(CheckedFile {
                     key: artifact.key().to_owned(),
+                    etag: artifact.etag().map(str::to_owned),
                     bytes: artifact.bytes(),
                     description: self.set.description(index),
                     complete: file.complete,
@@ -610,7 +634,14 @@ async fn whole_hash(
     cancel: &CancellationToken,
 ) -> Result<Option<Digest>> {
     let file = (source.bytes(), prefix);
-    let chain = hash_chain(executor, source.key(), file, |_, _| Vec::new(), cancel).await?;
+    let chain = hash_chain(
+        executor,
+        (source.key(), source.etag()),
+        file,
+        |_, _| Vec::new(),
+        cancel,
+    )
+    .await?;
     Ok(chain.digest)
 }
 
@@ -622,7 +653,7 @@ pub(crate) struct HashChain {
 
 pub(crate) async fn hash_chain(
     executor: &impl VerificationExecutor,
-    key: &str,
+    (key, etag): (&str, Option<&str>),
     (length, first_16k): (u64, Option<Digest>),
     spans_for: impl Fn(u64, u64) -> Vec<Span>,
     cancel: &CancellationToken,
@@ -646,6 +677,7 @@ pub(crate) async fn hash_chain(
         let layout = !spans.is_empty();
         let job = VerificationJob::Hash {
             key: key.into(),
+            etag: etag.map(str::to_owned),
             length,
             offset,
             state,
@@ -763,6 +795,7 @@ mod tests {
         let reply = futures_executor::block_on(
             VerificationJob::Blocks {
                 key: "_staging/fixture/file".to_owned(),
+                etag: None,
                 length: 5 * block_size,
                 available: 3 * block_size + 1,
                 first: 0,
@@ -828,7 +861,7 @@ mod tests {
         ] {
             let chain = futures_executor::block_on(hash_chain(
                 &Unreachable,
-                "_staging/fixture/empty",
+                ("_staging/fixture/empty", None),
                 (0, prefix),
                 |_, _| Vec::new(),
                 &cancel,
@@ -845,6 +878,7 @@ mod tests {
             let length = STRIPE_BYTES + 11;
             let cancel = CancellationToken::new();
             let result = VerificationJob::Hash {
+                etag: None,
                 key: key.clone(),
                 length,
                 offset: 0,
@@ -864,6 +898,7 @@ mod tests {
             assert_eq!(end, Some(STRIPE_BYTES));
             assert_eq!(prefix, Some(Md5::digest([0; FIRST_BYTES as usize]).into()));
             let result = VerificationJob::Hash {
+                etag: None,
                 key,
                 length,
                 offset: STRIPE_BYTES,
