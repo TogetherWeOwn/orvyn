@@ -65,6 +65,37 @@ fn changed_etag_parses_the_new_index() {
 }
 
 #[test]
+fn malformed_refresh_preserves_a_full_cache_until_a_valid_retry() {
+    let mut cache = IndexCache::default();
+    let others = ["k0", "k1", "k2"];
+    for key in others {
+        cache.resolve(key, None, fresh(key, &nzb(&[key]))).unwrap();
+    }
+    let first = cache.resolve(KEY, None, fresh("e1", &nzb(&["a"]))).unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(
+            cache.resolve(KEY, None, fresh("e2", "not xml")).err(),
+            Some(CacheError::InvalidIndex)
+        );
+        for key in others {
+            assert_eq!(cache.etag(key, None).as_deref(), Some(key));
+        }
+        assert_eq!(cache.etag(KEY, None).as_deref(), Some("e1"));
+        let cached = cache.resolve(KEY, None, unchanged("e1")).unwrap();
+        assert!(Rc::ptr_eq(&first, &cached));
+        assert_eq!(cached.files()[0].subject, "a");
+    }
+
+    let second = cache.resolve(KEY, None, fresh("e2", &nzb(&["b"]))).unwrap();
+    assert!(!Rc::ptr_eq(&first, &second));
+    assert_eq!(second.files()[0].subject, "b");
+    assert_eq!(cache.etag(KEY, None).as_deref(), Some("e2"));
+    let cached = cache.resolve(KEY, None, unchanged("e2")).unwrap();
+    assert!(Rc::ptr_eq(&second, &cached));
+}
+
+#[test]
 fn file_order_is_part_of_the_key() {
     let mut cache = IndexCache::default();
     let xml = nzb(&["a", "b", "c"]);
