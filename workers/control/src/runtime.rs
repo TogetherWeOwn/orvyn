@@ -346,6 +346,13 @@ impl WorkflowStep {
         }
     }
 
+    pub fn into_cleanup(self) -> Self {
+        Self {
+            engine: self.engine,
+            gate: None,
+        }
+    }
+
     pub fn gate(&self) -> Option<&Gate> {
         self.gate.as_deref()
     }

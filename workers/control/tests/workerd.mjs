@@ -6241,8 +6241,8 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     const actual = await Promise.all(published.map(async (key) => [
       key.slice(folder.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
     ]));
+    assert.equal(result.status, expected.length ? "Completed" : "Failed", `${name}: ${result.fail_message}`);
     assert.deepEqual(actual, expected.map(([path, body]) => [path, body.toString("base64")]), name);
-    assert.equal(result.status, expected.length ? "Completed" : "Failed", result.fail_message);
     if (expected.length) assert.equal(folder, `${prefix}-${attempt + 1}/`, name);
     if (expected.length === 1) assert.equal(result.storage, `${result.path}/${expected[0][0]}`, name);
     const landed = { early: ["first/first.txt"], extra: ["film.bin", "stale.bin"], returned: ["film.bin", "stale.bin"] };

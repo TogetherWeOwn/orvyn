@@ -2557,8 +2557,12 @@ impl PipelineRunner {
         };
         let workflow = WorkflowStep::new(engine, hold::Gate::new(&env, &id));
         let outcome = observability::scope(Some(context.clone()), async {
+            let result = run(pipeline.clone(), &workflow).await;
+            // An older queue can already have ended this attempt. Cleanup and restart
+            // must still finish because a terminal job will never receive a resume event.
+            let workflow = workflow.into_cleanup();
             let outcome = async {
-                let outcome = run(pipeline.clone(), &workflow).await?;
+                let outcome = result?;
                 if outcome.output.is_some() {
                     remove_other_files(&pipeline, &workflow).await?;
                 }
