@@ -307,10 +307,15 @@ export async function promisedBytesSmoke(context) {
 
   check("SFV conflict across case variants", [extraFile(extra),
     list("sums.sfv", `EXTRA.MKV ${hex(extra)}\nextra.mkv ${hex(received)}\n`)], true, []);
-  check("CRC conflict", [extraFile(extra, { sums: "--b" }),
+  check("CRC vs MD5", [extraFile(extra, { sums: "--b" }),
     list("sums.md5", `${md5(received)} *extra.mkv\n`)], true, []);
+  check("CRC vs SFV", [extraFile(extra, { sums: "--b" }),
+    list("sums.sfv", `extra.mkv ${hex(received)}\n`)], true, []);
   check("same path twice", [extraFile(extra),
     list("sums.md5", `${md5(received)} *./extra.mkv\n${md5(extra)} *./extra.mkv\n`)], true, []);
+  check("two lists", [extraFile(extra),
+    list("one.md5", `${md5(extra)} *dir/extra.mkv\n`),
+    list("two.md5", `${md5(received)} *dir/extra.mkv\n`)], true, []);
   check("consistent CRC and MD5", [extraFile(received, { sums: "--b" }),
     list("sums.md5", `${md5(received)} *extra.mkv\n`)], false, []);
 
