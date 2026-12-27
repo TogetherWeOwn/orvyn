@@ -24,7 +24,9 @@ JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_obje
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
+JOB_NAME_CHARS = 80
 READBACK_STREAMS = 4
+GRANT_SECONDS, GRANT_SECONDS_PER_JOB = 1200, 600  # A job may take 300 s to stop and 300 s to be removed.
 
 
 class ProofFailure(Exception):
@@ -133,12 +135,17 @@ class Run:
         return self.state["jobs"]
 
     def journal(self, **changes):
-        self.state.update(changes)
+        updated = {**self.state, **changes}
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.directory / "state.json"
         pending = path.with_suffix(".pending")
-        pending.write_text(json.dumps(self.state, indent=2) + "\n")
+        pending.write_text(json.dumps(updated, indent=2) + "\n")
         pending.replace(path)
+        self.state.update(changes)
+
+    @staticmethod
+    def grant_seconds(jobs):
+        return GRANT_SECONDS + GRANT_SECONDS_PER_JOB * jobs
 
     def settings_unproven(self):
         return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
@@ -154,11 +161,13 @@ class Run:
             FROM jobs WHERE id = ?""", job)
         return found[0] if found else None
 
-    def tagged_jobs(self):
+    def submitted_as(self, name):
+        """Jobs that hold the exact name of one submission. Control drops the .nzb suffix. One match is
+        the lost submission, because the random run tag is journaled before the request is sent."""
         check(TAG.fullmatch(self.tag), "restore", "invalid run tag")
-        rows = self.cloud.sql(self.database, "SELECT id, name FROM jobs WHERE substr(name, 1, ?) = ?",
-                              len(self.tag) + 1, self.tag + "-")
-        return {row["name"]: row["id"] for row in rows if JOB.fullmatch(row["id"])}
+        rows = self.cloud.sql(self.database, "SELECT id FROM jobs WHERE name = ? LIMIT 5",
+                              name.removesuffix(".nzb"))
+        return [row["id"] for row in rows if JOB.fullmatch(row["id"])]
 
     def output_root(self, job, output):
         base = self.state.get("completed_path", "").rstrip("/") + "/"
@@ -181,8 +190,7 @@ class Run:
         ours = list(self.jobs.values()) or [""]
         rows = self.cloud.sql(self.database, f"""
             SELECT id FROM jobs WHERE started_at_ms >= ? AND id NOT IN ({','.join('?' * len(ours))})
-              AND substr(name, 1, ?) != ? LIMIT 5""",
-                              self.state["window_start_ms"], *ours, len(self.tag) + 1, self.tag + "-")
+            LIMIT 5""", self.state["window_start_ms"], *ours)
         return [row["id"] for row in rows]
 
     def guard(self, step):
@@ -266,6 +274,8 @@ class Run:
             paths = [member["path"] for member in manifest["members"]]
             check(len(set(paths)) == len(paths) and label not in self.manifests, "fixtures",
                   f"{label}: duplicate case or member paths in the manifest")
+            check(len(f"{self.tag}-{label}") <= JOB_NAME_CHARS, "fixtures",
+                  f"{label}: Control would shorten the job name")
             nzb = self.directory / f"{label}.nzb"
             self.items.update(origin.publish(directory, nzb))
             self.manifests[label] = manifest
@@ -479,14 +489,19 @@ class Run:
 
         def reconcile():
             for _ in range(12):
-                for name, job in self.tagged_jobs().items():
-                    label = name.removeprefix(self.tag + "-").removesuffix(".nzb")
-                    if self.jobs.get(label) != job:
-                        self.journal(jobs={**self.jobs, label: job})
-                        self.receipt["jobs"].setdefault(label, {"id": job})
+                ambiguous = {}
+                for label, name in self.state.get("submitting", {}).items():
+                    found = [] if label in self.jobs else self.submitted_as(name)
+                    if len(found) > 1:
+                        ambiguous[name] = found
+                    elif found:
+                        self.journal(jobs={**self.jobs, label: found[0]})
+                        self.receipt["jobs"].setdefault(label, {"id": found[0]})
                 pending = {label: name for label, name in self.state.get("submitting", {}).items()
                            if label not in self.jobs}
                 self.journal(submitting=pending)
+                if ambiguous:
+                    raise RuntimeError(f"several jobs share a submitted name, all left alone: {ambiguous}")
                 if not pending:
                     return
                 time.sleep(10)
@@ -552,8 +567,13 @@ class Run:
             if s3 is None:
                 errors.append(f"cleanup audit {job}: R2 access unavailable, cleanup unverified")
                 continue
-            attempt(f"history index {job}", lambda job=job: s3.delete(
-                self.deployment.completed_bucket, f"_indexes/{job}.nzb"))
+
+            def history_index(job=job):
+                bucket, key = self.deployment.completed_bucket, f"_indexes/{job}.nzb"
+                self.cloud.delete_object(bucket, key)
+                if s3.list(bucket, key):
+                    raise RuntimeError("the object remains")
+            attempt(f"history index {job}", history_index)
             if "cleanup" not in entry:
                 def audit_job(job=job, label=label, entry=entry):
                     entry["cleanup"] = self.leftovers(s3, label, job, self.state["prefixes"].get(label))
@@ -596,7 +616,7 @@ class Run:
                             current = "publish"
                             s3 = stack.enter_context(self.cloud.r2_grant(
                                 (self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                f"proof {self.tag}"))
+                                f"proof {self.tag}", self.timeout + self.grant_seconds(len(self.indexes))))
                             self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4),
                                                        socks5=self.transport == "socks5")
                             register_secret(self.endpoint["credentials"]["password"])
@@ -656,7 +676,8 @@ class Run:
             access, s3 = None, None
             try:
                 access = self.cloud.r2_grant((self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                             f"{grant} recovery")
+                                             f"{grant} recovery", self.grant_seconds(
+                                                 len(self.jobs) + len(self.state.get("submitting", {}))))
                 s3 = access.__enter__()
             except Exception as error:  # noqa: BLE001 - every other recovery step still runs
                 access = None
