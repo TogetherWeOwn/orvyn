@@ -259,7 +259,11 @@ impl Pipeline {
             {
                 return Ok(CheckedPublication::Deferred);
             }
-            if !context.db.begin_publication(context.id).await? {
+            if !context
+                .db
+                .begin_publication(context.env, context.id)
+                .await?
+            {
                 return Ok(CheckedPublication::Staged);
             }
             let path = self
@@ -725,7 +729,7 @@ async fn publish_standalone_r2(
     let destination =
         crate::history::seal_destination(context.env, context.id, &settings.destination)?;
     let claim = context.db.sql(
-        "WITH gate(open) AS (
+        &format!("WITH gate(open) AS (
              SELECT (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1
          )
          UPDATE jobs SET (phase, folder, output_prefix, publication_destination) = (
@@ -735,8 +739,8 @@ async fn publish_standalone_r2(
                     CASE WHEN open THEN coalesce(publication_destination, ?3) ELSE publication_destination END
              FROM gate
          )
-         WHERE id = ?1 AND running = 1 AND state <> 'cancelling' AND folder_number = ?5
-         RETURNING CASE WHEN (SELECT open FROM gate) THEN folder END AS folder",
+         WHERE id = ?1 AND running = 1 AND {} AND folder_number = ?5
+         RETURNING CASE WHEN (SELECT open FROM gate) THEN folder END AS folder", crate::hold::WANTED),
         &[
             context.id.into(),
             root.into(),
@@ -762,11 +766,12 @@ async fn publish_standalone_r2(
     };
     let (claim, staged, manifest) =
         futures_util::future::join3(claim.first::<Claim>(None), staged, manifest).await;
-    let Some(claim) = claim? else {
+    let claim = claim?;
+    if !crate::hold::may_publish(context.env, context.db, claim.is_some()).await? {
         return Ok(Some(Publication::Cancelled));
     };
     manifest?;
-    let Some(root) = claim.folder else {
+    let Some(root) = claim.and_then(|row| row.folder) else {
         return Ok(None);
     };
     if root.starts_with(super::FAILED_PREFIX) {
@@ -882,7 +887,11 @@ async fn resubmit_indexes(
         }
         children.push(child);
     }
-    if !context.db.begin_publication(context.id).await? {
+    if !context
+        .db
+        .begin_publication(context.env, context.id)
+        .await?
+    {
         return Ok(Some(Publication::Cancelled));
     }
     let expected = children.len() as u8;

@@ -73,6 +73,7 @@ For a failed or partial deployment, use the run summary and Cloudflare's Deploym
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
 - Before rolling back to a build that predates migration 0010, record any timed pause and let URL grabs and the jobs they created finish. If work must be recovered after rollback, use the verified pre-deploy D1 bookmark or re-submit any affected source URLs. Reset a lingering manual pause after rollback when it came from a timer.
+- Before rolling back to a build without `workers/control/src/hold.rs`, stop new submissions and pause requests. Clear manual and timed queue pauses, disable bandwidth pause windows and resume post-processing. Resume or cancel paused jobs and let active runs finish or cancel them. Confirm both `SELECT count(*) FROM jobs WHERE running = 1` and `SELECT count(*) FROM staging_uploads WHERE object_key LIKE '%-held'` return 0 before rollback. A running step can still enter a hold after the pause request. Older coordinators cannot send the `resume` event that releases a held Workflow.
 - Before rolling back to a build that predates migration 0030, let deferred cleanups finish if you can: wait until `SELECT count(*) FROM jobs WHERE cleanup = 1 AND quota_charged_at IS NOT NULL` returns 0. The older build ignores a deferred download's quota charge until that job's cleanup finishes, so it can start another download at the quota. It then charges the job at that time, even if you reset the quota or a new period began after the first charge. It never counts a download that you deleted from the queue while its cleanup was deferred.
 - Before rolling back to a release that accepts only hour-based bandwidth windows, restore a pre-upgrade settings copy or remove the minute-based windows while the new Worker is active. Keep the additive D1 migration in place.
 
@@ -126,9 +127,9 @@ A build from before #329 can show a job as `Completed` with a damaged file. The 
 
 If you must go back, for example to get the dashboard or the API working, let the older build run no job at all:
 
-1. Do steps 1 to 5 of [Empty the queue](#empty-the-queue-before-a-version-change) on the newer build.
+1. Do steps 1 to 5 of [Empty the queue](#empty-the-queue-before-a-version-change) on the newer build. Also pause clients that import single files from the history field `storage`. Even with the queue empty, the older build returns the folder for a single file published in a numbered folder. The file stays in place. If those clients must keep working, fix forward.
 2. Roll back. The rule, the quota and the pauses stay. Until the newer build is back, do not remove them, do not resume or retry a job, do not add one, and do not turn a feed, the inbox or a scheduled action on.
-3. Deploy the newer build again. Then do steps 6 to 9 of the same procedure.
+3. Deploy the newer build again. Then do steps 6 to 9 of the same procedure. Before restarting those clients in step 8, check that `storage` for a single file published in a numbered folder again includes the filename.
 
 The database limits the damage if a job gets through, but it does not make the older build safe:
 
@@ -141,7 +142,7 @@ What happens to a job that the older build did run depends on whether history al
 - **Files that land late.** A write that the older build had already begun can finish after that. It can leave a file in the older build's folder, which has the same name without the number. That folder is never the job's `path`. **Delete history and files** on a `Completed` job removes the file too, if the database still lists it. It does not find a file that lands after the deletion, one of a job that has failed, or one that the older build wrote while it cleaned up the same job. Then delete that folder yourself.
 - **In history.** The job keeps the older build's result and files, and the newer build does not check them. [Check a job that an older build finished](#check-a-job-that-an-older-build-finished) if you need to trust them.
 
-The older build can also publish a job again in its own folder and leave the newer build's copy in the numbered folder. **Delete history and files** removes both. For single files that the newer build finished, the older build reports the folder in `storage` and not the file.
+The older build can also publish a job again in its own folder and leave the newer build's copy in the numbered folder. **Delete history and files** removes both.
 
 ### Check a job that an older build finished
 
@@ -189,7 +190,9 @@ To verify commit neutrality, deploy the same dashboard sources under two differe
 
 ### Release proof harness
 
-`ops/prodproof/prodproof.py` runs the staging and production acceptance proof without manual steps; its docstring lists the commands and exit codes. It needs Python 3.11+, `par2`, `7z`, `lego`, `sudo -n iptables`, and an operator config outside the repository (`$PRODPROOF_CONFIG`, default `~/.config/prodproof/config.json`) holding references to secret files, the fixture origin address, the firewall chain, and per-target lock files.
+`ops/prodproof/prodproof.py` runs the staging and production acceptance proof without manual steps; its docstring lists the commands and exit codes. It needs Python 3.11+, `par2`, `7z`, `lego`, passwordless `sudo` for its firewall rules, and an operator config outside the repository (`$PRODPROOF_CONFIG`, default `~/.config/prodproof/config.json`) holding references to secret files, the fixture origin address, the firewall chain, and per-target lock files.
+
+Limit the passwordless `sudo` to `ops/prodproof/firewall_helper.py`, whose docstring has the installation steps. Install a root-owned copy with a root-owned policy, set `origin.firewall_helper` in the operator config to its path, and then remove `iptables` and `flock` from sudoers. The helper only opens the ports in its policy, only with an expiry about six hours away at most, and only deletes proof rules. Without that setting the harness still calls `iptables` directly.
 
 ```sh
 python3 ops/prodproof/prodproof.py preflight --target staging --sha "$SHA"

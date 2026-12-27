@@ -132,6 +132,13 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
             .unwrap();
         assert!(repaired.files().iter().all(|file| file.complete));
         let plan = repaired.repair_plan().unwrap();
+        for (offset, length) in [(1, 2), (0, 3), (8, 2), (u64::MAX - 1, 2)] {
+            assert!(matches!(
+                plan.recovery_stripe(&executor, 1, offset, length, &cancel)
+                    .await,
+                Err(Error::Invalid("recovery stripe range"))
+            ));
+        }
         for (&exponent, slice) in &set.recovery {
             let mut generated = Vec::new();
             for offset in [0, 4] {
@@ -1182,6 +1189,21 @@ fn an_intact_file_is_read_once_and_a_damaged_one_still_plans_repair() {
                 assert_eq!(executor.bytes.get(), 0);
                 assert_eq!(again.files()[0].complete, check.files()[0].complete);
                 assert_eq!(again.files()[0].blocks, check.files()[0].blocks);
+
+                // Neither a saved verdict nor a fresh hash or block read may accept another generation.
+                let stale = source.clone().with_etag(Some("older".into()));
+                let result = set
+                    .verify_parallel_reusing(
+                        &InlineExecutor(&storage),
+                        |_| Some((&stale, None)),
+                        &checked,
+                        &cancel,
+                    )
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(Error::Storage(StorageError::ChangedObject))
+                ));
             }
             Ok(())
         },
@@ -1209,12 +1231,14 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
             )
             .await?;
         let span = |key: &str, offset: u64, length: usize| Span {
+            etag: None,
             key: key.into(),
             offset,
             length,
         };
         let job = |spans: Vec<Span>| VerificationJob::Hash {
             key: head.key().into(),
+            etag: None,
             length: data.len() as u64,
             offset: 0,
             state: None,
@@ -1236,6 +1260,7 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
         assert!(job(short).execute(&storage, &cancel).await.is_err());
         let implicit = VerificationJob::Hash {
             key: head.key().into(),
+            etag: None,
             length: 1 << 53,
             offset: 0,
             state: None,
@@ -1470,6 +1495,7 @@ fn coordinator_copies_parts_with_more_ranges_than_the_service_accepts() {
                 number: 1,
                 ranges: (0..count)
                     .map(|index| Span {
+                        etag: staged.etag().map(str::to_owned),
                         key: staged.key().into(),
                         offset: index as u64 * 4,
                         length: 2,

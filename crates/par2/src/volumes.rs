@@ -106,6 +106,7 @@ impl Damaged {
     ) -> Result<Option<u32>> {
         let arrived = ReadRange {
             key: artifact.key(),
+            etag: artifact.etag(),
             offset: start,
             length: expected.len(),
         }
@@ -339,6 +340,7 @@ async fn proves(
     for (offset, length) in stripe_ranges(artifact.bytes(), MAX_STRIPE_BYTES) {
         let part = ReadRange {
             key: artifact.key(),
+            etag: artifact.etag(),
             offset,
             length,
         };
@@ -379,6 +381,7 @@ async fn is_copy(
     for (offset, length) in stripe_ranges(length, MAX_STRIPE_BYTES) {
         let expected = ReadRange {
             key: set.volumes[*copy].key(),
+            etag: set.volumes[*copy].etag(),
             offset: range.start + offset,
             length,
         }

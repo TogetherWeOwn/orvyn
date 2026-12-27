@@ -41,6 +41,8 @@ pub fn safe_failure(message: &str) -> String {
         | "provider errors prevented confirming whether some articles are missing"
         | "Download has missing or damaged articles and recovery is disabled"
         | "Download has missing or damaged files and no PAR2 recovery data"
+        | "staged object changed after it was written"
+        | "download has conflicting whole-file checksums"
         | "download has missing or damaged files or invalid filenames"
         | "download has missing or damaged files without usable recovery data"
         | "PAR2 found damage outside its recoverable files"
@@ -112,7 +114,9 @@ pub fn cause(message: &str) -> Option<&'static str> {
         "Download has missing or damaged files and no PAR2 recovery data"
         | "download has missing or damaged files without usable recovery data"
         | "extracted PAR2 data is damaged and leaves files unchecked" => "no_recovery_data",
-        "download has missing or damaged files or invalid filenames" => "invalid_download",
+        "staged object changed after it was written" => "staged_object_changed",
+        "download has conflicting whole-file checksums"
+        | "download has missing or damaged files or invalid filenames" => "invalid_download",
         "PAR2 repair needs more recovery data" => "insufficient_recovery",
         "PAR2 found damage outside its recoverable files"
         | "extracted PAR2 found damage outside its recoverable files" => "uncovered_damage",

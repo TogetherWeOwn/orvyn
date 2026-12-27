@@ -92,7 +92,10 @@ pub(super) async fn agrees(
                 let length = (gap - start).min(MAX_RANGE_BYTES as u64) as usize;
                 let mut bytes = Vec::new();
                 for staged in [download, finished] {
-                    let read = context.store.read_range(staged.key(), start, length).await;
+                    let read = context
+                        .store
+                        .read_staged(staged.key(), staged.etag(), start, length)
+                        .await;
                     bytes.push(read.map_err(storage_error)?);
                 }
                 if bytes[0] != bytes[1] {

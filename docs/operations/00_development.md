@@ -2,7 +2,7 @@
 
 ## First checkout
 
-Install rustup (stable with rustfmt, Clippy and the `wasm32-unknown-unknown` target; `rust-toolchain.toml` pins them), Python 3.11+, Node.js 24, Gitleaks and worker-build 0.9.0:
+Install rustup (`rust-toolchain.toml` pins the Rust release, rustfmt, Clippy and the `wasm32-unknown-unknown` target), Python 3.11+, Node.js 24, Gitleaks and worker-build 0.9.0:
 
 ```sh
 cargo install --locked worker-build --version 0.9.0
@@ -18,6 +18,8 @@ CI's `Check` runs every job in [`ci.yml`](../../.github/workflows/ci.yml); each 
 Checkouts can share one `CARGO_TARGET_DIR`: `.cargo/config.toml` gives each checkout path its own build directory. The path is all that separates them, so unpack a source archive over an existing checkout with `tar -xm`. Without `-m` the files keep their archived times, and Cargo reuses the build of the old source.
 
 Run `bash ops/workerd-smoke.sh` alone for a local build without the size-optimization pass, or `--built` after `bash .github/scripts/build-workers.sh`. Set `NZB_SMOKE_BYTES=2147483661` for a 2 GiB multipart transfer or `NZB_SMOKE_ACTIVE=1` to exercise pause, resume and cancellation.
+
+The `promised-bytes` workerd shard rotates cases across four modes by default, so each case runs once. For a full check after building the Workers, run `PROMISED_BYTES=0,1,2,3 node workers/control/tests/workerd.mjs "$(command -v wrangler)" promised-bytes`. This runs every case with raw and decoded articles, each with recovery volumes fetched up front and on demand. Set `PROMISED_CASE` to a regular expression to select case names.
 
 ## Running the Workers locally
 
