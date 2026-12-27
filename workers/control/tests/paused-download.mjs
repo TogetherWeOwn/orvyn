@@ -357,6 +357,20 @@ const cases = {
     await bench.configure({ bandwidth_schedules: [] });
     await bench.exact(first);
   },
+  async "schedule changes at publication"(bench) {
+    const gate = bench.hold("publication claim", { call: ({ when }) => when === "publish" });
+    const job = await bench.submit("scheduled", small("scheduled"));
+    await gate.reached();
+    await bench.configure({ bandwidth_schedules: [{ days: [0, 1, 2, 3, 4, 5, 6], start_hour: 0, end_hour: 24, action: "pause" }] });
+    gate.release();
+    await bench.until("publication waits for resume", async () => {
+      assert.equal((await bench.row(job)).state, "active");
+      return bench.events.some(({ name }) => name === "hold the job 1");
+    });
+    assert.deepEqual(await bench.published(job), {});
+    await bench.configure({ bandwidth_schedules: [] });
+    await bench.exact(job);
+  },
   /** The pause comes just before the statement with which the job begins to publish. */
   async "pause before publishing"(bench) {
     const gate = bench.hold("the job begins to publish", { call: ({ when }) => when === "publish" });
@@ -399,6 +413,26 @@ const cases = {
     await bench.quiet(first);
     await bench.user("resume", first);
     await bench.exact(first, inner);
+  },
+  async "older RAR5 caller waits through a pause"(bench) {
+    const gate = bench.hold("first slice", { call: ({ when, name }) => when === "step" && name === "extract RAR5 0 slice 0" });
+    const job = await bench.submit("legacy", [["first.rar", slicedRar]], { pp: 3 });
+    await gate.reached();
+    await bench.queue("pause_pp");
+    await bench.user("pause", job);
+    const scope = `${job.id}-unpack0`;
+    const shards = await bench.mf.getDurableObjectNamespace("DICTIONARIES", "control");
+    const response = shards.getByName(`rar5-extract-${scope}`).fetch("https://dictionary.internal/extract-slice", {
+      method: "POST", body: JSON.stringify({ job: job.id, scope, index: 0, deadline: Date.now() + 60_000, overlap: false }),
+    });
+    await bench.until("legacy slice waits", async () => (await bench.row(job)).phase === "Waiting for post-processing");
+    await bench.user("resume", job);
+    await bench.queue("resume_pp");
+    const slice = await response;
+    assert.equal(slice.status, 200);
+    assert.equal(typeof await slice.json(), "boolean");
+    gate.release();
+    await bench.matches(job, { "payload.bin": slicedSum });
   },
   /** The same for a slice of a large RAR5 file, which waits in a Durable Object and not in the step. */
   async "pause a RAR5 slice that waits"(bench) {
