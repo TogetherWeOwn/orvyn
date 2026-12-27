@@ -338,7 +338,7 @@ class Run:
             check(JOB.fullmatch(job), "submit", f"unexpected job id {job!r}")
             pending = dict(self.state["submitting"])
             pending.pop(label)
-            self.journal(jobs={**self.jobs, label: job}, submitting=pending)
+            self.record_fact(jobs={**self.jobs, label: job}, submitting=pending)
             self.receipt["jobs"][label] = {"id": job, "submitted": int(time.time())}
         self.step("submit", jobs=dict(self.jobs))
 
