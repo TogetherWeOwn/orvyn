@@ -498,6 +498,14 @@ impl Artifact {
         }
     }
 
+    async fn check_whole_crc(&mut self, context: &Phase<'_>) -> Result<()> {
+        if self.contradicted() {
+            let crc32 = checks::sfv_crc(context, self, None).await?;
+            self.checked = self.loss().checksums == [crc32];
+        }
+        Ok(())
+    }
+
     /// Whether all of it arrived, but the file does not have the checksum that the poster gave.
     fn contradicted(&self) -> bool {
         self.complete && !self.checked && !self.loss().checksums.is_empty()
@@ -1598,10 +1606,7 @@ impl Pipeline {
         {
             return Err(error("download has conflicting whole-file checksums"));
         }
-        if artifact.contradicted() {
-            let crc32 = checks::sfv_crc(context, &artifact, None).await?;
-            artifact.checked = artifact.loss().checksums == [crc32];
-        }
+        artifact.check_whole_crc(context).await?;
         Ok(artifact)
     }
 
@@ -1955,6 +1960,7 @@ impl Pipeline {
                             // What is lost of it is zeros in the file. That does not prove that
                             // the download is the file.
                             let same = artifact.clone();
+                            artifact.check_whole_crc(context).await?;
                             agreed.insert(stand_in::pair(&same, name));
                             if files
                                 .iter()

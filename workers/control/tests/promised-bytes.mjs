@@ -134,6 +134,14 @@ export async function promisedBytesSmoke(context) {
     }
   }
 
+  // PAR2 can verify the zero fill without writing a replacement. One surviving article has no part CRC.
+  const zeros = [["film.bin", Buffer.from(film).fill(0, 4_096, 8_192)]];
+  const zeroSet = parity(["zero.par2", par2Index(zeros)]);
+  for (const [sums, refuse] of [["----b", false], ["----o", true], ["b---o", true]]) {
+    check(`zero gap with whole checksums ${sums}`,
+      [{ ...hurt, body: zeros[0][1], bare: [2], sums }, zeroSet], refuse, zeros);
+  }
+
   // Ordinary damage that a set repairs, and the same damage with a byte that contradicts it. The name of the film in
   // another case counts only if the first 16 KiB arrived.
   for (const name of ["film.bin", "FILM.BIN"]) {
