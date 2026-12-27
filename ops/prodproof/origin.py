@@ -510,6 +510,11 @@ class Lease:
     def _zone_call(self, path, method="GET", body=None, retry=None):
         return self.cloud.call(path, method, body, account=False, retry=retry)
 
+    def _root(self, *args, **kwargs):
+        """Runs one firewall command as root, through the root-owned helper if the operator installed it."""
+        helper = self.config.get("firewall_helper")
+        return _sudo(*([helper] if helper else []), *args, **kwargs)
+
     def _rule(self, port):
         cfg = self.config
         recorded = self.state.get("firewall")
@@ -582,9 +587,9 @@ class Lease:
                 # it inherits into (killed with the harness until it has exec'd sudo), by sudo, and
                 # by root flock, whose iptables child keeps it even if sudo or flock is killed (a
                 # subprocess timeout kills only sudo).
-                _sudo("flock", "-s", "-w", "10", str(self.directory / "firewall.lock"),
-                      backend, "-w", "5", "-I", chain, "1", *self._rule(port),
-                      preexec_fn=_die_with(os.getpid()), pass_fds=(lock,))
+                self._root("flock", "-s", "-w", "10", str(self.directory / "firewall.lock"),
+                           backend, "-w", "5", "-I", chain, "1", *self._rule(port),
+                           preexec_fn=_die_with(os.getpid()), pass_fds=(lock,))
         finally:
             os.close(lock)
 
@@ -739,7 +744,7 @@ class Lease:
             def listed(backend):
                 rules = []
                 # Records end only at "\n": a quoted comment may hold other line separators.
-                for line in _sudo(_variant(backend), "-w", "5", "-S").split("\n"):
+                for line in self._root(_variant(backend), "-w", "5", "-S").split("\n"):
                     try:
                         words = shlex.split(line)
                     except ValueError:
@@ -781,7 +786,7 @@ class Lease:
                 for backend, chain, *rule in tagged()[0]:
                     if removable(rule):
                         try:
-                            _sudo(_variant(backend), "-w", "5", "-D", _chain(chain), *rule)
+                            self._root(_variant(backend), "-w", "5", "-D", _chain(chain), *rule)
                         except Exception as error:  # noqa: BLE001 - keep removing the rest
                             failed.append(f"delete in {backend} {chain}: {type(error).__name__}: {error}")
                 rules, unverified = tagged()

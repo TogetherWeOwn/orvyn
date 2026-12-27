@@ -108,6 +108,12 @@ def default_out(args, label):
     return root / f"{args.target}-{label}-{stamp()}"
 
 
+def failed(error, step):
+    if isinstance(error, proof.ProofFailure):
+        return {"step": error.step, "reason": error.reason}
+    return {"step": step, "reason": deployment.redact(f"{type(error).__name__}: {error}")}
+
+
 def cmd_preflight(args):
     operator, plan, client, tgt = context(args)
     run = proof.Run(client, tgt, plan, operator, args.sha, [], args.out or default_out(args, "preflight"))
@@ -117,10 +123,7 @@ def cmd_preflight(args):
         run.preflight()
         receipt["proof"] = {"steps": run.receipt["steps"]}
     except Exception as error:  # noqa: BLE001
-        receipt["ok"] = False
-        step, reason = (error.step, error.reason) if isinstance(error, proof.ProofFailure) else (
-            "preflight", deployment.redact(f"{type(error).__name__}: {error}"))
-        receipt["failure"] = {"step": step, "reason": reason}
+        receipt.update(ok=False, failure=failed(error, "preflight"))
     return finish(receipt, run.directory / "receipt.json", operator)
 
 
@@ -146,12 +149,19 @@ def cmd_run(args):
 
 def cmd_watch(args):
     operator, plan, client, tgt = context(args)
+    out = Path(args.out or default_out(args, "watch"))
     receipt = {"schema": SCHEMA, "command": "watch", "target": args.target, "sha": args.sha, "started": stamp()}
+    try:
+        # Every probe carries the operator's credentials, so prove first that the host is ours.
+        proof.Run(client, tgt, plan, operator, args.sha, [], out).identity("watch")
+    except Exception as error:  # noqa: BLE001
+        receipt.update(ok=False, failure=failed(error, "watch"))
+        return finish(receipt, out / "receipt.json", operator)
     receipt["watch"] = watch_api.watch(client, tgt, args.minutes, args.interval)
     receipt["ok"] = receipt["watch"]["ok"]
     if not receipt["ok"]:
         receipt["failure"] = receipt["watch"]["failure"]
-    return finish(receipt, Path(args.out or default_out(args, "watch")) / "receipt.json", operator)
+    return finish(receipt, out / "receipt.json", operator)
 
 
 def cmd_recover(args):
