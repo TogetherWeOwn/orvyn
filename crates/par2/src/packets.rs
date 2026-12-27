@@ -355,7 +355,7 @@ impl<'a> RecoverySet<'a> {
 
     /// The IDs of the sets of which a volume has an intact Main or file description packet. The
     /// first packet header proves nothing, because its checksum may not match, and one file can hold
-    /// the packets of several sets.
+    /// the packets of several sets. Packets inside an intact recovery slice do not count.
     pub async fn find_sets(
         store: &impl RangeStore,
         volume: &StagedArtifact,
@@ -461,6 +461,9 @@ impl Index {
         self.layouts.truncate(volume);
         let mut position = 0;
         let mut hash_budget = size.saturating_mul(2);
+        // The slice that the scan for sets is in, and its checksum.
+        let mut slice: Option<(Range<u64>, Digest)> = None;
+        let mut slice_budget = hash_budget;
         while let Some(candidate) = find_packet(reader, position, cancel).await? {
             position = candidate + 1;
             let mut header = [0; HEADER];
@@ -478,6 +481,15 @@ impl Index {
                 continue;
             }
             let packet_type: &[u8; 16] = &array_at(&header, 48);
+            if find == Find::Sets && packet_type == RECOVERY {
+                let inside = slice
+                    .as_ref()
+                    .is_some_and(|(range, _)| candidate < range.end);
+                if !inside && length <= slice_budget {
+                    slice = Some((candidate..end, array_at(&header, 16)));
+                }
+                continue;
+            }
             let wanted = match find {
                 Find::Set => true,
                 Find::Main => packet_type == MAIN,
@@ -486,6 +498,21 @@ impl Index {
                 }
             };
             if !wanted {
+                continue;
+            }
+            // A slice can be a copy of a file that holds PAR2 packets. They are not of this volume.
+            // A damaged slice can have a wrong length, so it hides nothing.
+            if let Some((range, expected)) = slice.take().filter(|(range, _)| candidate < range.end)
+            {
+                slice_budget -= range.end - range.start;
+                let mut checksum = Md5::new();
+                let hashed = range.start + 32..range.end;
+                hash_range(reader.store, reader.artifact, hashed, &mut checksum, cancel).await?;
+                position = if checksum.finalize()[..] == expected {
+                    range.end
+                } else {
+                    range.start + 1
+                };
                 continue;
             }
             let start = candidate + HEADER as u64;

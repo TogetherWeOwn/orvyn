@@ -192,6 +192,7 @@ impl Pipeline {
             let executor =
                 ServiceExecutor(context.env.service("PAR2")?, crate::meter::service_call);
             let mut covered = BTreeSet::new();
+            let mut checked = BTreeSet::new();
             let mut checked_bytes = 0u64;
             let damaged = || {
                 super::failed::unrepairable(
@@ -236,6 +237,16 @@ impl Pipeline {
                     }
                     index += 1;
                 }
+                // Another set can describe the same files, for example with another block size.
+                let described = set
+                    .files()
+                    .iter()
+                    .map(|file| (directory, file.name.clone(), file.length, file.md5))
+                    .collect::<Vec<_>>();
+                if described.iter().all(|file| checked.contains(file)) {
+                    continue;
+                }
+                checked.extend(described);
                 let mut inputs = BTreeMap::new();
                 let mut names = Vec::with_capacity(set.files().len());
                 for file in set.files() {
