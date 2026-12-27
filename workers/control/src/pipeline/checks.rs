@@ -87,11 +87,10 @@ pub(super) enum ExtractedVerification {
     Unrepairable { repair_failure: String },
 }
 
-/// PAR2 volumes of one directory whose first packets name the same set. A volume
-/// without a readable first packet is on its own, and an empty one adds no volume.
-struct ExtractedParity {
-    id: Option<[u8; 16]>,
-    volumes: Vec<StagedArtifact>,
+struct LentVolume {
+    directory: String,
+    named_set: bool,
+    volume: Option<StagedArtifact>,
 }
 
 fn directory_of(name: &str) -> &str {
@@ -108,7 +107,8 @@ impl Pipeline {
     ) -> Result<Option<ExtractedVerification>> {
         self.phase("Verifying and repairing", async |context| {
             let mut files = BTreeMap::new();
-            let mut parity = BTreeMap::<String, Vec<ExtractedParity>>::new();
+            let mut sets = BTreeMap::<_, Vec<_>>::new();
+            let mut lent = Vec::new();
             let mut parity_count = 0;
             let manifest = context.read_manifest(source).await?;
             let any_parity = manifest
@@ -129,9 +129,11 @@ impl Pipeline {
                     if parity_count > MAX_EXTRACTED_PARITY_FILES {
                         return Err(error("too many PAR2 volumes in extracted output"));
                     }
-                    let mut id = None;
-                    let mut volume = None;
-                    if artifact.bytes != 0 {
+                    let directory = directory_of(&artifact.name).to_owned();
+                    let mut named_set = false;
+                    let volume = if artifact.bytes == 0 {
+                        None
+                    } else {
                         let staged = context.open_from(&scopes, &artifact).await?;
                         let prefix = context
                             .store
@@ -143,20 +145,20 @@ impl Pipeline {
                             )
                             .await
                             .map_err(storage_error)?;
-                        id = nzb_par2::probe_set_id(&prefix);
-                        volume = Some(staged);
-                    }
-                    let groups = parity
-                        .entry(directory_of(&artifact.name).to_owned())
-                        .or_default();
-                    match groups
-                        .iter_mut()
-                        .find(|group| id.is_some() && group.id == id)
+                        named_set = nzb_par2::probe_set_id(&prefix).is_some();
+                        Some(staged)
+                    };
+                    // A damaged header can name another real set. Only this volume's
+                    // own Main packet can place it in a set.
+                    match RecoverySet::find_id(&context.store, &volume, &context.cancel)
+                        .await
+                        .map_err(|err| error(err.to_string()))?
                     {
-                        Some(group) => group.volumes.extend(volume),
-                        None => groups.push(ExtractedParity {
-                            id,
-                            volumes: volume.into_iter().collect(),
+                        Some(id) => sets.entry((directory, id)).or_default().extend(volume),
+                        None => lent.push(LentVolume {
+                            directory,
+                            named_set,
+                            volume,
                         }),
                     }
                     if !keep_parity {
@@ -167,27 +169,8 @@ impl Pipeline {
                     return Err(error("duplicate extracted filename"));
                 }
             }
-            if parity.is_empty() {
+            if !any_parity {
                 return Ok(ExtractedVerification::Changed(false));
-            }
-            // A damaged first packet hides a volume's set ID or changes it, so file each
-            // group under the set whose Main packet it holds. A group without one lends its
-            // volumes to every set of its directory.
-            let mut sets = BTreeMap::<_, Vec<_>>::new();
-            let mut lent = Vec::new();
-            for (directory, groups) in parity {
-                for group in groups {
-                    match RecoverySet::find_id(&context.store, &group.volumes, &context.cancel)
-                        .await
-                        .map_err(|err| error(err.to_string()))?
-                    {
-                        Some(id) => sets
-                            .entry((directory.clone(), id))
-                            .or_default()
-                            .extend(group.volumes),
-                        None => lent.push((directory.clone(), group)),
-                    }
-                }
             }
             if sets.len() > MAX_EXTRACTED_PARITY_SETS {
                 return Err(error("too many PAR2 volumes in extracted output"));
@@ -212,8 +195,8 @@ impl Pipeline {
                     .iter()
                     .chain(
                         lent.iter()
-                            .filter(|(lender, _)| lender == directory)
-                            .flat_map(|(_, group)| &group.volumes),
+                            .filter(|lender| &lender.directory == directory)
+                            .filter_map(|lender| lender.volume.as_ref()),
                     )
                     .collect::<Vec<_>>();
                 let set = RecoverySet::read(&context.store, &volumes, &context.cancel)
@@ -225,19 +208,17 @@ impl Pipeline {
                     }
                 }
                 let mut index = own;
-                for (stray, (lender, group)) in strays.iter_mut().zip(&lent) {
-                    if lender != directory {
+                for (stray, lender) in strays.iter_mut().zip(&lent) {
+                    if &lender.directory != directory || lender.volume.is_none() {
                         continue;
                     }
-                    for _ in &group.volumes {
-                        match set.holds(index) {
-                            Some(true) => *stray = false,
-                            Some(false) => {}
-                            // Another try can read it. Without it, nothing shows what the volume is.
-                            None => return Err(error("a PAR2 volume could not be read")),
-                        }
-                        index += 1;
+                    match set.holds(index) {
+                        Some(true) => *stray = false,
+                        Some(false) => {}
+                        // Another try can read it. Without it, nothing shows what the volume is.
+                        None => return Err(error("a PAR2 volume could not be read")),
                     }
+                    index += 1;
                 }
                 let mut inputs = BTreeMap::new();
                 let mut names = Vec::with_capacity(set.files().len());
@@ -329,19 +310,17 @@ impl Pipeline {
             }
             // A volume that no set can use may describe the files that no set covers. One that
             // still names a set shows that a set was lost.
-            let unchecked = strays
-                .iter()
-                .zip(&lent)
-                .any(|(&stray, (directory, group))| {
-                    stray
-                        && (group.id.is_some()
-                            || !sets.keys().any(|(checked, _)| checked == directory)
-                            || files.keys().any(|name| {
-                                directory_of(name).eq_ignore_ascii_case(directory)
-                                    && parity_name(name).is_none()
-                                    && !covered.contains(&name.to_lowercase())
-                            }))
-                });
+            let unchecked = strays.iter().zip(&lent).any(|(&stray, lender)| {
+                let directory = &lender.directory;
+                stray
+                    && (lender.named_set
+                        || !sets.keys().any(|(checked, _)| checked == directory)
+                        || files.keys().any(|name| {
+                            directory_of(name).eq_ignore_ascii_case(directory)
+                                && parity_name(name).is_none()
+                                && !covered.contains(&name.to_lowercase())
+                        }))
+            });
             if unchecked {
                 return super::failed::unrepairable(
                     "extracted PAR2 data is damaged and leaves files unchecked",

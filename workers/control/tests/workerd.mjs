@@ -1813,6 +1813,20 @@ export class DownloadPipeline extends Pipeline {
           return bucket.put(...args);
         };
         if (property === "get") return (key, options) => {
+          if (jobName.endsWith("replace shared") && options?.range?.length === 64 && options.range.offset === 0) return (async () => {
+            const before = await bucket.get(key);
+            if (before?.size === ${parts.get("<recovery>")[1].length}) {
+              const data = new Uint8Array(await before.arrayBuffer());
+              if (data.subarray(0, 64).every(byte => byte === 0)) {
+                data[0] = 1;
+                const after = await bucket.put(key, data);
+                await fetch("https://staged-change-proof.example.net/" + event.payload, {
+                  method: "POST", body: JSON.stringify({ changed: before.etag !== after.etag }),
+                });
+              }
+            }
+            return bucket.get(key, options);
+          })();
           if (signatureProof) signatureProof.gets += 1;
           if (signatureProof && options?.range?.offset === 0 && options.range.length === 12) {
             const proof = signatureProof;
@@ -7007,11 +7021,14 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const recovery = ["set.vol1+3.par2", fixture("recovery")];
   const blank = ([name, body]) => [name, Buffer.alloc(body.length)];
   const other = [["a.bin", sharedBytes], ["a.par2", fixture("shared-a-par2")]];
+  const shared = [alpha, [recovery[0], headless(recovery[1])], other[0], ["set.par2", other[1][1]]];
   const note = ["note.txt", Buffer.from("a file that no PAR2 set describes")];
   const inside = (directory, files) => files.map(([name, body]) => [`${directory}/${name}`, body]);
   const verdicts = {};
   const mismatches = [];
   for (const [label, members, expected, keep_parity = false] of [
+    ["two shared sets", shared, [alpha, beta, other[0]]],
+    ["replace shared", shared, null],
     ["same ID in damaged first header", [
       other[0], ["set.par2", other[1][1]], alpha,
       [recovery[0], changed(recovery[1], copy => other[1][1].copy(copy, 32, 32, 48))],
@@ -7046,7 +7063,13 @@ async function extractedParitySmoke(bucket, staging, settings) {
     verdicts[label] = { status: result.status, message: result.fail_message, files: Object.keys(actual) };
     try {
       assert.equal(result.status, expected ? "Completed" : "Failed", result.fail_message);
-      if (!expected) assert.match(result.fail_message, /extracted PAR2 data is damaged and leaves files unchecked/);
+      if (label === "replace shared") {
+        assert.ok(stagedChangeReads.get(id)?.some(attempt => attempt.changed));
+        stagedChangeReads.delete(id);
+        assert.equal(result.fail_message, "staged object changed after it was written");
+      } else if (!expected) {
+        assert.match(result.fail_message, /extracted PAR2 data is damaged and leaves files unchecked/);
+      }
       assert.deepEqual(actual, files(expected ?? []));
       assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
     } catch (error) {
