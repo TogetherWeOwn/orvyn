@@ -2101,7 +2101,7 @@ impl Pipeline {
                 || files.len() > MAX_FILES
                 || files.iter().any(|(name, file)| {
                     !file.complete
-                        || !proven(name) && file.contradicted()
+                        || file.contradicted()
                         || doubtful(name, file)
                             && (lent.contains(name) || !checks_itself(policy, name))
                 });

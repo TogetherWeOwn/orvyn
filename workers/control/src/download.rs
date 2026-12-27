@@ -2300,7 +2300,7 @@ async fn fetch_batch(
     }
     let mut articles = Vec::new();
     for (position, meta) in envelope.articles.into_iter().enumerate() {
-        let article = if let Some(meta) = meta {
+        let article = if let Some(mut meta) = meta {
             let body = if raw {
                 bodies
                     .next()
@@ -2308,6 +2308,12 @@ async fn fetch_batch(
             } else {
                 payload.article(meta.bytes).await?
             };
+            // Older lanes can omit the article CRC. Cursor::record needs it to recognize
+            // an article checksum repeated in the whole-file field.
+            if meta.file_crc32.is_some() && meta.crc32.is_none() {
+                meta.crc32 = Some(crc32fast::hash(&body));
+                meta.checked |= meta.file_crc32 == meta.crc32;
+            }
             Reply::Received(Fetched::Body(Article { meta, body }))
         } else if batch.stat && envelope.present.contains(&position) {
             Reply::Received(Fetched::Present)

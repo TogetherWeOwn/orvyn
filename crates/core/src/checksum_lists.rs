@@ -72,8 +72,13 @@ pub struct Claim {
     /// The files with the name in the list. One of them must have one of the checksums.
     pub files: Vec<usize>,
     pub checksums: Vec<Checksum>,
-    /// How much of the name is the same. A better name in the lists replaces a claim.
+}
+
+// The post has no folders. Distinct directories can contribute alternative checksums,
+// but two different checksums in one directory contradict each other.
+struct Ranked {
     rank: usize,
+    directories: BTreeMap<String, Option<Checksum>>,
 }
 
 /// Collects what the lists of a post say about its files. What they say about other files is left out,
@@ -81,7 +86,7 @@ pub struct Claim {
 pub struct Claims<'a> {
     /// The names of the files, by their lower case.
     names: BTreeMap<String, Vec<(&'a str, usize)>>,
-    claims: BTreeMap<(ListKind, Vec<usize>), Claim>,
+    claims: BTreeMap<(ListKind, Vec<usize>), Ranked>,
 }
 
 impl<'a> Claims<'a> {
@@ -117,44 +122,56 @@ impl<'a> Claims<'a> {
             .lines()
             .filter_map(|line| kind.line(line))
         {
-            let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path);
-            let named = self.named(path);
-            let Some((rank, files)) = named.or_else(|| {
-                let (rank, files) = self.named(leaf)?;
-                Some((rank + 2, files))
-            }) else {
-                continue;
+            let (rank, files, folder) = if let Some((rank, files)) = self.named(path) {
+                (rank, files, String::new())
+            } else {
+                let Some((folder, leaf)) = path.rsplit_once(['/', '\\']) else {
+                    continue;
+                };
+                let Some((rank, files)) = self.named(leaf) else {
+                    continue;
+                };
+                let folder = folder
+                    .split(['/', '\\'])
+                    .filter(|part| !matches!(*part, "" | "."))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                (rank + if folder.is_empty() { 0 } else { 2 }, files, folder)
             };
             // Many tools add the list to itself before it is finished.
             if files.contains(&own) {
                 continue;
             }
             usable = true;
-            let claim = self
-                .claims
-                .entry((kind, files))
-                .or_insert_with_key(|(_, files)| Claim {
-                    files: files.clone(),
-                    checksums: Vec::new(),
-                    rank,
-                });
+            let claim = self.claims.entry((kind, files)).or_insert_with(|| Ranked {
+                rank,
+                directories: BTreeMap::new(),
+            });
             if rank < claim.rank {
                 claim.rank = rank;
-                claim.checksums.clear();
+                claim.directories.clear();
             }
-            if rank == claim.rank && !claim.checksums.contains(&checksum) {
-                claim.checksums.push(checksum);
+            if rank == claim.rank {
+                let prior = claim.directories.entry(folder).or_insert(Some(checksum));
+                if *prior != Some(checksum) {
+                    *prior = None;
+                }
             }
         }
         usable
     }
 
     pub fn finish(self) -> Result<Vec<Claim>, Conflict> {
-        let claims: Vec<_> = self.claims.into_values().collect();
-        // Files in two folders can have one name, and the post has no folders.
-        let unclear = |claim: &Claim| claim.rank < 2 && claim.checksums.len() > 1;
-        if claims.iter().any(unclear) {
-            return Err(Conflict);
+        let mut claims = Vec::new();
+        for ((_, files), ranked) in self.claims {
+            let mut checksums = Vec::new();
+            for sum in ranked.directories.into_values() {
+                let sum = sum.ok_or(Conflict)?;
+                if !checksums.contains(&sum) {
+                    checksums.push(sum);
+                }
+            }
+            claims.push(Claim { files, checksums });
         }
         Ok(claims)
     }
@@ -268,6 +285,26 @@ mod tests {
     fn refuses_two_checksums_for_one_file() {
         let list = |sum| (ListKind::Md5, format!("{sum} a\n"));
         assert_eq!(claims(&["a"], &[list(A), list(B)]), Err(Conflict));
+        for (first, second) in [
+            ("./a", "./a"),
+            ("a", ".\\a"),
+            ("x/a", "./x\\a"),
+            ("x/A", "x/A"),
+        ] {
+            let line = |sum: &str, path: &str| (ListKind::Md5, format!("{sum} *{path}"));
+            assert_eq!(
+                claims(&["a"], &[line(A, first), line(B, second)]),
+                Err(Conflict)
+            );
+            assert!(claims(&["a"], &[line(A, first), line(A, second)]).is_ok());
+        }
+        assert_eq!(
+            claims(
+                &["a"],
+                &[(ListKind::Sfv, "x/a 00000000\nx/a 00000001".into())]
+            ),
+            Err(Conflict)
+        );
         let other = |sum| (ListKind::Md5, format!("{sum} A\n"));
         assert_eq!(claims(&["a"], &[other(A), other(B)]), Err(Conflict));
         assert!(claims(&["a"], &[other(A), other(B), list(A)]).is_ok());
