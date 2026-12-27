@@ -1719,3 +1719,159 @@ class RoundThreeTest(RunTest):
                                     Path(tmp) / "run").execute()
             self.assertEqual(receipt["failure"]["step"], "lock")
             self.assertFalse((Path(tmp) / "run" / "state.json").exists())
+
+
+class SingleJournalWriteFailureTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+
+    def _fail_write_at(self, index):
+        real_replace = Path.replace
+        seen = [0]
+
+        def replace(path_self, dest):
+            if dest.name == "state.json":
+                current = seen[0]
+                seen[0] += 1
+                if current == index:
+                    raise OSError("disk full")
+            return real_replace(path_self, dest)
+
+        return patch.object(Path, "replace", replace)
+
+    def _count_writes(self, action):
+        real_replace = Path.replace
+        count = [0]
+
+        def spy(path_self, dest):
+            if dest.name == "state.json":
+                count[0] += 1
+            return real_replace(path_self, dest)
+
+        with patch.object(Path, "replace", spy):
+            action()
+        return count[0]
+
+    def test_single_failed_journal_write_preserves_operator_disabled_server_on_rejected_configure(self):
+        def run_once():
+            world = FakeWorld(deployment.load("staging"))
+            world.configure_fault = "rejected"
+            runner = RunTest()
+            try:
+                try:
+                    runner.run_proof(world)
+                except OSError:
+                    pass
+                return world.config["servers"][0]["enabled"], [c for c in world.calls if c[0] == "settings"]
+            finally:
+                runner.doCleanups()
+
+        with patch.object(proof.time, "sleep"):
+            writes = self._count_writes(run_once)
+            self.assertGreater(writes, 0)
+            for idx in range(writes):
+                with self.subTest(journal_write=idx):
+                    with self._fail_write_at(idx):
+                        enabled, settings_calls = run_once()
+                    # Before configure runs, FakeWorld has not applied the operator edit yet.
+                    # Once configure ran and was rejected, the operator's disabled server must stay off.
+                    self.assertEqual(settings_calls, [])
+                    if idx >= 5:
+                        self.assertFalse(enabled)
+
+    def test_single_failed_journal_write_never_lifts_operator_pause(self):
+        def run_op_paused():
+            world = FakeWorld(deployment.load("staging"))
+            world.mode("pause", "POST")
+            runner = RunTest()
+            try:
+                try:
+                    runner.run_proof(world)
+                except OSError:
+                    pass
+                return world.paused, world.calls.count(("resume", None))
+            finally:
+                runner.doCleanups()
+
+        with patch.object(proof.time, "sleep"):
+            writes = self._count_writes(run_op_paused)
+            self.assertGreater(writes, 0)
+            for idx in range(writes):
+                with self.subTest(phase="operator_paused_run", journal_write=idx):
+                    with self._fail_write_at(idx):
+                        paused, resumes = run_op_paused()
+                    self.assertEqual(paused, 1)
+                    self.assertEqual(resumes, 0)
+
+        def run_recover_once(fail_idx=None):
+            helper = RecoveryJournalTest()
+            crashed, world = helper.crashed_run()
+            FakeLease.state = {}
+            try:
+                with patch.object(origin, "Lease", FakeLease):
+                    cm = self._fail_write_at(fail_idx) if fail_idx is not None else __import__("contextlib").nullcontext()
+                    with cm:
+                        try:
+                            helper.recover("cli", crashed, world)
+                        except OSError:
+                            pass
+                    resumed_on_first = world.calls.count(("resume", None))
+                    world.mode("pause", "POST")
+                    rc2, _ = helper.recover("cli", crashed, world)
+                    return resumed_on_first, rc2, world.paused, world.calls.count(("resume", None))
+            finally:
+                helper.doCleanups()
+
+        with patch.object(proof.time, "sleep"):
+            real_replace = Path.replace
+            helper = RecoveryJournalTest()
+            crashed, world = helper.crashed_run()
+            FakeLease.state = {}
+            writes = [0]
+
+            def count_recover(path_self, dest):
+                if dest.name == "state.json":
+                    writes[0] += 1
+                return real_replace(path_self, dest)
+
+            try:
+                with patch.object(origin, "Lease", FakeLease), patch.object(Path, "replace", count_recover):
+                    helper.recover("cli", crashed, world)
+            finally:
+                helper.doCleanups()
+
+            self.assertGreater(writes[0], 0)
+            for idx in range(writes[0]):
+                with self.subTest(phase="recover_then_operator_pause", journal_write=idx):
+                    resumed_on_first, rc2, paused, total_resumes = run_recover_once(idx)
+                    self.assertEqual(rc2, 0)
+                    self.assertLessEqual(total_resumes, 1)
+                    if resumed_on_first:
+                        self.assertEqual(paused, 1)
+
+    def test_single_failed_journal_write_still_cleans_discovered_job_after_lost_submit(self):
+        real_replace = Path.replace
+        failed_on_jobs = [False]
+
+        def fail_jobs_write(path_self, dest):
+            if (
+                not failed_on_jobs[0]
+                and dest.name == "state.json"
+                and json.loads(path_self.read_text()).get("jobs")
+            ):
+                failed_on_jobs[0] = True
+                raise OSError("disk full")
+            return real_replace(path_self, dest)
+
+        world = FakeWorld(deployment.load("staging"), crash_after_submit=True)
+        runner = RunTest()
+        try:
+            with patch.object(proof.time, "sleep"), patch.object(Path, "replace", fail_jobs_write):
+                receipt = runner.run_proof(world)
+            self.assertTrue(failed_on_jobs[0])
+            self.assertEqual(len(receipt["jobs"]), 1)
+            self.assertEqual([job["history_removed"] for job in world.jobs.values()], [1])
+            self.assertEqual(len(world.s3.objects), 0)
+            self.assertEqual(world.paused, 0)
+        finally:
+            runner.doCleanups()

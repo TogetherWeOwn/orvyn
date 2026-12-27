@@ -135,12 +135,18 @@ class Run:
         return self.state["jobs"]
 
     def journal(self, **changes):
-        self.state.update(changes)
+        updated = {**self.state, **changes}
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.directory / "state.json"
         pending = path.with_suffix(".pending")
-        pending.write_text(json.dumps(self.state, indent=2) + "\n")
+        pending.write_text(json.dumps(updated, indent=2) + "\n")
         pending.replace(path)
+        self.state.update(changes)
+
+    def record_fact(self, **changes):
+        """Record an already-confirmed external fact in memory before attempting disk persistence."""
+        self.state.update(changes)
+        self.journal()
 
     def settings_unproven(self):
         return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
@@ -369,7 +375,7 @@ class Run:
             self.target.save_settings(edit)
         except HttpError as error:
             if 400 <= error.status < 500:
-                self.journal(settings_intent=False)
+                self.record_fact(settings_intent=False)
             raise
         self.journal(settings_applied=True, settings_intent=False)
         self.step("configure", provider=endpoint["host"], queue_paused_by_run=self.state["paused_by_run"])
@@ -540,8 +546,8 @@ class Run:
                     if len(found) > 1:
                         ambiguous[name] = found
                     elif found:
-                        self.journal(jobs={**self.jobs, label: found[0]})
                         self.receipt["jobs"].setdefault(label, {"id": found[0]})
+                        self.record_fact(jobs={**self.jobs, label: found[0]})
                 pending = {label: name for label, name in self.state.get("submitting", {}).items()
                            if label not in self.jobs}
                 self.journal(submitting=pending)
@@ -594,7 +600,7 @@ class Run:
                     self.target.mode("resume", "POST")
                     if self.queue_control()["paused"]:
                         raise RuntimeError("queue still paused")
-                    self.journal(paused_by_run=False)
+                    self.record_fact(paused_by_run=False)
                 attempt("queue resume", resume)
         if fixture := self.state.get("fixture_provider"):
             host, port = fixture.rsplit(":", 1)
