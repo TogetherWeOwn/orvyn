@@ -6342,6 +6342,9 @@ async function damagedStartSmoke(bucket, published, fetched) {
   assert.equal(crc32(twin), crc32(film));
   const lostVolume = post(volume[1], { name: "swap.vol2+2.par2", lost: 0 });
   const scrambled = "0f3c5a7e9b1d2f4068a7c9e1b3d5f702";
+  // PAR2 has the name in Latin-1. The article service reports the yEnc name of the same file like this.
+  const latin = Buffer.from("Bl\u00fcte.bin", "latin1");
+  const latinName = "Bl\ufffdte.bin";
   // Files that end with PAR2 packets, but are not PAR2 volumes. The archive carries its own set.
   // In `lostMain` only the packet that lists the files of that set is lost.
   const backup = Buffer.concat([lone, index[1]]);
@@ -6431,6 +6434,14 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ["scrambled video", [post(changed(video[1], 18_000), { name: scrambled }), post(par2Index([video], 4_096, true), { name: "show.par2" })],
       [video, [scrambled, changed(video[1], 18_000)]]],
     ["name in another case", [post(changed(film, 18_000), { name: "Film.BIN" }), ...parity()], [...repaired, ["d0", changed(film, 18_000)]]],
+    ["name that is not UTF-8", [post(film, { name: latinName }), post(par2Index([[latin, film]]), { name: "latin.par2" })], [[latinName, film]]],
+    ["scrambled name for one that is not UTF-8", [post(film, { name: scrambled }), post(par2Index([[latin, film]]), { name: "latin.par2" })],
+      [[latinName, film]]],
+    ["lost article of a name that is not UTF-8", [post(note[1], { name: latinName, sizes: [2_000, 4_000], lost: 1 }),
+      post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]]]],
+    // PAR2 describes a file that is not in the NZB. This one only has a name that reads the same.
+    ["other file with a name that is not UTF-8", [post(tail.subarray(0, 6_000), { name: latinName }),
+      post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]], ["d0", tail.subarray(0, 6_000)]]],
     ["look-alike without a name", [post(tail, { name: "" }), ...parity()], [...repaired, ["unknown-job-d0", tail]]],
     // The name of the note and a path cannot be used, so the position in the NZB is the name.
     ["look-alikes without a usable name", [post(tail, { name: "Note.BIN" }), ...parity(), post(note[1]),
