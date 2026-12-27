@@ -6131,6 +6131,10 @@ async function parityNameSmoke(bucket, staging, settings) {
     settings.output.download_all_parity = download_all_parity;
     await save();
     await damagedStartSmoke(bucket, published, download_all_parity ? "all" : "needed");
+    settings.reject_duplicates = false;
+    await save();
+    await misplacedVolumeSmoke(bucket, published, download_all_parity ? "all" : "needed");
+    settings.reject_duplicates = reject_duplicates;
   }
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
@@ -6143,6 +6147,82 @@ async function parityNameSmoke(bucket, staging, settings) {
   settings.output = saved;
   await save();
   if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, rejoined, separate, shared, aliases }));
+}
+
+// A PAR2 file whose Main packets are all damaged.
+const withoutMain = (body) => {
+  const copy = Buffer.from(body);
+  for (let at = 0; (at = copy.indexOf("PAR 2.0\0Main", at, "latin1")) >= 0;) copy.fill(0, at, at + 16);
+  return copy;
+};
+
+// The first header of a volume can name another set. Its other packets show what it describes.
+async function misplacedVolumeSmoke(bucket, published, mode) {
+  const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
+  const zip = ["movie.zip", storedZip([["inside.txt", Buffer.from("stored in the archive")]])];
+  const own = parts.get("<shared-a-par2>")[1];
+  const files = { "misplaced-a": ["a.bin", sharedBytes], "misplaced-a-par2": ["a.par2", own], "misplaced-zip": zip };
+  for (const [id, file] of Object.entries(files)) parts.set(`<${id}>`, file);
+  const headers = {
+    intact: (body) => body,
+    zeroed: (body) => Buffer.from(body).fill(0, 0, 64),
+    "other set": (body) => { const copy = Buffer.from(body); own.copy(copy, 32, 32, 48); return copy; },
+  };
+  const verdicts = {};
+  const check = async (label, articles, expected, fields = {}) => {
+    try {
+      if (expected) {
+        await published(`Misplaced PAR2 ${mode} ${label}`, articles, expected, fields);
+      } else {
+        const name = `Misplaced PAR2 ${mode} ${label}`;
+        const id = await add(name, articles, 0, "", { pp: "1" });
+        const result = await finished(id);
+        assert.equal(result.status, "Failed", name);
+        assert.match(result.fail_message, /without usable recovery data/);
+        assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, []);
+      }
+      verdicts[label] = "ok";
+    } catch (error) {
+      verdicts[label] = error.message;
+    }
+  };
+  for (const [header, damage] of Object.entries(headers)) {
+    for (const [beside, archive] of [["", []], [" beside a ZIP", [zip]]]) {
+      const described = [...archive, extra];
+      const index = par2Index(described);
+      const name = archive.length ? "movie" : "extra";
+      const volume = damage(Buffer.concat([index, par2Index(described, 4096, true)]));
+      const kept = header === "intact" ? [] : [volume];
+      parts.set("<misplaced-volume>", [`${name}.par2`, volume]);
+      parts.set("<misplaced-index>", [`${name}.par2`, index]);
+      parts.set("<misplaced-recovery>", [`${name}.vol0+1.par2`, volume]);
+      const posted = ["misplaced-a", ...archive.map(() => "misplaced-zip")];
+      const whole = [["a.bin", sharedBytes], ...described];
+      const stray = kept.map((body) => [`${name}.par2`, body]);
+      await check(`${header}${beside}`, [...posted, "misplaced-a-par2", "misplaced-volume"], [...whole, ...stray]);
+      await check(`${header}${beside}, volume first`, ["misplaced-volume", ...posted, "misplaced-a-par2"], [...whole, ...stray]);
+      await check(`${header}${beside}, own index`, [...posted, "misplaced-a-par2", "misplaced-index", "misplaced-recovery"],
+        [...whole, ...kept.map((body) => [`${name}.vol0+1.par2`, body])]);
+      if (archive.length) {
+        await check(`${header}${beside}, unpacked`, [...posted, "misplaced-a-par2", "misplaced-volume"],
+          [["a.bin", sharedBytes], ["movie/inside.txt", Buffer.from("stored in the archive")], extra, ...stray], { pp: "3" });
+      }
+    }
+  }
+  const both = ["both.par2", Buffer.concat([own, par2Index([extra]), par2Index([extra], 4096, true)])];
+  parts.set("<misplaced-both>", both);
+  await check("two sets in one file", ["misplaced-a", "misplaced-both"], [["a.bin", sharedBytes], extra, both]);
+  // Nothing can rebuild what it describes, but it names the missing file.
+  const named = (described) => ["named.par2", withoutMain(headers.zeroed(par2Index(described)))];
+  parts.set("<misplaced-named>", named([extra]));
+  await check("no Main packet, file missing", ["misplaced-a", "misplaced-a-par2", "misplaced-named"], null);
+  const film = ["renamed.zip", zip[1]];
+  parts.set("<misplaced-renamed>", film);
+  parts.set("<misplaced-present>", named([zip]));
+  await check("no Main packet, file present", ["misplaced-a", "misplaced-a-par2", "misplaced-renamed", "misplaced-present"],
+    [["a.bin", sharedBytes], film, parts.get("<misplaced-present>")]);
+  if (shard === "parity-names") console.log(JSON.stringify({ misplaced: mode, verdicts }, null, 2));
+  assert.deepEqual(Object.entries(verdicts).filter(([, verdict]) => verdict !== "ok"), []);
 }
 
 async function stagedChangeSmoke(bucket, staging, settings) {
@@ -7033,6 +7113,11 @@ async function extractedParitySmoke(bucket, staging, settings) {
       other[0], ["set.par2", other[1][1]], alpha,
       [recovery[0], changed(recovery[1], copy => other[1][1].copy(copy, 32, 32, 48))],
     ], [alpha, beta, other[0]]],
+    ["two sets in one volume", [other[0], alpha, ["both.par2", Buffer.concat([other[1][1], recovery[1]])]], [alpha, beta, other[0]]],
+    ["two sets in one volume that lost its first packet",
+      [other[0], alpha, ["both.par2", headless(Buffer.concat([other[1][1], other[1][1], recovery[1]]))]], [alpha, beta, other[0]]],
+    ["no Main packet beside checked files", [...other, [recovery[0], withoutMain(headless(recovery[1]))]], null],
+    ["no Main packet beside its index", [alpha, index, [recovery[0], withoutMain(headless(recovery[1]))]], [alpha, beta]],
     ["recovery volume lost its first packet", [alpha, index, [recovery[0], headless(recovery[1])]], [alpha, beta]],
     ["recovery volume has a wrong set ID", [alpha, index, [recovery[0], renamed(recovery[1])]], [alpha, beta]],
     ["index lost its first packet", [damaged, beta, [index[0], headless(index[1])], recovery], [alpha, beta]],
