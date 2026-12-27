@@ -44,6 +44,7 @@ npx --yes --prefer-offline --package=wrangler@4.169.0 -- bash -c '
   fi
   shards=(all step-stats lanes)
   pids=()
+  shards+=(paused)
   for shard in "${shards[@]}"; do
     node "$test" "$wrangler" "$shard" &
     pids+=("$!")
