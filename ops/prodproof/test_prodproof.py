@@ -1762,22 +1762,24 @@ class SingleJournalWriteFailureTest(unittest.TestCase):
                     runner.run_proof(world)
                 except OSError:
                     pass
-                return world.config["servers"][0]["enabled"], [c for c in world.calls if c[0] == "settings"]
+                return world
             finally:
                 runner.doCleanups()
 
         with patch.object(proof.time, "sleep"):
             writes = self._count_writes(run_once)
             self.assertGreater(writes, 0)
+            saw_rejection = False
             for idx in range(writes):
                 with self.subTest(journal_write=idx):
                     with self._fail_write_at(idx):
-                        enabled, settings_calls = run_once()
-                    # Before configure runs, FakeWorld has not applied the operator edit yet.
-                    # Once configure ran and was rejected, the operator's disabled server must stay off.
-                    self.assertEqual(settings_calls, [])
-                    if idx >= 5:
-                        self.assertFalse(enabled)
+                        world = run_once()
+                    self.assertEqual([c for c in world.calls if c[0] == "settings"], [])
+                    # Only the rejected fixture PUT consumes the fault and applies the operator edit.
+                    if world.configure_fault is None:
+                        saw_rejection = True
+                        self.assertFalse(world.config["servers"][0]["enabled"])
+            self.assertTrue(saw_rejection)
 
     def test_single_failed_journal_write_never_lifts_operator_pause(self):
         def run_op_paused():
