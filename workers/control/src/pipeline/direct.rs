@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 
 use futures_channel::oneshot;
 use futures_util::{stream, StreamExt};
@@ -9,50 +13,70 @@ use crate::runtime::step;
 #[derive(Default)]
 struct Slot {
     artifact: Option<Artifact>,
-    waiter: Option<oneshot::Sender<()>>,
+    waiters: Vec<(Wait, oneshot::Sender<()>)>,
 }
 
-pub(super) struct Ready(RefCell<(Vec<Slot>, bool)>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wait {
+    InStep,
+    AfterStep,
+}
+
+pub(super) struct Ready {
+    slots: RefCell<Vec<Slot>>,
+    interrupted: Cell<bool>,
+    finished: Cell<bool>,
+}
 
 impl Ready {
     pub(super) fn new(files: usize) -> Self {
-        Self(RefCell::new((
-            (0..files).map(|_| Slot::default()).collect(),
-            false,
-        )))
+        Self {
+            slots: RefCell::new((0..files).map(|_| Slot::default()).collect()),
+            interrupted: Cell::new(false),
+            finished: Cell::new(false),
+        }
     }
 
     pub(super) fn commit(&self, index: usize, artifact: &Artifact) {
-        let mut state = self.0.borrow_mut();
-        let slot = &mut state.0[index];
+        let slot = &mut self.slots.borrow_mut()[index];
         slot.artifact = Some(artifact.clone());
-        if let Some(waiter) = slot.waiter.take() {
+        for (_, waiter) in slot.waiters.drain(..) {
             let _ = waiter.send(());
         }
     }
 
-    pub(super) fn finish(&self) {
-        let mut state = self.0.borrow_mut();
-        state.1 = true;
-        for slot in &mut state.0 {
-            slot.waiter.take();
+    // A hold needs running steps to drain. Outside a step, a cached success
+    // still needs its download receipts, even if replay reaches a hold first.
+    pub(super) fn interrupt(&self) {
+        if !self.interrupted.replace(true) {
+            for slot in self.slots.borrow_mut().iter_mut() {
+                slot.waiters.retain(|(kind, _)| *kind == Wait::AfterStep);
+            }
         }
     }
 
-    async fn wait(&self, index: usize) -> Option<Artifact> {
+    pub(super) fn finish(&self) {
+        self.finished.set(true);
+        for slot in self.slots.borrow_mut().iter_mut() {
+            slot.waiters.clear();
+        }
+    }
+
+    async fn wait(&self, index: usize, kind: Wait) -> Option<Artifact> {
         let signal = {
-            let mut state = self.0.borrow_mut();
-            let finished = state.1;
-            let slot = &mut state.0[index];
-            if slot.artifact.is_some() || finished {
+            let slot = &mut self.slots.borrow_mut()[index];
+            if slot.artifact.is_some()
+                || self.finished.get()
+                || (kind == Wait::InStep && self.interrupted.get())
+            {
                 return slot.artifact.clone();
             }
             let (tx, rx) = oneshot::channel();
-            slot.waiter = Some(tx);
+            slot.waiters.push((kind, tx));
             rx
         };
         signal.await.ok()?;
-        self.0.borrow().0[index].artifact.clone()
+        self.slots.borrow()[index].artifact.clone()
     }
 }
 
@@ -145,20 +169,20 @@ impl PlannedArchive {
         }
     }
 
-    async fn ready_volume(&self, files: &Ready, volume: usize) -> Option<Artifact> {
-        let actual = files.wait(*self.indices.get(volume)?).await?;
+    async fn ready_volume(&self, files: &Ready, volume: usize, kind: Wait) -> Option<Artifact> {
+        let actual = files.wait(*self.indices.get(volume)?, kind).await?;
         let expected = &self.archive.volumes[volume].name;
         (actual.complete && actual.bytes != 0 && actual.name.eq_ignore_ascii_case(expected))
             .then_some(actual)
     }
 
-    pub(super) async fn ready_archive(&self, files: &Ready) -> Option<Archive> {
+    pub(super) async fn ready_archive(&self, files: &Ready, kind: Wait) -> Option<Archive> {
         let mut archive = self.archive.clone();
         archive.volumes.clear();
         for volume in 0..self.indices.len() {
             archive
                 .volumes
-                .push(self.ready_volume(files, volume).await?);
+                .push(self.ready_volume(files, volume, kind).await?);
         }
         Some(archive)
     }
@@ -176,13 +200,13 @@ impl nzb_unpack::VolumeSource for DirectVolumes<'_, '_> {
     }
 
     async fn volume(&self, index: usize) -> nzb_unpack::Result<nzb_storage::StagedArtifact> {
-        let artifact =
-            self.plan
-                .ready_volume(self.files, index)
-                .await
-                .ok_or(nzb_unpack::Error::Invalid(
-                    "RAR volume unavailable or damaged",
-                ))?;
+        let artifact = self
+            .plan
+            .ready_volume(self.files, index, Wait::InStep)
+            .await
+            .ok_or(nzb_unpack::Error::Invalid(
+                "RAR volume unavailable or damaged",
+            ))?;
         self.context
             .open(&artifact)
             .await
@@ -225,7 +249,9 @@ pub(super) async fn run(
                                         output_planning,
                                     )
                                     .await
-                            } else if let Some(archive) = plan.ready_archive(&files).await {
+                            } else if let Some(archive) =
+                                plan.ready_archive(&files, Wait::InStep).await
+                            {
                                 pipeline
                                     .unpack(
                                         &scope,
@@ -245,7 +271,7 @@ pub(super) async fn run(
                 .unwrap_or(false);
                 drop(resume_download);
                 if extracted {
-                    plan.ready_archive(&files)
+                    plan.ready_archive(&files, Wait::AfterStep)
                         .await
                         .map(|archive| (archive, scope))
                 } else {

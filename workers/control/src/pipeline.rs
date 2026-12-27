@@ -35,9 +35,9 @@ use worker::{Delay, Env, Result, WorkerVersionMetadata};
 
 use crate::{
     config,
-    coordinator::{clean_outputs, REMOVED_LAST},
+    coordinator::{clean_outputs, Command, REMOVED_LAST},
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
-    download, error,
+    download, error, hold,
     runtime::{any_version_step, step, step_with_timeout, WorkflowStep},
     staging,
 };
@@ -869,20 +869,52 @@ impl Pipeline {
         name: &str,
         action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
+        self.phase_with_hold(name, true, action).await
+    }
+
+    async fn phase_with_hold<T>(
+        &self,
+        name: &str,
+        can_hold: bool,
+        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let deadline = crate::meter::deadline();
         let meter = Rc::new(crate::meter::Meter::default());
-        let result = crate::meter::scope(meter.clone(), self.metered_phase(name, action)).await;
+        let result =
+            crate::meter::scope(meter.clone(), self.metered_phase(name, can_hold, action)).await;
         crate::receipts::record_step(&self.env, &self.id, name, &meter, deadline, result.is_err())
             .await;
         result
     }
 
-    async fn metered_phase<T>(
+    async fn wait_for_post_processing(
         &self,
+        db: &Db,
+        job: &crate::db::Job,
+        can_hold: bool,
+    ) -> Result<bool> {
+        if can_hold && !hold::standing(&self.env, db, &self.id).await?.goes_on {
+            crate::meter::refuse();
+            return Ok(false);
+        }
+        if job.phase != "Waiting for post-processing" {
+            db.progress(&self.id, "Waiting for post-processing", job.done_bytes)
+                .await?;
+        }
+        Delay::from(crate::runtime::poll_interval(
+            &self.env,
+            Duration::from_secs(10),
+        ))
+        .await;
+        Ok(true)
+    }
+
+    async fn start_phase(
+        &self,
+        db: &Db,
         name: &str,
-        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
-    ) -> Result<Option<T>> {
-        let db = Db::new(&self.env)?;
+        can_hold: bool,
+    ) -> Result<Option<ClaimedPhase>> {
         let post_processing = matches!(
             name,
             "Verifying and repairing"
@@ -914,35 +946,43 @@ impl Pipeline {
             if !post_processing || !claimed.post_processing_paused {
                 break claimed;
             }
-            if active.phase != "Waiting for post-processing" {
-                db.progress(&self.id, "Waiting for post-processing", active.done_bytes)
-                    .await?;
+            if !self.wait_for_post_processing(db, active, can_hold).await? {
+                return Ok(None);
             }
-            Delay::from(crate::runtime::poll_interval(
-                &self.env,
-                Duration::from_secs(10),
-            ))
-            .await;
         };
-        let ClaimedPhase {
-            job: active,
-            snapshot,
-            live,
-            ..
-        } = claimed;
+        let active = &claimed.job;
         crate::meter::started(active.attempt);
         if post_processing {
             use crate::notifications::{events, Kind};
-            if events::from_job(&self.env, &db, &active, Kind::Processing)
+            if events::from_job(&self.env, db, active, Kind::Processing)
                 .await
                 .is_err()
             {
                 nzb_core::observability::note("post_processing_event_write_failed");
             }
         }
-        if name == "Publishing" && !db.begin_publication(&self.id).await? {
+        if name == "Publishing" && !db.begin_publication(&self.env, &self.id).await? {
             return Ok(None);
         }
+        Ok(Some(claimed))
+    }
+
+    async fn metered_phase<T>(
+        &self,
+        name: &str,
+        can_hold: bool,
+        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let db = Db::new(&self.env)?;
+        let Some(ClaimedPhase {
+            job: active,
+            snapshot,
+            live,
+            ..
+        }) = self.start_phase(&db, name, can_hold).await?
+        else {
+            return Ok(None);
+        };
         let context = Phase {
             db: &db,
             id: &self.id,
@@ -1713,6 +1753,7 @@ impl Pipeline {
             let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut checked = Vec::new();
+            downloads = drop_copies(downloads);
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
                 &context.journal(),
@@ -1773,6 +1814,7 @@ impl Pipeline {
                 .flatten()
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
+            let late = volumes::late_volumes(&mut downloads.iter().map(|file| file.name.as_str()));
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if let Some((staged, prefix, _)) = probe {
                     if let Some(group) = parity_key(&artifact.name, &prefix) {
@@ -1780,7 +1822,10 @@ impl Pipeline {
                         volumes.push((staged, artifact, group));
                         continue;
                     }
-                    if !recognized_filename(&artifact.name) {
+                    let lower = artifact.name.to_ascii_lowercase();
+                    if parity_name(&lower).is_none()
+                        && volumes::volume_among(&lower, &late).is_none()
+                    {
                         if let Some(extension) = signature_extension(&prefix) {
                             artifact.name = format!(
                                 "{}.{extension}",
@@ -1793,8 +1838,9 @@ impl Pipeline {
                     unknown += 1;
                     artifact.name = format!("unknown-{}", artifact.scope);
                 }
+                // Also when one of them is incomplete: what it lost can be the only difference.
                 if files.insert(artifact.name.clone(), artifact).is_some() {
-                    return Err(error("duplicate downloaded filename"));
+                    return Err(error("output filenames collide"));
                 }
             }
             if groups.len() > 1 {
@@ -2496,7 +2542,7 @@ impl PipelineRunner {
         &self,
         id: String,
         env: Env,
-        workflow: WorkflowStep,
+        engine: crate::runtime::EngineStep,
         instance: String,
     ) -> std::result::Result<JsValue, JsValue> {
         use nzb_core::observability::{self, split_failure, Observation};
@@ -2509,6 +2555,7 @@ impl PipelineRunner {
             id: id.clone(),
             attempt: Some(attempt),
         };
+        let workflow = WorkflowStep::new(engine, hold::Gate::new(&env, &id));
         let outcome = observability::scope(Some(context.clone()), async {
             let outcome = async {
                 let outcome = run(pipeline.clone(), &workflow).await?;
@@ -2525,7 +2572,7 @@ impl PipelineRunner {
                 }
                 outcome => outcome,
             };
-            settle(&env, id.clone()).await;
+            announce(&env, Command::Settle { id: id.clone() }).await;
             outcome.map(|outcome| Outcome {
                 version: crate::runtime::VERSION,
                 ..outcome
@@ -2574,13 +2621,14 @@ impl PipelineRunner {
     }
 }
 
-async fn settle(env: &Env, id: String) {
-    let notify = crate::coordinator::command(env, crate::coordinator::Command::Settle { id });
+/// Tells the queue about a change of this run, but does not wait long for it.
+pub(crate) async fn announce(env: &Env, change: Command) {
+    let notify = crate::coordinator::command(env, change);
     if !matches!(
         select(pin!(notify), Delay::from(Duration::from_secs(2))).await,
         Either::Left((Ok(_), _))
     ) {
-        worker::console_warn!("Could not announce the pipeline exit");
+        worker::console_warn!("Could not announce a change of the pipeline");
     }
 }
 
@@ -2654,6 +2702,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         None
     };
     let ready = Rc::new(direct::Ready::new(sizes.len()));
+    if let Some(gate) = workflow.gate() {
+        // Unpacking must not wait in its step for a file that the pause holds back.
+        let ready = ready.clone();
+        gate.before_wait(move || ready.interrupt());
+    }
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
         let (parity, others): (Vec<_>, Vec<_>) = primary
@@ -2785,7 +2838,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             .await;
             let unchanged = match &verified {
                 Ok(Some(verified)) => plan
-                    .ready_archive(&ready)
+                    .ready_archive(&ready, direct::Wait::AfterStep)
                     .await
                     .is_some_and(|archive| verified_preserves(verified, &archive)),
                 _ => false,
@@ -2841,7 +2894,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         .await
         .unwrap_or(rar5::Overlap::Abandoned);
         match extracted {
-            rar5::Overlap::Finished => (plan.ready_archive(&ready).await, true, None),
+            rar5::Overlap::Finished => (
+                plan.ready_archive(&ready, direct::Wait::AfterStep).await,
+                true,
+                None,
+            ),
             rar5::Overlap::Abandoned => (None, true, None),
             rar5::Overlap::Unsupported => (
                 None,
@@ -2868,8 +2925,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
 
     let (files, verify_only, covered, retained) = if pp == 0 {
+        let files = drop_copies(std::mem::take(&mut state.artifacts));
         let mut names = BTreeSet::new();
-        if state.artifacts.iter().any(|file| {
+        if files.iter().any(|file| {
             !file.complete
                 || file.contradicted()
                 || !safe_name(&file.name)
@@ -2879,12 +2937,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 "download has missing or damaged files or invalid filenames",
             ));
         }
-        (
-            std::mem::take(&mut state.artifacts),
-            false,
-            BTreeSet::new(),
-            Vec::new(),
-        )
+        (files, false, BTreeSet::new(), Vec::new())
     } else {
         let mut round = 0;
         let mut checked = Rc::new(Vec::new());
@@ -4202,6 +4255,23 @@ impl Archive {
         }
         landed
     }
+}
+
+/// Drops each whole download that repeats the name and the bytes of an earlier one. An NZB lists
+/// a file twice when it was posted twice.
+///
+/// The ETag is made from the MD5 of the staged bytes. A CRC-32 is not enough: gzip ends with the one
+/// of its data, so different gzip files that store data of the same size uncompressed share theirs.
+fn drop_copies(mut downloads: Vec<Artifact>) -> Vec<Artifact> {
+    let mut seen = BTreeSet::new();
+    downloads.retain(|file| {
+        !file.complete
+            || !file.checked
+            || file.crcs.as_ref().is_none_or(|staged| {
+                seen.insert((file.name.clone(), file.bytes, staged.etag.clone()))
+            })
+    });
+    downloads
 }
 
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {

@@ -2,7 +2,7 @@
 
 ## First checkout
 
-Install rustup (stable with rustfmt, Clippy and the `wasm32-unknown-unknown` target; `rust-toolchain.toml` pins them), Python 3.11+, Node.js 24, Gitleaks and worker-build 0.9.0:
+Install rustup (`rust-toolchain.toml` pins the Rust release, rustfmt, Clippy and the `wasm32-unknown-unknown` target), Python 3.11+, Node.js 24, Gitleaks and worker-build 0.9.0:
 
 ```sh
 cargo install --locked worker-build --version 0.9.0

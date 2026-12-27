@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
+import { par2Index } from "./par2-index.mjs";
 import { migrate } from "./migrations.mjs";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
@@ -14,6 +15,13 @@ import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
+if (process.argv[3] === "paused") {
+  // These cases start Workers of their own.
+  const { assertPausedDownloads } = await import("./paused-download.mjs");
+  await assertPausedDownloads();
+  process.exit();
+}
+
 const shard = process.argv[3] ?? "all";
 if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "promised-bytes", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
@@ -21,6 +29,10 @@ if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-m
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
   await import("./warnings-batch.mjs");
+  const { assertArticleBatches } = await import("./article-batches.mjs");
+  await assertArticleBatches(process.argv[2]);
+  const { assertSocketMarker } = await import("./socket-marker.mjs");
+  await assertSocketMarker(process.argv[2]);
   await import("../../par2-repair/tests/analytics.mjs");
 }
 if (shard === "all" || shard === "queue") {
@@ -261,39 +273,6 @@ function storedZip(files) {
   return Buffer.concat([...local, ...directory, end]);
 }
 
-function par2Index(files, blockSize = 4096, recovery = false) {
-  const md5 = (...parts) => createHash("md5").update(Buffer.concat(parts)).digest();
-  const u32 = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
-  const u64 = (value) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };
-  const sum = Buffer.alloc(blockSize);
-  const described = files.map(([name, body]) => {
-    const head = md5(body.subarray(0, 16 * 1024));
-    const label = Buffer.from(name);
-    const id = md5(head, u64(body.length), label);
-    const slices = [];
-    for (let at = 0; at < body.length; at += blockSize) {
-      const slice = Buffer.alloc(blockSize);
-      body.copy(slice, 0, at, Math.min(at + blockSize, body.length));
-      slices.push(md5(slice), u32(crc32(slice)));
-      slice.forEach((byte, position) => { sum[position] ^= byte; });
-    }
-    const padding = Buffer.alloc((4 - (label.length % 4)) % 4);
-    return { id, description: Buffer.concat([id, md5(body), head, u64(body.length), label, padding]),
-      checksums: Buffer.concat([id, ...slices]) };
-  });
-  const main = Buffer.concat([u64(blockSize), u32(files.length),
-    ...described.map(({ id }) => id).sort(Buffer.compare)]);
-  const set = md5(main);
-  const packet = (type, body) => {
-    const tail = Buffer.concat([set, Buffer.from(type, "latin1"), body]);
-    return Buffer.concat([Buffer.from("PAR2\0PKT", "latin1"), u64(64 + body.length), md5(tail), tail]);
-  };
-  // The recovery slice with exponent 0 is the XOR of all source slices.
-  const repair = recovery ? [packet("PAR 2.0\0RecvSlic", Buffer.concat([u32(0), sum]))] : [];
-  return Buffer.concat([...repair, packet("PAR 2.0\0Main\0\0\0\0", main), ...described.flatMap(({ description, checksums }) =>
-    [packet("PAR 2.0\0FileDesc", description), packet("PAR 2.0\0IFSC\0\0\0\0", checksums)])]);
-}
-
 function storedTar(name, data, type = 48, end = true) {
   const header = Buffer.alloc(512);
   header.write(name);
@@ -446,6 +425,7 @@ let releaseCancelled;
 let releaseRarVolume;
 // Articles that the provider holds back until a test lets them go.
 const held = new Map();
+const earlyReads = [];
 const stagedHeads = [];
 const checkpointReads = [];
 let releaseRecovery;
@@ -461,6 +441,8 @@ let activePeerBatches = 0;
 let peakPeerBatches = 0;
 let quotaRaceCharged;
 let quotaRaceOpen = false;
+let switchedOff;
+let serverOnAgain = false;
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
@@ -555,6 +537,15 @@ async function articles(request) {
     })();
     await quotaRaceCharged;
     return new Response("Provider transfer quota is reached", { status: 423 });
+  }
+  if (!serverOnAgain && ids.includes("<switched-off-17>")) {
+    // The lane read the settings before this, so it still asks. The provider object refuses it.
+    switchedOff ??= api("/api/settings").then((settings) => {
+      settings.servers[server].enabled = false;
+      return api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+    });
+    await switchedOff;
+    return new Response(null, { status: 204 });
   }
   if (server === 1 && ids.some((id) => id.startsWith("<quota-wave-"))) {
     return new Response("Provider transfer quota is reached", { status: 423 });
@@ -859,6 +850,10 @@ async function outbound(request) {
     const attempts = signatureReads.get(job) ?? [];
     attempts.push(await request.json());
     signatureReads.set(job, attempts);
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "early-par2-reads.example.net") {
+    earlyReads.push(await request.json());
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "staged-heads.example.net") {
@@ -1667,6 +1662,19 @@ export class DownloadPipeline extends Pipeline {
     let signatureProof;
     let checkpointStep;
     let failSignatureRead = jobName === ${JSON.stringify(signatureRetry)};
+    let activeReads;
+    const trace = async (stepName, callback) => {
+      const reads = [];
+      activeReads = reads;
+      try {
+        return await callback();
+      } finally {
+        activeReads = undefined;
+        await fetch("https://early-par2-reads.example.net/", {
+          method: "POST", body: JSON.stringify({ stepName, reads }),
+        });
+      }
+    };
     const dataKeys = new Set();
     let measuring = false;
     let reads = 0;
@@ -1724,6 +1732,8 @@ export class DownloadPipeline extends Pipeline {
           });
         }
       }
+      if (name.startsWith("publish verified archive ") ||
+          (jobName === "Composed archive" && name.startsWith("check paths and extract to destination "))) return trace(name, callback);
       if (name === "PAR2 verification and repair" && dataKeys.size) {
         measuring = true;
         reads = 0;
@@ -1833,6 +1843,7 @@ export class DownloadPipeline extends Pipeline {
               return Promise.reject(new Error("temporary nested NZB range failure"));
             }
           }
+          if (options?.range) activeReads?.push({ key, offset: options.range.offset, length: options.range.length });
           if (measuring && dataKeys.has(key) && options?.range?.length !== 16384) reads += 1;
           return bucket.get(key, options);
         };
@@ -2045,6 +2056,17 @@ function request(path, { assertion = validAssertion, ...options } = {}) {
   const headers = new Headers(options.headers);
   if (assertion !== null) headers.set("Cf-Access-Jwt-Assertion", assertion);
   return mf.dispatchFetch(`http://localhost${path}`, { ...options, headers });
+}
+/// Runs `send` while a job without a Workflow holds the queue slot, so that its batches are read.
+async function withBatchJob(db, send) {
+  const job = `provider-batch-${randomBytes(4).toString("hex")}`;
+  await db.prepare(`INSERT INTO jobs (id, name, category, priority, bytes, state, running, started, snapshot)
+    SELECT ?, 'Provider batch', 'default', 0, 1, 'active', 1, 1, sealed FROM configuration WHERE id = 1`).bind(job).run();
+  try {
+    await send(job);
+  } finally {
+    await db.prepare("UPDATE jobs SET state = 'deleted', hidden = 1, running = 0, snapshot = NULL WHERE id = ?").bind(job).run();
+  }
 }
 async function api(path, options = {}) {
   const response = await request(path, { ...options, headers: { ...options.headers, "X-API-Key": key } });
@@ -3533,11 +3555,19 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     }
   }
   assert.equal((await request("/es-jobs.json")).status, 404, "binding source paths are not public routes");
-  const staleScript = await request("/app.0000000000000000.js");
-  assert.equal(staleScript.status, 200);
-  assert.equal(staleScript.headers.get("cache-control"), "no-store");
-  assert.equal(staleScript.headers.get("etag"), null);
-  assert.equal(await staleScript.text(), await (await request(scriptPath)).text());
+  for (const base of ["", "/fixture/downloads"]) {
+    for (const path of ["/app.0000000000000000.js", "/settings.0000000000000000.js", "/app.0000000000000000.css"]) {
+      const missing = await request(`${base}${path}`);
+      assert.equal(missing.status, 404, `${base}${path} belongs to another build`);
+      assert.equal(missing.headers.get("cache-control"), "no-store");
+      assert.equal(missing.headers.get("etag"), null);
+    }
+  }
+  const staleCatalog = await request("/translations/es.0000000000000000.json");
+  assert.equal(staleCatalog.status, 200);
+  assert.equal(staleCatalog.headers.get("cache-control"), "no-store");
+  assert.equal(staleCatalog.headers.get("etag"), null);
+  assert.equal(await staleCatalog.text(), await (await request(catalogPath)).text());
   assert.equal((await request("/app.not-a-hash.js")).status, 404);
   const legacyScript = await request("/app.js");
   assert.equal(legacyScript.headers.get("cache-control"), "no-cache");
@@ -6333,6 +6363,10 @@ async function damagedStartSmoke(bucket, published, fetched) {
   const otherZeros = Buffer.from(film).fill(0, 4_200, 4_300);
   const inside = ["inside.txt", Buffer.from(Array.from({ length: 18_000 }, (_, i) => (i * 13 + 3) % 239))];
   const zip = ["inside.zip", storedZip([inside])];
+  const splitRar = await Promise.all(Array.from({ length: 7 }, (_, i) => read(fixture, `unpack/fixtures/split-${i}.rar`)));
+  const rarSet = (...extensions) => splitRar.map((volume, i) => post(volume, { name: `old.${extensions[i]}` }));
+  const rarOutput = ["old/payload.txt", Buffer.from("archive output archive output archive output\n".repeat(5))];
+  const sidecar = Buffer.from("independent sidecar");
   // Another file with the size and the first 16 KiB of the film. All bytes after that differ.
   const tail = Buffer.from(film.map((byte, offset) => offset < 16_384 ? byte : byte ^ 0xff));
   const lostTail = { sizes: [16_384, 1_808, 1_808], lost: 1 };
@@ -6417,6 +6451,34 @@ async function damagedStartSmoke(bucket, published, fetched) {
   const zeroSet = () => post(par2Index([zeroFilm]), { name: "zero.par2" });
   const zeroGap = (name, sums) => post(zeroFilm[1], { name, sizes: copySizes, lost: 1, raw: true, sums });
   const empty = ["empty.bin", Buffer.alloc(0)];
+  // gzip ends with the checksum of its data, so these different files have one size and one CRC-32.
+  const dumps = [65, 66].map((byte) => gzipSync(Buffer.alloc(20_000, byte), { level: 0 }));
+  assert.deepEqual([dumps[0].length, crc32(dumps[0])], [dumps[1].length, crc32(dumps[1])]);
+  const lostMiddle = { sizes: [4_096, 4_096, dumps[1].length - 8_192], lost: 1, whole: dumps[1] };
+  const duplicateBody = Buffer.alloc(16 * 1024 ** 2 + 9_000, film);
+  const duplicateSizes = Array.from({ length: 17 }, (_, i) => Math.min(1024 ** 2, duplicateBody.length - i * 1024 ** 2));
+
+  // Nothing proves that an incomplete file is the whole one with its name, so no copy of it is dropped.
+  const dump = (which, options) => post(dumps[which], { ...options, name: "backup.gz" });
+  const dumpIndex = () => post(par2Index([["backup.gz", dumps[0]]]), { name: "backup.par2" });
+  const cutFilm = () => post(film, { ...lostTail, name: "film.bin", whole: film });
+  const named = (body) => post(body, { name: "film.bin" });
+  for (const [title, files, pp] of [
+    ["Two files with one name", [named(film), named(tail)], "1"],
+    ...["0", "1", "3"].flatMap((pp) => [[`Two dumps with one name ${pp}`, [dump(0), dump(1)], pp],
+      [`Two dumps with one name in reverse ${pp}`, [dump(1), dump(0)], pp]]),
+    ["Incomplete dump and another whole one", [dump(1, lostMiddle), dump(0), dumpIndex()], "1"],
+    ["Whole dump and another incomplete one", [dump(0), dump(1, lostMiddle), dumpIndex()], "1"],
+    ["Incomplete film before the whole one", [cutFilm(), named(film), ...parity()], "1"],
+    ["Whole film before the incomplete one", [named(film), cutFilm(), ...parity()], "1"],
+    ["Incomplete film and another whole one", [cutFilm(), named(other), ...parity()], "1"],
+  ]) {
+    const id = await addIndex(title, `<nzb><head></head>${files.join("")}</nzb>`, 0, { pp });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed", `${title}: a job that would lose a file must fail`);
+    assert.match(result.fail_message, /^(output filenames collide|download has missing or damaged files|Insufficient PAR2 recovery)/, title);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}` })).objects, []);
+  }
 
   for (const [name, files, expected, pp] of [
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
@@ -6474,6 +6536,10 @@ async function damagedStartSmoke(bucket, published, fetched) {
       post(other, { name: "other.bin", bare: 0 })], null],
     // The lost volume can describe the look-alike. No archive is unpacked that lent its blocks.
     ["look-alike beside a lost volume", [post(other, { name: "other.zip" }), ...parity(), lostVolume], null],
+    ["RAR volumes after r99", rarSet("rar", "r98", "r99", "s00", "s01", "s02", "s03"), [rarOutput], "3"],
+    // The set ends at `.r99`. These names look like volumes far behind it, but the files are no part of it.
+    ...["old.x64", "old.s+1"].map((name) => [`RAR set up to r99 and ${name}`,
+      [...rarSet("rar", "r94", "r95", "r96", "r97", "r98", "r99"), post(sidecar, { name })], [rarOutput, [name, sidecar]], "3"]),
     ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
     ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
@@ -6483,6 +6549,12 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ...[true, false].map((summed) => [`scrambled volume with a lost end${summed ? "" : " and no checksum"}`,
       [post(changed(film, 18_000), { name: copy }), parity()[0], post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1,
         sums: summed ? Array(2).fill(crc32(volume[1])) : undefined })], summed ? [...repaired, [copy, changed(film, 18_000)]] : null]),
+    ["file listed twice", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" }), post(lone, { name: "lone.bin" })],
+      [...repaired, ["lone.bin", lone]]],
+    ["file listed twice without processing", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" })], repaired, "0"],
+    ["file of two parts listed twice", [1, 2].map(() => post(duplicateBody, { name: "large.bin", sizes: duplicateSizes })), [["large.bin", duplicateBody]]],
+    ["archive and PAR2 listed twice", [post(zip[1], { name: zip[0] }), post(zip[1], { name: zip[0] }),
+      ...[1, 2].map(() => post(par2Index([zip]), { name: "zip.par2" }))], [["inside/inside.txt", inside[1]]], "3"],
     // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
     ["scrambled volume with a lost start", [post(film), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], null],
@@ -7004,6 +7076,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const composeStart = composeCalls.length;
   const par2Before = par2Requests.length;
   const retryDeleteStart = composeProbeDeletes.length;
+  const composedReadStart = earlyReads.length;
   composeProbeDeleteFailures = 1;
   const composed = await addIndex("Composed archive", spannedIndex(), 0, { pp: "3" });
   const composedResult = await finished(composed);
@@ -7014,6 +7087,15 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(await (await bucket.get(composedRoot.replace(/spanned\.bin$/, "after.txt"))).text(), empty.toString());
   const composedCalls = composeCalls.slice(composeStart);
   assert.ok(composedCalls.includes("head"), "staged volumes are matched before copying");
+  // The receipt covers the resumed volume's slices after the first. Past the partial first slice,
+  // only the part spanning both volumes is read, to upload it.
+  const memberOffset = 30 + "spanned.bin".length;
+  const memberReads = earlyReads.slice(composedReadStart).flatMap(({ reads }) => reads)
+    .filter(({ key, offset, length }) => key === `_staging/${composed}-d0/file` && offset + length >= partBytes)
+    .map(({ offset, length }) => [offset, length]);
+  const spanning = 2 * partBytes + memberOffset;
+  assert.deepEqual(memberReads, [[memberOffset, partBytes - memberOffset], [spanning, spannedVolumes[0][1].length - spanning]],
+    "slices checksummed in the resumed receipt are not read again");
   assert.equal(composedCalls.filter((call) => call === "copy").length, 2, "parts inside one volume are copied by R2");
   assert.equal(composedCalls.filter((call) => call === "upload").length, 2);
   assert.ok(!par2Requests.slice(par2Before).includes("/publish"));
@@ -7051,6 +7133,10 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(refusedResult.status, "Completed", refusedResult.fail_message);
   assert.ok(composeCalls.slice(refusedStart).includes("create"), "composition is tried first");
   assert.ok(!composeCalls.slice(refusedStart).includes("copy"));
+  for (const probed of [staging, bucket]) {
+    assert.deepEqual((await probed.list({ prefix: "_staging/compose-probe/" })).objects.map(({ key }) => key), [],
+      "a refused composition leaves no probe");
+  }
   assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
   assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
@@ -7223,6 +7309,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const earlyDamagedResult = await finished(damaged);
   assert.equal(earlyDamagedResult.status, "Failed");
   assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
+  assert.ok(!earlyReads.some(({ reads }) => reads.some(({ key }) => key === `_staging/${damaged}-d2/file`)),
+    "the damaged archive is never published early");
   assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
   const earlyAmbiguous = await add("Early ambiguous volume", ["early-pack-par2", "early-pack", "early-pack-alias"], 0, "",
@@ -8215,35 +8303,29 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   proxyConfig.outbound_proxy.host = "127.0.0.1";
   proxyConfig.outbound_proxy.port = 1;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(proxyConfig) });
-  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(fileJob).run();
-  try {
+  await withBatchJob(db, async (job) => {
     const ref = "8a123456789abce0-SEA";
     const response = await providerWorker.fetch("https://articles.internal/articles", {
       method: "POST", headers: { "x-request-id": ref },
-      body: JSON.stringify({ job: fileJob, server: 1, ids: ["<proxy-refused@fixture>"] }),
+      body: JSON.stringify({ job, server: 1, ids: ["<proxy-refused@fixture>"] }),
     });
     const body = Buffer.from(await response.arrayBuffer());
     const envelope = JSON.parse(body.subarray(4, 4 + body.readUInt32LE()));
     assert.deepEqual((envelope.batch ?? envelope).errors, [0], "an unreachable proxy cannot confirm a missing article");
     await until(() => observations.some((line) => line.includes(`ref: '${ref}'`)
       && line.includes("error_class: 'proxy_connect_failed'")));
-  } finally {
-    await db.prepare("UPDATE jobs SET snapshot = NULL WHERE id = ?").bind(fileJob).run();
-  }
+  });
   await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...tlsSettings, outbound_proxy: null }) });
   await db.prepare("INSERT INTO server_transfer_daily VALUES (?, ?, unixepoch('now', 'start of day'), ?, ?, ?)")
     .bind(primaryProvider.host, primaryProvider.port, 250, 5, 2).run();
   const statusBefore = await arr("server_stats");
   assert.equal(statusBefore.servers[primaryProvider.host].quota_used, 900);
   assert.equal(statusBefore.day, 250);
-  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(fileJob).run();
-  try {
+  await withBatchJob(db, async (job) => {
     assert.equal((await providerWorker.fetch("https://articles.internal/articles", {
-      method: "POST", body: JSON.stringify({ job: fileJob, server: 1, ids: ["<quota-test@fixture>"] }),
+      method: "POST", body: JSON.stringify({ job, server: 1, ids: ["<quota-test@fixture>"] }),
     })).status, 423);
-  } finally {
-    await db.prepare("UPDATE jobs SET snapshot = NULL WHERE id = ?").bind(fileJob).run();
-  }
+  });
   parts.set("<quota-held>", ["quota.txt", empty]);
   const heldByProviders = await add("Provider quota hold", ["quota-held"], 0, "", { pp: "0" });
   await setTimeout(300);
@@ -8299,6 +8381,25 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   await arr("reset_quota", { value: 1 }, { method: "POST" });
   assert.equal((await finished(runningQuota)).status, "Completed");
   assert.equal(calls.filter(([id]) => id === "<quota-running-1>").length, 1);
+  const switchedOffSegments = Array.from({ length: 24 }, (_, position) => {
+    const id = `switched-off-${position + 1}`;
+    parts.set(`<${id}>`, ["switched-off.txt", Buffer.from("abc"), position * 3, 72]);
+    return `<segment bytes="3" number="${position + 1}">${id}</segment>`;
+  }).join("");
+  const switchedOffJob = (await api("/api?mode=addfile&name=Server%20off%20during%20download.nzb&pp=0", {
+    method: "POST", body: `<nzb><file poster="fixture" date="1" subject='"switched-off.txt" yEnc'><groups><group>alt.test</group></groups><segments>${switchedOffSegments}</segments></file></nzb>`,
+  })).nzo_ids[0];
+  await until(() => switchedOff);
+  await switchedOff;
+  await setTimeout(200);
+  assert.equal(await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(switchedOffJob).first("state"), "active",
+    "a download waits while its only server is switched off");
+  assert.equal(calls.filter(([id]) => id === "<switched-off-17>").length, 0);
+  serverOnAgain = true;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(transferSettings) });
+  const switchedOn = await finished(switchedOffJob);
+  assert.equal(switchedOn.status, "Completed", switchedOn.fail_message);
+  assert.equal(calls.filter(([id]) => id === "<switched-off-1>").length, 1);
   backupProvider.enabled = true;
   backupProvider.tier = 3;
   transferSettings.download.parallel_peers = false;
@@ -8651,13 +8752,14 @@ async function laneSmoke(db, bucket) {
   // The proxy is unreachable, so every batch comes back at once with only errors in its body.
   settings.outbound_proxy = { host: "127.0.0.1", port: 1 };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(aborted).run();
   const unread = providers.get(providers.idFromName("unread"));
-  const body = JSON.stringify({ job: aborted, server: 1, ids: Array.from({ length: 16 }, (_, i) => `<unread-${i}>`) });
-  for (const batch of [1, 2]) {
-    const { status } = await unread.fetch("https://provider.internal/fixture-unread", { method: "POST", body });
-    assert.equal(status, 200, `batch ${batch} is served although nobody reads the one before it`);
-  }
+  await withBatchJob(db, async (job) => {
+    const body = JSON.stringify({ job, server: 1, ids: Array.from({ length: 16 }, (_, i) => `<unread-${i}>`) });
+    for (const batch of [1, 2]) {
+      const { status } = await unread.fetch("https://provider.internal/fixture-unread", { method: "POST", body });
+      assert.equal(status, 200, `batch ${batch} is served although nobody reads the one before it`);
+    }
+  });
   process.stdout.write(`Aborted download lanes gave their article slots back, ${reread} articles read again\n`);
 }
 
