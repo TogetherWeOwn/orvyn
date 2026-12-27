@@ -100,8 +100,10 @@ pub fn route(path: &str) -> Option<(Asset, &'static str)> {
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
         let policy = if fingerprint == asset.fingerprint() {
             IMMUTABLE
-        } else {
+        } else if matches!(asset, Asset::SpanishCatalog | Asset::SpanishJobsCatalog) {
             UNCACHEABLE
+        } else {
+            return None;
         };
         well_formed.then_some((asset, policy))
     })
