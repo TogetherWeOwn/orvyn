@@ -122,4 +122,13 @@ test("migrations extend the base schema and keep the base code working", (t) => 
     assert.ok(run.stdout.includes(`file=workers/control/migrations/${file}::`), run.stdout);
   }
   assert.match(run.stdout, /drops column "legacy_note"/);
+
+  // A search that Git could not do says nothing about the live code.
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  mkdirSync(join(repo, "bin"));
+  writeFileSync(join(repo, "bin/git"), `#!/bin/sh\n[ "$1" = grep ] && exit 128\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  env.PATH = `${join(repo, "bin")}:${env.PATH}`;
+  const failed = checkHead();
+  assert.notEqual(failed.status, 0);
+  assert.doesNotMatch(failed.stdout, /file\(s\) checked\.$/m);
 });

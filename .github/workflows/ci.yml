@@ -157,8 +157,8 @@ jobs:
           found=0
           node .github/scripts/check-migrations.cjs "$BASE_SHA" > found.txt || found=$?
           sed 's/^::error/::warning/' found.txt
-          # 1 is a finding. Anything else is a check that did not run.
-          ((found <= 1))
+          # A crash exits with 1 too, but only a finished check ends with its verdict.
+          ((found == 0)) || [[ $found == 1 && $(tail -n 1 found.txt) == *" new migration file(s) checked." ]]
 
   build:
     name: Build and Typecheck
