@@ -5,6 +5,12 @@ from cloud import HttpError, request
 from deployment import optional_secret, redact, secret
 
 
+def job_lists(payload):
+    """Whether an /api/jobs answer holds the lists and totals that the dashboard renders."""
+    return all(isinstance(payload[name], list) and type(payload[f"{name}_total"]) is int
+               for name in ("queue", "history"))
+
+
 class Target:
     def __init__(self, name, config, deployment):
         self.name = name
@@ -50,9 +56,12 @@ class Target:
     def save_settings(self, edit):
         config, revision = self.settings()
         edit(config)
-        _, _, raw = self.raw("/api/settings", "PUT", config, headers={"X-Settings-Revision": revision})
+        _, headers, raw = self.raw("/api/settings", "PUT", config, headers={"X-Settings-Revision": revision})
         if json.loads(raw).get("status") is not True:
             raise RuntimeError(f"{self.name}: settings update was rejected")
+        updated = headers.get("X-Settings-Revision")
+        if not updated or updated == revision:
+            raise RuntimeError(f"{self.name}: settings revision did not change")
 
     def submit(self, name, nzb, pp=3, priority=0, proof_fixture=None):
         params = {"mode": "addfile", "name": name, "pp": pp, "priority": priority}
@@ -71,10 +80,8 @@ class Target:
 
     def probe(self):
         failures = []
-        checks = [("/", "text/html")]
-        if self.deployment.base_path:
-            checks.append((self.deployment.base_path + "/", "text/html"))
-        for path, kind in checks:
+        mounts = list(dict.fromkeys(("", self.deployment.base_path)))
+        for path, kind in [(mount + "/", "text/html") for mount in mounts]:
             try:
                 status, headers, _ = self.raw(path)
                 if status != 200 or kind not in headers.get("Content-Type", ""):
@@ -85,6 +92,8 @@ class Target:
             ("version", lambda: self.mode("version")["version"]),
             ("queue", lambda: isinstance(self.mode("queue")["queue"]["slots"], list) or None),
             ("media-client", lambda: self.json("/api/media-client")["api_path"] == "/api" or None),
+            *((f"{mount}/api/jobs", lambda mount=mount: job_lists(self.json(f"{mount}/api/jobs")))
+              for mount in mounts),
         ):
             try:
                 if not call():

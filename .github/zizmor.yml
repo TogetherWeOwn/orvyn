@@ -1,0 +1,7 @@
+rules:
+  # actionlint 1.7.12 rejects GitHub's `$/.github/...` self-repository syntax.
+  self-repository:
+    disable: true
+  # softprops/action-gh-release is kept in release.yml to avoid changing release behavior.
+  superfluous-actions:
+    disable: true

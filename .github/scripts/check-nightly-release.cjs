@@ -77,7 +77,8 @@ async function findLatestNightly({ github, context, isSettled = () => false }) {
 }
 
 const LIVE_STATUS_CONTEXT = "deploy / production";
-const LIVE_SEARCH_DEPTH = 30;
+// One full page: merges that change only tests are not deployed, so many commits can follow the live one.
+const LIVE_SEARCH_DEPTH = 100;
 
 async function resolveLiveCommit({ github, context, core }) {
   const { data: commits } = await github.rest.repos.listCommits({

@@ -10,8 +10,8 @@ use worker::{
     Env, Result,
 };
 
-use crate::error;
 pub use crate::failure::safe_failure;
+use crate::{error, hold::Gate};
 
 pub fn poll_interval(env: &Env, base: Duration) -> Duration {
     env.var("POLL_DIVISOR")
@@ -133,14 +133,21 @@ impl worker::DurableObject for PipelineLauncher {
 #[wasm_bindgen]
 extern "C" {
     #[derive(Clone)]
-    pub type WorkflowStep;
+    pub type EngineStep;
 
     #[wasm_bindgen(method, catch, js_name = do)]
     fn run_step(
-        this: &WorkflowStep,
+        this: &EngineStep,
         name: &str,
         options: &JsValue,
         callback: &Function,
+    ) -> std::result::Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = waitForEvent)]
+    fn wait_for_event(
+        this: &EngineStep,
+        name: &str,
+        options: &JsValue,
     ) -> std::result::Result<Promise, JsValue>;
 
     type WorkflowBinding;
@@ -156,14 +163,14 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = status)]
     fn get_status(this: &Instance) -> std::result::Result<Promise, JsValue>;
 
-    #[wasm_bindgen(method, catch, js_name = pause)]
-    fn request_pause(this: &Instance) -> std::result::Result<Promise, JsValue>;
-
     #[wasm_bindgen(method, catch, js_name = resume)]
     fn request_resume(this: &Instance) -> std::result::Result<Promise, JsValue>;
 
     #[wasm_bindgen(method, catch, js_name = terminate)]
     fn request_terminate(this: &Instance) -> std::result::Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = sendEvent)]
+    fn request_event(this: &Instance, event: &JsValue) -> std::result::Result<Promise, JsValue>;
 }
 
 #[derive(Deserialize)]
@@ -276,11 +283,6 @@ impl Instance {
         )?)
     }
 
-    pub async fn pause(&self) -> Result<()> {
-        await_call(self.request_pause()).await?;
-        Ok(())
-    }
-
     pub async fn resume(&self) -> Result<()> {
         await_call(self.request_resume()).await?;
         Ok(())
@@ -290,6 +292,79 @@ impl Instance {
         await_call(self.request_terminate()).await?;
         Ok(())
     }
+
+    /// Wakes a run that waits for its job.
+    pub async fn wake(&self) -> Result<()> {
+        let event = Object::new();
+        Reflect::set(&event, &"type".into(), &RESUME.into())?;
+        Reflect::set(&event, &"payload".into(), &Object::new())?;
+        await_call(self.request_event(&event)).await?;
+        Ok(())
+    }
+}
+
+const RESUME: &str = "resume";
+/// How long a run waits before it asks again by itself. The queue wakes it as long as the job is to
+/// go on, so this only counts after a rollback to a version that does not know such a run.
+const RESUME_WAIT: &str = "1 hour";
+
+/// The steps of a run. The gate holds them back while the job is paused.
+pub struct WorkflowStep {
+    engine: EngineStep,
+    gate: Option<Rc<Gate>>,
+}
+
+impl WorkflowStep {
+    pub fn new(engine: EngineStep, gate: Gate) -> Self {
+        Self {
+            engine,
+            gate: Some(Rc::new(gate)),
+        }
+    }
+
+    pub fn gate(&self) -> Option<&Gate> {
+        self.gate.as_deref()
+    }
+}
+
+impl EngineStep {
+    /// A step that a pause does not hold back.
+    pub async fn step<T, F, Fut>(&self, name: &str, action: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned + 'static,
+        F: Fn() -> Fut + 'static,
+        Fut: Future<Output = Result<T>> + 'static,
+    {
+        let ungated = WorkflowStep {
+            engine: self.clone(),
+            gate: None,
+        };
+        step(&ungated, name, action).await
+    }
+
+    /// Returns whether the event came.
+    pub async fn wait_for_resume(&self, name: &str) -> Result<bool> {
+        let options = Object::new();
+        Reflect::set(&options, &"type".into(), &RESUME.into())?;
+        Reflect::set(&options, &"timeout".into(), &RESUME_WAIT.into())?;
+        match await_call(self.wait_for_event(name, &options)).await {
+            Ok(_) => Ok(true),
+            Err(err) if err.to_string().contains("timed out") => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// The result of a step that a pause held back. No other step has such a result, so a version that
+/// does not know it fails the job instead of taking it for one.
+fn held_back() -> Result<JsValue> {
+    let result = Object::new();
+    Reflect::set(&result, &"held".into(), &true.into())?;
+    Ok(result.into())
+}
+
+fn is_held_back(result: &JsValue) -> bool {
+    Reflect::get(result, &"held".into()).is_ok_and(|held| held == JsValue::TRUE)
 }
 
 async fn await_call(result: std::result::Result<Promise, JsValue>) -> Result<JsValue> {
@@ -352,7 +427,7 @@ where
     });
     let parent = observability::current().expect("Workflow observation");
     let context = parent.step(name);
-    run_step(workflow, name, timeout, parent, action)
+    run_behind(workflow, name, timeout, parent, action)
         .await
         .and_then(|value| Ok(serde_wasm_bindgen::from_value(value)?))
         .map_err(|err| traced_failure(&context, &err.to_string()))
@@ -360,8 +435,54 @@ where
 
 type StepAction = dyn Fn(bool) -> LocalBoxFuture<'static, Result<JsValue>>;
 
-async fn run_step(
+/// Runs a step. If a pause holds it back, it waits and runs again under another name.
+async fn run_behind(
     workflow: &WorkflowStep,
+    name: &str,
+    timeout: &str,
+    parent: Rc<Observation>,
+    action: Box<StepAction>,
+) -> Result<JsValue> {
+    let Some(gate) = &workflow.gate else {
+        return run_step(&workflow.engine, name, timeout, parent, action).await;
+    };
+    let action = Rc::new(action);
+    let mut again = name.to_owned();
+    let mut pauses = 0;
+    loop {
+        let result = {
+            let _busy = gate.busy();
+            let asked = ask_first(gate.clone(), action.clone());
+            run_step(&workflow.engine, &again, timeout, parent.clone(), asked).await?
+        };
+        if !is_held_back(&result) {
+            return Ok(result);
+        }
+        gate.wait(&workflow.engine).await?;
+        pauses += 1;
+        again = format!("{name} after pause {pauses}");
+    }
+}
+
+/// Every attempt of a step asks whether the job may go on, and at the end whether it was refused to publish.
+fn ask_first(gate: Rc<Gate>, action: Rc<Box<StepAction>>) -> Box<StepAction> {
+    Box::new(move |first_attempt| {
+        let (gate, action) = (gate.clone(), action.clone());
+        Box::pin(async move {
+            if !gate.allows().await? {
+                return held_back();
+            }
+            let result = action(first_attempt).await;
+            if crate::meter::refused() {
+                return held_back();
+            }
+            result
+        })
+    })
+}
+
+async fn run_step(
+    engine: &EngineStep,
     name: &str,
     timeout: &str,
     parent: Rc<Observation>,
@@ -403,7 +524,7 @@ async fn run_step(
     Reflect::set(&retries, &"backoff".into(), &"exponential".into())?;
     Reflect::set(&options, &"retries".into(), &retries)?;
     Reflect::set(&options, &"timeout".into(), &timeout.into())?;
-    await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref())).await
+    await_call(engine.run_step(name, &options, callback.as_ref().unchecked_ref())).await
 }
 
 pub fn checkpoint_failure(name: &str, err: worker::Error) -> worker::Error {
