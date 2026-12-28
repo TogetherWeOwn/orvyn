@@ -24,6 +24,8 @@ function jobs(text) {
 }
 
 const workflow = (file) => workflows.find((w) => w.file === file).text;
+// A shell other than bash can skip a script and still succeed.
+const otherShell = (text) => /^ *["']?shell["']?\s*:(?! *bash *$)/m.test(text);
 const header = (block) => block.split(/^ {4}steps:\n/m)[0];
 const steps = (block) => block.split(/^ {6}- /m).slice(1);
 const canWrite = (block) =>
@@ -215,7 +217,7 @@ test("a release stops unless its commit is the head of main with a passed Check"
 
 // The gate counts only as a step of its own that always runs and whose failure stops the job.
 const gateStep = (step) =>
-  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(step);
+  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) && !otherShell(step) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(step);
 
 function ungatedJobs(text) {
   return Object.entries(jobs(text))
@@ -223,7 +225,7 @@ function ungatedJobs(text) {
       const all = steps(block);
       const secret = all.findIndex((step) => /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i.test(step));
       const gate = all.findIndex(gateStep);
-      return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
+      return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || otherShell(text.split(/^jobs:/m)[0]) || otherShell(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
     })
     .map(([name]) => name);
 }
@@ -236,6 +238,7 @@ test("each production job checks its commit before it reads a secret", () => {
     "",
     `        if: false\n${run}`,
     `        continue-on-error: true\n${run}`,
+    `        shell: echo {0}\n${run}`,
     `        "continue-on-error": true\n${run}`,
     `        'if': false\n${run}`,
     `${run}        env:\n          TOKEN: \${{ secrets.TOKEN }}\n`,
@@ -243,6 +246,10 @@ test("each production job checks its commit before it reads a secret", () => {
     `${run}        env:\n          ALL: \${{ toJSON(secrets) }}\n`,
   ]) {
     assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
+  }
+  const shell = "defaults:\n  run:\n    shell: echo {0}\n";
+  for (const broken of [text.replace(/^jobs:/m, `${shell}$&`), text.replace(/^ {4}steps:/gm, `${shell.replace(/^/gm, "    ").trimEnd()}\n$&`)]) {
+    assert.notDeepEqual(ungatedJobs(broken), [], "a shell that does not run the gate");
   }
 });
 
@@ -579,6 +586,7 @@ test("a deploy checks its migrations against every release that can be live, not
     for (const [why, from, keep] of [
       ["makes the table that a trigger writes to", { "0002_history.sql": history, "0003_note.sql": trigger }, ["0003_note.sql"]],
       ["drops what a later one adds again", { "0002_drop.sql": unused, "0003_again.sql": "ALTER TABLE things ADD COLUMN live_col TEXT;\n" }, ["0003_again.sql"]],
+      ["drops a table whose index name a later one uses", { "0002_a.sql": "CREATE TABLE history (id TEXT);\nCREATE INDEX by_id ON history (id);\n", "0003_drop.sql": "DROP TABLE history;\n", "0004_b.sql": "CREATE INDEX by_id ON things (id);\n" }, ["0002_a.sql", "0004_b.sql"]],
       ["drops what other tables hold on to", { "0002_drop.sql": "DROP TABLE history CASCADE;\n", "0003_other.sql": "CREATE TABLE other (id TEXT);\n" }, ["0003_other.sql"]],
       ["drops the table that a later one makes again", { "0002_drop.sql": "DROP TABLE IF EXISTS history;\n", "0003_history.sql": history }, ["0003_history.sql"]],
     ]) {
