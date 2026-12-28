@@ -41,8 +41,10 @@ jobs:
       - name: Check the migrations against the live release
         env:
           GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          releases=$(bash .github/scripts/live-release.sh)
+          releases=$(bash .github/scripts/live-release.sh nzb-egress nzb-articles nzb-par2 nzb-control)
           for live in $releases; do
             node .github/scripts/check-migrations.cjs "$live"
           done
