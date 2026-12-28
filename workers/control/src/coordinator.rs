@@ -1141,6 +1141,9 @@ impl QueueCoordinator {
                     AND (started = 1 OR (posted_at <= ?2 AND NOT ?3))
                     AND (priority = 2 OR NOT (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
                         FROM queue_control WHERE id = 1))
+                    AND (SELECT dispatch_tag IS NULL
+                        OR substr(jobs.name, 1, length(dispatch_tag) + 1) = dispatch_tag || '-'
+                        FROM queue_control WHERE id = 1)
                     AND (NOT ?4 OR (priority = 2 AND ?5) OR id = (
                         SELECT id FROM jobs WHERE state IN ('queued', 'paused') AND hidden = 0
                             ORDER BY {QUEUE_ORDER} LIMIT 1
