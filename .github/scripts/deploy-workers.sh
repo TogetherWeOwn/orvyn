@@ -27,7 +27,10 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 wrangler=(npm exec --yes --package=wrangler@4.169.0 -- wrangler)
 control=workers/control/wrangler.toml
 egress=workers/egress/wrangler.toml
-configs=("$egress" workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
+articles=workers/control/wrangler.articles.toml
+# What this Articles build understands, recorded with its version: docs/operations/03_release.md.
+lease_reports=1
+configs=("$egress" "$articles" workers/par2-repair/wrangler.toml "$control")
 run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-local}"
 secrets=$(umask 077 && mktemp)
 status_error=
@@ -63,10 +66,14 @@ printf -- '- D1 migrations applied or already current\n' >> "$summary"
 
 for config in "${configs[@]}"; do
   extra=()
+  message=$run_url
+  if [[ $config == "$articles" ]]; then
+    message="lease-reports=$lease_reports $run_url"
+  fi
   if [[ $config == "$control" ]]; then
     extra=(--secrets-file "$secrets")
   fi
-  "${wrangler[@]}" deploy --config "$config" "${env_args[@]}" --keep-vars "${extra[@]}" --tag "$sha" --message "$run_url"
+  "${wrangler[@]}" deploy --config "$config" "${env_args[@]}" --keep-vars "${extra[@]}" --tag "$sha" --message "$message"
   version=$("${wrangler[@]}" deployments status --config "$config" "${env_args[@]}" --json |
     jq -er '.versions[] | select(.percentage == 100) | .version_id')
   "${wrangler[@]}" versions view "$version" --config "$config" "${env_args[@]}" --json |
