@@ -41,7 +41,7 @@ Nothing has changed in production. The log names the reason:
 - **Production has a migration that this commit lacks.** Put the file back as it was.
 - **Cloudflare gave no answer.** Start a new run.
 
-A schema that the previous release can use does not make that release's own results correct. Before you merge #329, [empty the queue](./01_control-worker.md#deploying-the-par2-check-for-the-first-time).
+A schema that the previous release can use does not make that release's own results correct. Before the first deploy that contains #329, [empty the queue](./01_control-worker.md#deploying-the-par2-check-for-the-first-time).
 
 ## Version tags
 

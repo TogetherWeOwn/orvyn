@@ -147,13 +147,13 @@ Cloudflare does not roll a Worker back past a Durable Object migration. Control 
 
 ### Deploying the PAR2 check for the first time
 
-Merging #329 deploys it. The build before it can show a job as `Completed` with a damaged file, and it goes on starting jobs until the new one has taken over. The newer build does not check a job that is already in history. So empty the queue before you merge:
+Merging #329 deploys nothing. Once it is merged, the next [deploy](./03_release.md#deploying) ships it, also one that you start for another change. The build before it can show a job as `Completed` with a damaged file, and it goes on starting jobs until the new one has taken over. The newer build does not check a job that is already in history. So empty the queue before that deploy:
 
-1. Run `SELECT name FROM d1_migrations WHERE name LIKE '%publication_folder.sql'` on every database that the release reaches. If it returns a row, stop and do not merge. That database already ran a draft of the migration, so the deploy would skip the final one, or fail on it before it uploads a Worker. Do not rename the row. Compare the schema first, or recreate the database if it is disposable.
+1. Run `SELECT name FROM d1_migrations WHERE name LIKE '%publication_folder.sql'` on every database that the deploy reaches. If it returns a row, stop and do not deploy. That database already ran a draft of the migration, so the deploy would skip the final one, or fail on it before it uploads a Worker. Do not rename the row. Compare the schema first, or recreate the database if it is disposable.
 2. [Empty the queue](#empty-the-queue-before-a-version-change) on the older build.
-3. Merge, and finish the last steps of that procedure.
+3. Start the deploy, and finish the last steps of that procedure.
 
-If you cannot stop every source of jobs, or if the count does not stay at 0, do not merge.
+If you cannot stop every source of jobs, or if the count does not stay at 0, do not deploy.
 
 ### Empty the queue before a version change
 
