@@ -252,7 +252,7 @@ fn ordered_and_shuffled_large_indexes_have_the_same_plan() {
         .map(String::as_str)
         .collect();
     assert_eq!(ordered, parse_files(&file(&shuffled)).unwrap());
-    assert_eq!(ordered.segment_count(), SEGMENTS as usize);
+    assert_eq!(ordered.segment_count(), usize::try_from(SEGMENTS).unwrap());
     assert_eq!(ordered.total_bytes(), u64::from(SEGMENTS) * 9);
     assert!(ordered.is_incomplete());
     for (index, segment) in (1..=SEGMENTS).zip(ordered.files()[0].segments()) {

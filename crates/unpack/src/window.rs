@@ -1,3 +1,9 @@
+#![warn(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use std::{
     io,
     sync::{
@@ -15,7 +21,7 @@ use crate::bridge::{Bridge, Event};
 #[allow(async_fn_in_trait, reason = "Workers futures need no Send bound")]
 pub trait WindowPool {
     fn heap_limit(&self) -> usize {
-        crate::MAX_DICTIONARY_BYTES as usize
+        usize::try_from(crate::MAX_DICTIONARY_BYTES).unwrap_or(usize::MAX)
     }
 
     fn batches_reads(&self) -> bool {
