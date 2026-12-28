@@ -7774,11 +7774,18 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   callStart = calls.length;
   const degraded = await add("Degraded parity", ["alpha-good", "missing", "par2", "unavailable-recovery", "recovery"], 0);
   const degradedJob = await finished(degraded);
-  assert.equal(degradedJob.status, "Failed", "nothing shows what the unavailable volume was");
+  assert.equal(degradedJob.status, "Completed", degradedJob.fail_message);
+  assert.deepEqual(degradedJob.stage_log.filter((stage) => stage.actions.includes("notice")).map((stage) => stage.name), [
+    "beta.bin was rebuilt from PAR2. No part of the original arrived. set.vol10+3.par2 could not be checked.",
+  ]);
   const degradedCalls = calls.slice(callStart).map(([id]) => id);
   assert.ok(degradedCalls.indexOf("<unavailable-recovery>") > degradedCalls.indexOf("<missing>"));
   assert.ok(degradedCalls.indexOf("<recovery>") > degradedCalls.indexOf("<unavailable-recovery>"));
-  assert.deepEqual((await bucket.list({ prefix: `tv/Degraded parity-${degraded}` })).objects, []);
+  const degradedRoot = `tv/Degraded parity-${degraded}-1/`;
+  const degradedOutput = await bucket.list({ prefix: `tv/Degraded parity-${degraded}` });
+  assert.deepEqual(degradedOutput.objects.map(({ key }) => key).sort(), [degradedRoot + "alpha.bin", degradedRoot + "beta.bin"]);
+  assert.equal(await (await bucket.get(degradedRoot + "alpha.bin")).text(), "12345678abcdefghZ");
+  assert.equal(await (await bucket.get(degradedRoot + "beta.bin")).text(), "ABCDEFGHijk");
   const recovered = await add("Recovered parity", ["alpha-good", ["beta-head", "missing"], "par2", "recovery"], 0);
   assert.equal((await finished(recovered)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Recovered parity-${recovered}-1/beta.bin`)).text(), "ABCDEFGHijk");
