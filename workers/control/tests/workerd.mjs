@@ -6269,7 +6269,7 @@ function damagedCopies(file, volume) {
     ...Object.entries(flips).map(([place, at]) => {
       const copy = Buffer.from(volume);
       copy[at] ^= 1;
-      return [`flipped ${place}`, copy, { headless: ["magic", "length", "type"].includes(place) }];
+      return [`flipped ${place}`, copy, { headless: ["magic", "length"].includes(place) }];
     })];
 }
 
@@ -6438,8 +6438,7 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
         Object.assign(rows, {
           "one missing, no recovery": [[x, left, index, bare], [x, left, right, bare]],
           "one missing, no Main packet": [[x, left, index, nameless], [x, left, right, nameless]],
-          // As before, nothing that can be read vouches for the two files.
-          "both present, no Main packet": [[x, left, right, index, nameless], "fails"],
+          "both present, no Main packet": [[x, left, right, index, nameless], [x, left, right, nameless]],
           "one renamed, one missing": [[x, odd, index, pair], [x, odd, right, pair]],
           "one set each, right missing": [[x, left, index, first, second], [x, left, right, first, second]],
           "one set each, left missing": [[x, right, index, first, second], [x, left, right, first, second]],
@@ -6473,8 +6472,8 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
           "index first": ["one-block", "one-block-index", "one-block-damaged"],
           "volume first": ["one-block-damaged", "one-block", "one-block-index"],
         })) {
-          // Only the order can place a volume that shows no end. Without its header, nothing can.
-          const fails = headless || shows && mode === "all" && order === "volume first";
+          // Only the order can place a volume that shows no end or has a damaged header.
+          const fails = (headless || shows) && mode === "all" && order === "volume first";
           await check(`copy ${damage}, ${order}`, articles, fails ? "fails" : damage === "intact" || framed ? [disc] : [disc, volume]);
         }
       }
