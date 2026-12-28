@@ -1,4 +1,4 @@
-from contextlib import ExitStack, redirect_stdout, suppress
+from contextlib import ExitStack, closing, redirect_stdout, suppress
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -11,6 +11,7 @@ import signal
 import shutil
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -696,9 +697,6 @@ class FakeS3:
         data = self.objects[(bucket, key)]
         return len(data), hashlib.sha256(data).hexdigest()
 
-    def delete(self, bucket, key):
-        self.objects.pop((bucket, key), None)
-
 
 class FakeWorld:
 
@@ -710,6 +708,8 @@ class FakeWorld:
         self.foreign, self.journaled, self.restore_conflict, self.on_readback = [], {}, False, None
         self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
         self.outage, self.revision, self.in_flight = None, 1, None
+        self.tag, self.migrated, self.window_fault, self.waiting, self.started = None, True, None, [], {}
+        self.elapsed = 0
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
                        "servers": [{"host": "real", "port": 563, "enabled": True}],
@@ -736,9 +736,13 @@ class FakeWorld:
     def serving(self, script):
         return [("v1", 100, "a" * 40)]
 
-    def r2_grant(self, buckets, label):
+    def r2_grant(self, buckets, label, seconds):
         from contextlib import nullcontext
         return nullcontext(self.s3)
+
+    def delete_object(self, bucket, key):
+        self.calls.append(("delete object", key))
+        self.s3.objects.pop((bucket, key), None)
 
     def sql(self, database, query, *params):
         if "AS output_prefix" in query:
@@ -747,8 +751,8 @@ class FakeWorld:
             return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
         if "staging_uploads" in query and self.leave_staging:
             return [{"1": 1}]
-        if "FROM queue_control" in query:
-            return [{"paused": self.paused, "pause_until": None}]
+        if "queue_control" in query:
+            return self.queue_control(query, params)
         if "started_at_ms" in query:
             return [{"id": job} for job in self.foreign]
         if query.lstrip().startswith("UPDATE jobs SET quota_epoch"):
@@ -759,6 +763,33 @@ class FakeWorld:
         if "WHERE name = ?" in query:
             return [{"id": job} for job, row in self.jobs.items() if row["name"] == params[0]]
         return []
+
+    def queue_control(self, query, params):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.create_function("unixepoch", 0, lambda: int(time.time()) + self.elapsed)
+            db.execute("CREATE TABLE queue_control (id INTEGER, paused INTEGER, pause_until INTEGER"
+                       + (", dispatch_tag TEXT)" if self.migrated else ")"))
+            db.execute("INSERT INTO queue_control (id, paused) VALUES (1, ?)", (self.paused,))
+            if self.migrated:
+                db.execute("UPDATE queue_control SET dispatch_tag = ?", (self.tag,))
+            fault = self.window_fault if query.startswith("UPDATE") else None
+            if fault == "not applied":
+                self.elapsed += 60
+                raise ConnectionError("POST /query: TimeoutError")
+            rows = [dict(row) for row in db.execute(query, params)]
+            if self.migrated:
+                self.tag = db.execute("SELECT dispatch_tag FROM queue_control").fetchone()[0]
+            if fault:
+                raise ConnectionError("POST /query: response lost")
+            return rows
+
+    def dispatch(self):
+        """The coordinator starts a waiting Force job, paused queue or not, unless a tag holds it."""
+        while self.waiting and self.tag is None:
+            job = self.waiting.pop()
+            self.started[job] = [s["host"] for s in self.config["servers"] if s["enabled"]]
+            self.foreign.append(job)
 
     name = "staging"
 
@@ -815,22 +846,25 @@ class FakeWorld:
     def mode(self, mode, method="GET", **params):
         self.calls.append((mode, params.get("name")))
         if mode == "queue" and params.get("name") is None:
-            return {"queue": {"slots": []}}
+            return {"queue": {"slots": self.waiting}}
         if mode in ("pause", "resume"):
             self.paused = int(mode == "pause")
+        if mode in ("pause", "resume", "rss_now"):
+            self.dispatch()
         if mode == "history" and params.get("name") == "delete":
             job = self.jobs[params["value"]]
             job["history_removed"] = 1
             self.calls.append(("del_files", params.get("del_files")))
             if params.get("del_files"):
                 for key in list(self.s3.list(self.plan.completed_bucket, job["output"][len("/complete/"):])):
-                    self.s3.delete(self.plan.completed_bucket, key)
+                    self.s3.objects.pop((self.plan.completed_bucket, key))
         return {}
 
     def submit(self, name, nzb, priority=0, proof_fixture=None):
         enabled = [s["host"] for s in self.config["servers"] if s["enabled"]]
         assert enabled and enabled[0].startswith("fixture"), "submitted before the fixture origin was configured"
         assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"
+        self.dispatch()
         job = f"job-{len(self.jobs):022d}"
         case = name.rsplit("-", 1)[1].removesuffix(".nzb")
         prefix = f"default/{name.removesuffix('.nzb')}-{job}-1/"
@@ -1015,7 +1049,7 @@ class ReadbackTest(unittest.TestCase):
         self.assertTrue(all(result["ok"] for result in results))
 
     def test_reports_missing_and_unexpected_objects_before_streaming(self):
-        self.s3.delete(self.bucket, "second/b.bin")
+        self.s3.objects.pop((self.bucket, "second/b.bin"))
         self.s3.objects[self.bucket, "second/stray.bin"] = b"unexpected"
         with patch.object(self.run, "guard"), patch.object(self.s3, "sha256") as checksum:
             with self.assertRaisesRegex(proof.ProofFailure, r"missing \['second/b.bin'\], unexpected \['second/stray.bin'\]"):
@@ -1157,7 +1191,7 @@ class RunTest(unittest.TestCase):
                 crashed.configure(FakeLease(None, None, None).open({}, 1))
                 world.config["servers"].append({"host": "new", "port": 563, "enabled": True})
                 state = __import__("json").loads((Path(tmp) / "run" / "state.json").read_text())
-                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                world.r2_grant = lambda buckets, label, seconds: __import__("contextlib").nullcontext(world.s3)
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run",
                                     state=state).recover()
             finally:
@@ -1202,6 +1236,28 @@ class RecoveryJournalTest(unittest.TestCase):
               patch.object(prodproof.target_api, "Target", return_value=world), redirect_stdout(output)):
             status = prodproof.main(["recover", str(crashed.directory.parent)])
         return status, output.getvalue()
+
+    def test_large_recovery_audits_every_key_before_expiry(self):
+        members = {f"{i}.bin": b"x" for i in range(4000)}
+        with patch.object(fixtures, "_members", return_value=members):
+            run, world = self.crashed_run()
+        keys = [key for _, key in world.s3.objects if not key.startswith("_")]
+        world.journaled[run.jobs["zip"]] = keys
+        checked = []
+
+        def uploads(bucket, prefix):
+            # Two sequential 250 ms listings per scope.
+            if len(checked) * 0.5 >= world.r2_grant.call_args.args[2]:
+                raise cloud.HttpError("GET", "uploads", 403)
+            checked.append(prefix)
+            return []
+
+        world.s3.uploads = uploads
+        with patch.object(origin, "Lease", return_value=Mock(state={}, retire=list)):
+            status, output = self.recover("cli", run, world)
+        self.assertEqual(status, 0, output)
+        self.assertTrue(set(keys).issubset(checked))
+        self.assertEqual(world.s3.objects, {})
 
     def test_recovers_legacy_journal_twice(self):
         for entry in ("cli", "locked"):
@@ -1357,7 +1413,7 @@ class SafetyTest(unittest.TestCase):
     def test_r2_grant_is_revoked_after_a_lost_create_and_verified_gone(self):
         cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
         cf.account, cf.call, cf.revoke_tokens = "acct", Mock(side_effect=ConnectionError("lost")), Mock()
-        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x"):
+        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x", 60):
             pass
         cf.revoke_tokens.assert_called_once_with("x")
         cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
@@ -1501,12 +1557,13 @@ class RoundTwoTest(RunTest):
                 job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
                 crashed.journal(jobs={"zip": job})
 
-                def refused(buckets, label):
+                def refused(buckets, label, seconds):
                     raise RuntimeError("HTTP 429")
                 world.r2_grant = refused
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
             finally:
                 origin.Lease = original
+        self.assertNotIn((world.plan.completed_bucket, f"_indexes/{job}.nzb"), world.s3.objects)
         self.assertFalse(receipt["ok"])
         self.assertEqual(world.paused, 0)
         self.assertEqual([s["host"] for s in world.config["servers"]], ["real"])
@@ -1540,7 +1597,7 @@ class RoundTwoTest(RunTest):
                 for key in list(world.s3.objects):
                     if job in key[1] and not key[1].startswith("_indexes/"):
                         world.s3.objects.pop(key)
-                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                world.r2_grant = lambda buckets, label, seconds: __import__("contextlib").nullcontext(world.s3)
                 with patch.object(proof.time, "sleep", lambda _: world.jobs[job].update(cleanup=0)):
                     receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
             finally:
@@ -1687,3 +1744,161 @@ class RoundThreeTest(RunTest):
                                     Path(tmp) / "run").execute()
             self.assertEqual(receipt["failure"]["step"], "lock")
             self.assertFalse((Path(tmp) / "run" / "state.json").exists())
+
+
+class SingleJournalWriteFailureTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+
+    def _fail_write_at(self, index):
+        real_replace = Path.replace
+        seen = [0]
+
+        def replace(path_self, dest):
+            if dest.name == "state.json":
+                current = seen[0]
+                seen[0] += 1
+                if current == index:
+                    raise OSError("disk full")
+            return real_replace(path_self, dest)
+
+        return patch.object(Path, "replace", replace)
+
+    def _count_writes(self, action):
+        real_replace = Path.replace
+        count = [0]
+
+        def spy(path_self, dest):
+            if dest.name == "state.json":
+                count[0] += 1
+            return real_replace(path_self, dest)
+
+        with patch.object(Path, "replace", spy):
+            action()
+        return count[0]
+
+    def test_single_failed_journal_write_preserves_operator_disabled_server_on_rejected_configure(self):
+        def run_once():
+            world = FakeWorld(deployment.load("staging"))
+            world.configure_fault = "rejected"
+            runner = RunTest()
+            try:
+                try:
+                    runner.run_proof(world)
+                except OSError:
+                    pass
+                return world
+            finally:
+                runner.doCleanups()
+
+        with patch.object(proof.time, "sleep"):
+            writes = self._count_writes(run_once)
+            self.assertGreater(writes, 0)
+            saw_rejection = False
+            for idx in range(writes):
+                with self.subTest(journal_write=idx):
+                    with self._fail_write_at(idx):
+                        world = run_once()
+                    self.assertEqual([c for c in world.calls if c[0] == "settings"], [])
+                    # Only the rejected fixture PUT consumes the fault and applies the operator edit.
+                    if world.configure_fault is None:
+                        saw_rejection = True
+                        self.assertFalse(world.config["servers"][0]["enabled"])
+            self.assertTrue(saw_rejection)
+
+    def test_single_failed_journal_write_never_lifts_operator_pause(self):
+        def run_op_paused():
+            world = FakeWorld(deployment.load("staging"))
+            world.mode("pause", "POST")
+            runner = RunTest()
+            try:
+                try:
+                    runner.run_proof(world)
+                except OSError:
+                    pass
+                return world.paused, world.calls.count(("resume", None))
+            finally:
+                runner.doCleanups()
+
+        with patch.object(proof.time, "sleep"):
+            writes = self._count_writes(run_op_paused)
+            self.assertGreater(writes, 0)
+            for idx in range(writes):
+                with self.subTest(phase="operator_paused_run", journal_write=idx):
+                    with self._fail_write_at(idx):
+                        paused, resumes = run_op_paused()
+                    self.assertEqual(paused, 1)
+                    self.assertEqual(resumes, 0)
+
+        def run_recover_once(fail_idx=None):
+            helper = RecoveryJournalTest()
+            crashed, world = helper.crashed_run()
+            FakeLease.state = {}
+            try:
+                with patch.object(origin, "Lease", FakeLease):
+                    cm = self._fail_write_at(fail_idx) if fail_idx is not None else __import__("contextlib").nullcontext()
+                    with cm:
+                        try:
+                            helper.recover("cli", crashed, world)
+                        except OSError:
+                            pass
+                    resumed_on_first = world.calls.count(("resume", None))
+                    world.mode("pause", "POST")
+                    rc2, _ = helper.recover("cli", crashed, world)
+                    return resumed_on_first, rc2, world.paused, world.calls.count(("resume", None))
+            finally:
+                helper.doCleanups()
+
+        with patch.object(proof.time, "sleep"):
+            real_replace = Path.replace
+            helper = RecoveryJournalTest()
+            crashed, world = helper.crashed_run()
+            FakeLease.state = {}
+            writes = [0]
+
+            def count_recover(path_self, dest):
+                if dest.name == "state.json":
+                    writes[0] += 1
+                return real_replace(path_self, dest)
+
+            try:
+                with patch.object(origin, "Lease", FakeLease), patch.object(Path, "replace", count_recover):
+                    helper.recover("cli", crashed, world)
+            finally:
+                helper.doCleanups()
+
+            self.assertGreater(writes[0], 0)
+            for idx in range(writes[0]):
+                with self.subTest(phase="recover_then_operator_pause", journal_write=idx):
+                    resumed_on_first, rc2, paused, total_resumes = run_recover_once(idx)
+                    self.assertEqual(rc2, 0)
+                    self.assertLessEqual(total_resumes, 1)
+                    if resumed_on_first:
+                        self.assertEqual(paused, 1)
+
+    def test_single_failed_journal_write_still_cleans_discovered_job_after_lost_submit(self):
+        real_replace = Path.replace
+        failed_on_jobs = [False]
+
+        def fail_jobs_write(path_self, dest):
+            if (
+                not failed_on_jobs[0]
+                and dest.name == "state.json"
+                and json.loads(path_self.read_text()).get("jobs")
+            ):
+                failed_on_jobs[0] = True
+                raise OSError("disk full")
+            return real_replace(path_self, dest)
+
+        world = FakeWorld(deployment.load("staging"), crash_after_submit=True)
+        runner = RunTest()
+        try:
+            with patch.object(proof.time, "sleep"), patch.object(Path, "replace", fail_jobs_write):
+                receipt = runner.run_proof(world)
+            self.assertTrue(failed_on_jobs[0])
+            self.assertEqual(len(receipt["jobs"]), 1)
+            self.assertEqual([job["history_removed"] for job in world.jobs.values()], [1])
+            self.assertEqual(len(world.s3.objects), 0)
+            self.assertEqual(world.paused, 0)
+        finally:
+            runner.doCleanups()

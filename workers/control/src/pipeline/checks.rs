@@ -468,10 +468,6 @@ impl Lists {
             conflict: false,
             budget: MAX_RANGE_SCAN_BYTES,
         };
-        // This job fails without them.
-        if described.is_empty() && files.values().any(|file| !file.complete) {
-            return Ok(lists);
-        }
         let volumes = volumes.iter().map(|volume| (&volume.name, volume));
         let files: Vec<_> = files.iter().chain(volumes).collect();
         let mut names = Vec::new();

@@ -60,7 +60,11 @@ export class QueueCoordinator extends DurableObject {
 
   async alarm() {
     await record(this.env.DB, "tick", "");
-    return this.coordinator.alarm();
+    try {
+      return await this.coordinator.alarm();
+    } finally {
+      await record(this.env.DB, "tick_done", "");
+    }
   }
 
   async fetch(request) {
@@ -74,7 +78,8 @@ export class QueueCoordinator extends DurableObject {
 export class FixturePipeline extends WorkflowEntrypoint {
   async run(event, step) {
     if (event.payload.startsWith("job-second")) await step.waitForEvent("Hold the queue slot", { type: "finish" });
-    // The queue starts a job again when its result has another version than VERSION in runtime.rs.
+    if (event.payload === `job-${"failed".padEnd(22, "a")}`) return { output: null };
+    // Successful results need the current workflow version or the queue restarts the job.
     return { output: `default/${event.payload}`, version: 2 };
   }
 }

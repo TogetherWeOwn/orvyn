@@ -704,6 +704,36 @@ thread_local! {
 }
 
 impl Phase<'_> {
+    /// Whether a post that is damaged or lost is PAR2, so that the job can complete without it. Every
+    /// such decision is made here or by `RepairPlan::accounts_for`. Names are scrambled in ordinary
+    /// posts, so what arrived shows it as well as the name. `packets` is the staged post and the set
+    /// of its first packet, if it starts with one.
+    async fn is_parity(
+        &self,
+        artifact: &Artifact,
+        packets: Option<(&StagedArtifact, [u8; 16])>,
+    ) -> Result<bool> {
+        if parity_name(&artifact.name).is_some() {
+            return Ok(true);
+        }
+        let Some((staged, set)) = packets else {
+            return Ok(false);
+        };
+        self.only_packets(artifact, staged, set).await
+    }
+
+    async fn only_packets(
+        &self,
+        artifact: &Artifact,
+        staged: &StagedArtifact,
+        set: [u8; 16],
+    ) -> Result<bool> {
+        let gaps = artifact.loss().gaps;
+        nzb_par2::only_packets(&self.store, staged, set, &gaps, &self.cancel)
+            .await
+            .map_err(|err| error(err.to_string()))
+    }
+
     /// Keeps this phase's slots while it runs, and ends once the job is being cancelled.
     async fn watch(&self) {
         let interval =
@@ -1500,7 +1530,12 @@ impl Pipeline {
                     .db
                     .file_progress(&self.id, &progress, total, &journal, &counters)
                     .await;
-                if saved.is_err() {
+                if saved.is_err()
+                    && !matches!(
+                        context.db.has_checkpoint(&self.id, file_id, &journal).await,
+                        Ok(true)
+                    )
+                {
                     context.counters.restore(counters);
                 }
                 saved
@@ -1702,7 +1737,7 @@ impl Pipeline {
                     context.store.read_staged(staged.key(), staged.etag(), 0, artifact.bytes.min(64) as usize)
                         .await.map_err(storage_error)?
                 };
-                if let Some(key) = parity_key(&artifact.name, &prefix) {
+                if let Some(key) = parity_key(&artifact.name, nzb_par2::probe_set_id(&prefix)) {
                     if group.as_ref().is_some_and(|previous| *previous != key) {
                         return Ok(None);
                     }
@@ -1769,6 +1804,13 @@ impl Pipeline {
             let mut files = BTreeMap::new();
             let mut volumes = Vec::new();
             let mut unknown = 0usize;
+            let mut lost = BTreeMap::new();
+            let mut notes = Vec::new();
+            // The scopes of the PAR2 posts that no set accounts for. Those whose bytes are not proven
+            // are left out.
+            let mut unaccounted = BTreeMap::new();
+            let mut packets = BTreeMap::new();
+            let mut judged = BTreeSet::new();
             let mut retained = Vec::new();
             let mut checked = Vec::new();
             downloads = drop_copies(downloads);
@@ -1833,9 +1875,25 @@ impl Pipeline {
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
             let late = volumes::late_volumes(&mut downloads.iter().map(|file| file.name.as_str()));
+            let sets: BTreeSet<_> = probes
+                .iter()
+                .flatten()
+                .filter_map(|(_, prefix, _)| nzb_par2::probe_set_id(prefix))
+                .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if let Some((staged, prefix, _)) = probe {
-                    if let Some(key) = parity_key(&artifact.name, &prefix) {
+                    let mut set = nzb_par2::probe_set_id(&prefix);
+                    if let (None, Some(id)) = (set, nzb_par2::probe_damaged_set(&prefix)) {
+                        if sets.contains(&id)
+                            || context.only_packets(&artifact, &staged, id).await?
+                        {
+                            set = Some(id);
+                        }
+                    }
+                    if let Some(key) = parity_key(&artifact.name, set) {
+                        if let Some(id) = set {
+                            packets.insert(staged.key().to_owned(), id);
+                        }
                         let sets = context.framed_sets(&staged).await?;
                         volumes.push((staged, artifact, Placed::new(key, sets)));
                         continue;
@@ -1859,6 +1917,35 @@ impl Pipeline {
                 // Also when one of them is incomplete: what it lost can be the only difference.
                 if files.insert(artifact.name.clone(), artifact).is_some() {
                     return Err(error("output filenames collide"));
+                }
+            }
+            // An empty staging object cannot identify a file. Only an exact, unique NZB
+            // name and byte count can nominate a wholly missing member for reconstruction.
+            if files.values().any(|f| !f.complete && f.bytes == 0) {
+                let (index, _) = context.index().await?;
+                let mut posted = BTreeMap::new();
+                for entry in index.files() {
+                    if let Some(name) = subject_filename(&entry.subject) {
+                        posted.entry(name.to_ascii_lowercase())
+                            .and_modify(|candidate| *candidate = None)
+                            .or_insert(Some((name, entry.total_bytes())));
+                    }
+                }
+                let missing = |file: &&Artifact| {
+                    !file.complete && file.bytes == 0 && file.loss().checksums.is_empty()
+                };
+                for file in files.values().filter(missing).cloned().collect::<Vec<_>>() {
+                    if context.is_parity(&file, None).await? {
+                        unaccounted.insert(file.scope, true);
+                        continue;
+                    }
+                    let lower = file.name.to_ascii_lowercase();
+                    if let Some(&Some((exact, size))) = posted.get(&lower) {
+                        if exact == file.name && size != 0 {
+                            files.remove(&file.name);
+                            lost.insert(lower, (file.name, size, 0usize));
+                        }
+                    }
                 }
             }
             let (groups, proven) = parity_sets::place(context, &mut volumes).await?;
@@ -1982,6 +2069,17 @@ impl Pipeline {
                     )
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
+                if !lost.is_empty() {
+                    for member in set.files() {
+                        let Ok(name) = std::str::from_utf8(&member.name) else { continue };
+                        if let Some((posted, size, count)) = lost.get_mut(&name.to_ascii_lowercase()) {
+                            *count += 1;
+                            if posted != name || *size != member.length {
+                                return failed::unrepairable("download has missing or damaged files without usable recovery data", policy.retain_failed_output).map(|repair_failure| Verified::Unrepairable { repair_failure });
+                            }
+                        }
+                    }
+                }
                 sizes.extend(
                     set.files()
                         .iter()
@@ -1996,6 +2094,11 @@ impl Pipeline {
                         // Another try can read it. Without it, nothing shows what the volume is.
                         None => return Err(error("a PAR2 volume could not be read")),
                     };
+                    // Another set says nothing about a volume that starts with a packet of its own set.
+                    let own = packets.get(staged.key()).is_none_or(|id| *id == set.id());
+                    if own || held.contains(staged.key()) {
+                        judged.insert(staged.key().to_owned());
+                    }
                     let download::Loss {
                         gaps, checksums, ..
                     } = artifact.loss();
@@ -2004,13 +2107,12 @@ impl Pipeline {
                     }
                     if gaps.is_empty() {
                         accounted.insert(staged.key().to_owned());
-                    } else if let [crc32] = checksums[..] {
+                    } else if checksums.len() <= 1 {
                         unproven.push(Damaged {
                             volume,
                             gaps,
-                            exponent: recovery_volume(&artifact.name)
-                                .map_or(0, |slices| slices.start),
-                            crc32,
+                            exponent: recovery_volume(&artifact.name).map(|slices| slices.start),
+                            crc32: checksums.first().copied(),
                         });
                     }
                 }
@@ -2177,7 +2279,12 @@ impl Pipeline {
                         .await
                         .map_err(|err| error(err.to_string()))?;
                     for (volume, _) in unproven.iter().zip(proven).filter(|(_, proven)| *proven) {
-                        accounted.insert(members[volume.volume].0.key().to_owned());
+                        let (staged, artifact, _) = members[volume.volume];
+                        if volume.crc32.is_some() {
+                            accounted.insert(staged.key().to_owned());
+                        } else {
+                            unaccounted.insert(artifact.scope.clone(), true);
+                        }
                     }
                 }
                 if files.keys().any(|name| ListKind::of(name).is_some())
@@ -2200,12 +2307,33 @@ impl Pipeline {
                 }));
                 group += 1;
             }
-            // What no set accounts for as a volume is another file.
-            let mut unread = false;
-            for (staged, artifact, placed) in volumes {
-                let settled = artifact.loss().gaps.is_empty() && placed.only_of(&settled);
-                if !settled && !accounted.contains(staged.key()) {
-                    unread |= !held.contains(staged.key());
+            // A set that was not needed accounts for a volume that holds nothing else.
+            for (staged, artifact, placed) in &volumes {
+                if artifact.loss().gaps.is_empty() && placed.only_of(&settled) {
+                    accounted.insert(staged.key().to_owned());
+                }
+            }
+            let mut unread = !unaccounted.is_empty();
+            for (staged, artifact, _) in volumes {
+                if !accounted.contains(staged.key()) {
+                    let holds = held.contains(staged.key());
+                    let first = packets.get(staged.key()).map(|&set| (&staged, set));
+                    if context.is_parity(&artifact, first).await? {
+                        // Its name alone can be wrong. A damaged post is left out only if a packet
+                        // shows that it is PAR2, or if nothing that arrived shows what it is.
+                        let known = holds || packets.contains_key(staged.key());
+                        let loss = artifact.loss();
+                        let headless = loss.gaps.first().is_some_and(|gap| gap.0 == 0);
+                        let left_out = if artifact.complete {
+                            known && !artifact.checked
+                        } else if judged.contains(staged.key()) {
+                            headless && !holds && loss.checksums.is_empty()
+                        } else {
+                            headless || known
+                        };
+                        *unaccounted.entry(artifact.scope.clone()).or_default() |= left_out;
+                    }
+                    unread |= !holds;
                     sizes.insert(artifact.bytes);
                     strays.insert(artifact.scope.clone());
                     replaced.push(artifact);
@@ -2230,6 +2358,36 @@ impl Pipeline {
             if deferred {
                 return Ok(Verified::NeedRecovery { blocks: 0, checked });
             }
+            for (name, size, count) in lost.into_values() {
+                if count != 1
+                    || !files
+                        .get(&name)
+                        .is_some_and(|f| f.scope == scope && f.complete && f.bytes == size)
+                {
+                    return failed::unrepairable(
+                        "download has missing or damaged files without usable recovery data",
+                        policy.retain_failed_output,
+                    )
+                    .map(|repair_failure| Verified::Unrepairable { repair_failure });
+                }
+                notes.push(format!(
+                    "{name} was rebuilt from PAR2. No part of the original arrived."
+                ));
+            }
+            // A checksum list can name a post that is left out, so this comes before the lists.
+            files.retain(|_, file| {
+                let Some(&left_out) = unaccounted.get(&file.scope) else {
+                    return true;
+                };
+                let posts = origins.values();
+                let left_out = left_out
+                    && !covered.contains(&file.name)
+                    && posts.filter(|post| post.name.eq_ignore_ascii_case(&file.name)).count() == 1;
+                if left_out || file.complete {
+                    notes.push(format!("{} could not be checked.", file.name));
+                }
+                !left_out
+            });
             // A list can prove a download that PAR2 takes for a damaged copy of another file.
             let mut lists =
                 checks::Lists::read(context, &files, &retained, &origins, &described).await?;
@@ -2263,17 +2421,19 @@ impl Pipeline {
             let all_there = arrivals
                 .account(context, &origins, &skipped, &mut covered, &mut files)
                 .await?;
-            let listed = std::mem::take(&mut lists.proven);
+            let mut listed = std::mem::take(&mut lists.proven);
+            // A set that is not used proves a file by its whole checksum, like a list.
+            let whole = files.iter().filter(|(_, file)| arrivals.is_proven(file));
+            listed.extend(whole.map(|(name, _)| name.clone()));
             let proven = |name: &str| covered.contains(name) || listed.contains(name);
-            // A volume that no set accounts for may describe the files that no set covers. Its name
-            // proves nothing, because two sets can share a base name. A file with the size of a
-            // described file can be a damaged copy of it. Only the checksums of its articles show that
-            // it is what was posted.
+            // The checksums of its articles show that a file is what was posted. Without them, a file
+            // that no set covers can be damaged. A file with the size of a described file can be a
+            // damaged copy of it. A volume that no set accounts for may describe any file, because two
+            // sets can share a base name.
             let doubtful = |name: &str, file: &Artifact| {
-                !proven(name)
-                    && !arrivals.is_proven(file)
-                    && (unread && !strays.contains(&file.scope)
-                        || !file.checked && sizes.contains(&file.bytes))
+                !file.checked
+                    && !proven(name)
+                    && (unread && !strays.contains(&file.scope) || sizes.contains(&file.bytes))
             };
             // What lent its blocks is not unpacked, so no archive checksum vouches for it. An archive
             // can have damage that unpacking does not find.
@@ -2295,6 +2455,12 @@ impl Pipeline {
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
             lists.settle(context, &files, &dropped, &described).await?;
+            if !notes.is_empty() {
+                context
+                    .db
+                    .recovery_note(context.id, context.job.attempt, &notes.join(" "))
+                    .await?;
+            }
             for (name, file) in &mut files {
                 file.unproven = doubtful(name, file);
             }
@@ -4297,9 +4463,8 @@ fn is_named(
 /// packet.
 const HEADLESS: char = '~';
 
-fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {
-    nzb_par2::probe_set_id(prefix)
-        .map(|id| hex_bytes(&id))
+fn parity_key(name: &str, set: Option<[u8; 16]>) -> Option<String> {
+    set.map(|id| hex_bytes(&id))
         .or_else(|| parity_name(name).map(|base| format!("{HEADLESS}{base}")))
 }
 

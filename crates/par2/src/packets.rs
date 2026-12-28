@@ -9,12 +9,12 @@ use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, M
 use crate::{Digest, Error, Result, Window, MAX_BLOCKS, MAX_FILES};
 
 pub(crate) const MAGIC: &[u8; 8] = b"PAR2\0PKT";
-const MAIN: &[u8; 16] = b"PAR 2.0\0Main\0\0\0\0";
-const FILE_DESC: &[u8; 16] = b"PAR 2.0\0FileDesc";
+pub(crate) const MAIN: &[u8; 16] = b"PAR 2.0\0Main\0\0\0\0";
+pub(crate) const FILE_DESC: &[u8; 16] = b"PAR 2.0\0FileDesc";
 const IFSC: &[u8; 16] = b"PAR 2.0\0IFSC\0\0\0\0";
 const CREATOR: &[u8; 16] = b"PAR 2.0\0Creator\0";
 pub(crate) const RECOVERY: &[u8; 16] = b"PAR 2.0\0RecvSlic";
-const HEADER: usize = 64;
+pub(crate) const HEADER: usize = 64;
 const MAX_NAME: usize = 4096;
 const MAX_CREATOR: usize = 4096;
 
@@ -166,13 +166,23 @@ fn gap(parts: &mut Vec<Part>, covered: u64, end: u64) {
     }
 }
 
+/// Which packet comes after which in the volumes of a set, without the slices.
+pub(crate) struct Order {
+    /// The pairs of neighbours, in order.
+    pub(crate) pairs: Vec<(Digest, Digest)>,
+    /// The packets of which a volume shows the next one, and those of which it shows the one before.
+    /// The other pairs follow from how programs repeat packets.
+    pub(crate) followed: BTreeSet<Digest>,
+    pub(crate) preceded: BTreeSet<Digest>,
+}
+
 /// Which packet comes after which in the intact parts of the volumes, without the slices.
 ///
 /// Programs repeat these packets in the same order, so the first one also comes after the last one.
 /// The last one of a volume can be a packet that is not repeated, so the first one also comes after
 /// the one before that. If no volume shows its start or its end, the first or the last packet that
 /// is left of each volume stands for it.
-fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
+fn order(layouts: &[Vec<Part>]) -> Order {
     let mut pairs = Vec::new();
     for parts in layouts.iter().filter(|parts| !parts.is_empty()) {
         let mut last = Some(EDGE);
@@ -199,6 +209,8 @@ fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
             packets.next()
         }
     };
+    let followed = pairs.iter().map(|pair| pair.0).collect();
+    let preceded = pairs.iter().map(|pair| pair.1).collect();
     if pairs.iter().all(|pair| pair.0 != EDGE) {
         pairs.extend(
             layouts
@@ -227,7 +239,11 @@ fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
     }
     pairs.sort_unstable();
     pairs.dedup();
-    pairs
+    Order {
+        pairs,
+        followed,
+        preceded,
+    }
 }
 
 fn before(pairs: &[(Digest, Digest)], packet: Digest) -> Vec<Digest> {
@@ -245,18 +261,6 @@ fn after(
     pairs[pairs.partition_point(|pair| pair.0 < packet)..]
         .iter()
         .take_while(move |pair| pair.0 == packet)
-}
-
-/// The sets that a volume has packets of, by following its packets from its start to its end.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct VolumeSets {
-    /// The set of the first intact Main packet.
-    pub main: Option<Digest>,
-    /// The sets with an intact Main or file description packet.
-    pub shown: BTreeSet<Digest>,
-    /// The sets that any packet header names. No checksum proves them, so they only tell which known
-    /// sets the volume can have packets of, such as a recovery slice.
-    pub named: BTreeSet<Digest>,
 }
 
 #[derive(Default)]
@@ -370,69 +374,6 @@ impl<'a> RecoverySet<'a> {
         result
     }
 
-    /// The sets of a volume whose packet lengths lead from its first byte exactly to its last, or
-    /// `None` for any other volume.
-    ///
-    /// Only these packets are proven to be of the volume. A recovery slice can be a copy of a file
-    /// that holds PAR2 packets, and what is left of a damaged one can be the same bytes as a damaged
-    /// volume of the set in that file.
-    pub async fn framed_sets(
-        store: &impl RangeStore,
-        volume: &StagedArtifact,
-        cancel: &CancellationToken,
-    ) -> Result<Option<VolumeSets>> {
-        let size = volume.bytes();
-        let mut reader = Window::new(store, volume);
-        let mut sets = VolumeSets::default();
-        let mut position = 0;
-        while position < size {
-            if size - position < HEADER as u64 {
-                return Ok(None);
-            }
-            let mut header = [0; HEADER];
-            reader.fill(position, &mut header).await?;
-            let length = u64_at(&header, 8);
-            let end = position.checked_add(length).filter(|&end| end <= size);
-            let (Some(end), true) = (
-                end,
-                header.starts_with(MAGIC)
-                    && length >= HEADER as u64
-                    && length.is_multiple_of(4)
-                    && sets.named.len() < MAX_FILES,
-            ) else {
-                return Ok(None);
-            };
-            let id = array_at(&header, 32);
-            sets.named.insert(id);
-            let packet_type: &[u8; 16] = &array_at(&header, 48);
-            let main = packet_type == MAIN && sets.main.is_none();
-            if main || [MAIN, FILE_DESC].contains(&packet_type) && !sets.shown.contains(&id) {
-                let mut checksum = Md5::new();
-                let mut offset = position + 32;
-                while offset < end {
-                    if cancel.is_cancelled() {
-                        return Err(StorageError::Cancelled.into());
-                    }
-                    let count = (end - offset).min(MAX_RANGE_BYTES as u64) as usize;
-                    let bytes = reader.at(offset, count).await?;
-                    checksum.update(bytes);
-                    offset += bytes.len() as u64;
-                }
-                if checksum.finalize()[..] == header[16..32] {
-                    sets.shown.insert(id);
-                    if main {
-                        sets.main = Some(id);
-                    }
-                }
-            }
-            position = end;
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled.into());
-            }
-        }
-        Ok(Some(sets))
-    }
-
     /// The files that the intact packets of a set describe, also when the set has no Main packet.
     pub async fn described(
         store: &impl RangeStore,
@@ -501,7 +442,7 @@ impl<'a> RecoverySet<'a> {
     }
 
     /// Which packet comes after which, without the slices, in order.
-    pub(crate) fn order(&self) -> Vec<(Digest, Digest)> {
+    pub(crate) fn order(&self) -> Order {
         order(&self.layouts)
     }
 
@@ -773,7 +714,7 @@ impl Index {
     }
 }
 
-async fn find_packet(
+pub(crate) async fn find_packet(
     reader: &mut Window<'_, impl RangeStore>,
     mut position: u64,
     cancel: &CancellationToken,
@@ -814,13 +755,13 @@ fn trim_padding(bytes: &[u8]) -> &[u8] {
     &bytes[..length]
 }
 
-fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+pub(crate) fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
     let mut array = [0; N];
     array.copy_from_slice(&bytes[offset..offset + N]);
     array
 }
 
-fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+pub(crate) fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(array_at(bytes, offset))
 }
 

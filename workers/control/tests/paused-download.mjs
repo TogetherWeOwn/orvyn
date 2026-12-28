@@ -109,7 +109,7 @@ class Bench {
     this.events.push(event);
     if (event.when === "engine") this.note(`the queue calls ${event.call}`);
     const hold = this.holds.find((one) => one.call && !one.used && one.call(event));
-    return Response.json(await hold?.enter() ?? {});
+    return Response.json({ earlier: this.earlier, ...await hold?.enter() });
   }
 
   /** Stops the first article or call that fits until the test releases it. */
@@ -306,6 +306,15 @@ const cases = {
 
   async "pause in a step"(bench) {
     const first = await parked(bench), from = Date.now();
+    await bench.user("resume", first);
+    await finished(bench, first, from);
+  },
+  async "a new version takes over a paused job"(bench) {
+    bench.earlier = true;
+    const first = await parked(bench);
+    bench.earlier = false;
+    await bench.start();
+    const from = Date.now();
     await bench.user("resume", first);
     await finished(bench, first, from);
   },
