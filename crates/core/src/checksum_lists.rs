@@ -47,20 +47,22 @@ impl ListKind {
 
     /// Reads `name checksum`. An MD5 list can also have `checksum *name` or `MD5 (name) = checksum`.
     fn line(self, line: &str) -> Option<(&str, Checksum)> {
-        let line = line.trim();
+        let line = line.trim_start();
         if line.starts_with(';') {
             return None;
         }
         if let Some((checksum, name)) = line.split_once(char::is_whitespace) {
             if let (Self::Md5, Some(checksum)) = (self, self.checksum(checksum)) {
                 // GNU md5sum puts one mode marker after the separator, before the filename.
+                // Only the record terminator can follow the filename.
+                let name = name.strip_suffix('\r').unwrap_or(name);
                 let name = name
                     .strip_prefix([' ', '*'])
                     .unwrap_or_else(|| name.trim_start());
                 return Some((name, checksum));
             }
         }
-        let (name, checksum) = line.rsplit_once(char::is_whitespace)?;
+        let (name, checksum) = line.trim_end().rsplit_once(char::is_whitespace)?;
         let (name, checksum) = (name.trim_end(), self.checksum(checksum)?);
         let tagged = name
             .strip_prefix("MD5 (")
@@ -266,6 +268,24 @@ mod tests {
                 claims(&["*film.bin", "film.bin"], &[(ListKind::Md5, both)]),
                 Ok(vec![(vec![0], vec![md5(A)]), (vec![1], vec![md5(B)])])
             );
+        }
+    }
+
+    #[test]
+    fn md5sum_preserves_filename_whitespace_through_record_end() {
+        for marker in [' ', '*'] {
+            for name in ["film.bin ", "film.bin  ", "film.bin\t", " film.bin "] {
+                let first = format!("{A} {marker}{name}");
+                assert_eq!(
+                    claims(&[name], &[(ListKind::Md5, first.clone())]),
+                    Ok(vec![(vec![0], vec![md5(A)])])
+                );
+                let both = format!("{first}\r\n{B} {marker}film.bin\n");
+                assert_eq!(
+                    claims(&[name, "film.bin"], &[(ListKind::Md5, both)]),
+                    Ok(vec![(vec![0], vec![md5(A)]), (vec![1], vec![md5(B)])])
+                );
+            }
         }
     }
 
