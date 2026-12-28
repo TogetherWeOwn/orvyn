@@ -6303,6 +6303,36 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
     await check(`wrong set ID first, all files present, ${label} index`, posted.map((_, number) => `misnamed-${number}`),
       label === "old" ? posted : posted.slice(0, 3));
   }
+  // Two files can have the same length and the same first 16 KiB. One of them does not show that the other arrived.
+  const plain = Buffer.alloc(20_000, 7);
+  const twin = (at) => { const copy = Buffer.from(plain); copy[at] = 8; return ["y.bin", copy]; };
+  for (const [place, at] of [["first byte", 0], ["byte 16384", 16_384], ["last byte", plain.length - 1]]) {
+    const [x, y] = [["x.bin", plain], twin(at)];
+    const index = par2Index([x], 32_768);
+    const renamed = ["renamed.bin", y[1]];
+    for (const header of ["own", "other"]) {
+      const volume = (recovery) => {
+        const body = Buffer.concat([par2Index([y], 32_768), ...(recovery ? [par2Index([y], 32_768, true)] : [])]);
+        if (header === "other") index.copy(body, 32, 32, 48);
+        return ["y.par2", body];
+      };
+      const led = volume(true);
+      const kept = header === "other" ? [led] : [];
+      const lookalikes = {
+        "missing": [[x, ["x.par2", index], led], [x, y, ...kept]],
+        "missing, volume first": [[led, x, ["x.par2", index]], [x, y, ...kept]],
+        "missing, no recovery": [[x, ["x.par2", index], volume(false)], "fails"],
+        "missing, no Main packet": [[x, ["x.par2", index], ["y.par2", withoutMain(volume(false)[1])]], "fails"],
+        "present": [[x, y, ["x.par2", index], led], [x, y, ...kept]],
+        "present, renamed": [[x, renamed, ["x.par2", index], led], [x, y, ...kept]],
+        "present, renamed, volume first": [[led, x, renamed, ["x.par2", index]], [x, y, ...kept]],
+      };
+      for (const [label, [posted, expected]] of Object.entries(lookalikes)) {
+        posted.forEach((file, number) => parts.set(`<twin-${number}>`, file));
+        await check(`twin ${label}, ${place}, ${header} header`, posted.map((_, number) => `twin-${number}`), expected);
+      }
+    }
+  }
   // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
   for (const [holds, recovery] of [["an index", false], ["an index and recovery", true]]) {
     const members = [inner, ["inner.par2", par2Index([inner], 64, recovery)]];
