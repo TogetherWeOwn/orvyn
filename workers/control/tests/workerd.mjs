@@ -6292,8 +6292,17 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
     const whole = [...posted, ...(label.endsWith("file missing") ? [extra] : []), volume];
     await check(`further set, ${label}`, articles, whole);
   }
-  // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
   const inner = ["inner.txt", Buffer.from("a file inside the container")];
+  // The base uses only the set of the first volume here. The other index may not fail the job.
+  for (const [label, index] of [["old", par2Index([["a.bin", inner[1]]])], ["current", own]]) {
+    const both = par2Index([["a.bin", sharedBytes], extra]);
+    const volume = ["movie.par2", Buffer.concat([both, both])];
+    index.copy(volume[1], 32, 32, 48);
+    const posted = [volume, ["a.bin", sharedBytes], extra, ["a.par2", index]];
+    posted.forEach((file, number) => parts.set(`<misnamed-${number}>`, file));
+    await check(`wrong set ID first, all files present, ${label} index`, posted.map((_, number) => `misnamed-${number}`), posted);
+  }
+  // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
   for (const [holds, recovery] of [["an index", false], ["an index and recovery", true]]) {
     const members = [inner, ["inner.par2", par2Index([inner], 64, recovery)]];
     for (const [name, unpacked] of [["disc.bin", false], ["disc.zip", true]]) {
