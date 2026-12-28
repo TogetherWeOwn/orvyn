@@ -189,8 +189,11 @@ export async function assertCleanupRetry(target, controlDir) {
       await resetQuota();
       await insert(name, "queued", bytes);
       await refuseAbort(name);
+      // Have the next byte waiting when the first refused abort frees the slot.
+      if (name === "limit") await insert("immediate", "queued", 1);
       await post("/wake");
       await until(`deferred cleanup of ${name}`, async () => await abortSettled(name, 1) && (await row(name)).running === 0);
+      if (name === "limit") await held("immediate");
       await during?.(name);
       const beforeRetry = (await aborts(name)).length;
       await until(`repeated refused abort of ${name}`, () => abortSettled(name, beforeRetry + 1));
