@@ -16,9 +16,9 @@ cloudflare() {
 check="Check the migrations against the live release"
 newest=
 for sha in $(git rev-list --first-parent --max-count=300 HEAD); do
-  # An earlier success counts: a later run for the same commit can fail and leave it live.
+  # An earlier success counts: a later run for the same commit can fail and leave it live. A skipped commit does not.
   live=$(gh api "$api/commits/$sha/statuses?per_page=100" --paginate |
-    jq -rs 'any(.[][]; .context == "deploy / production" and .state == "success")')
+    jq -rs 'any(.[][]; .context == "deploy / production" and .state == "success" and (.description // "" | startswith("Superseded") | not))')
   case $live in
     true) echo "$sha"; newest=$sha; break ;;
     false) ;;
@@ -65,50 +65,11 @@ after_newest() {
 }
 # The same deploy ships the code of this commit.
 after_newest HEAD
-# A rollback by hand leaves no record on GitHub, so ask Cloudflare which versions serve. A deploy uploads its version while
-# it runs, so the upload time names the run and its commit, however that run ended.
+# A rollback by hand leaves no record on GitHub, so ask Cloudflare which versions serve. The deploy marks each version it
+# uploads with its commit (`--tag`), and the mark stays with the version.
 details() {
   cloudflare "$1/versions/$2" | jq -er '.result
-    | "\(.number | numbers) \(.resources.script.etag | strings) \(.metadata.created_on | sub("[.][0-9]+Z$"; "Z") | fromdate | todate) \(.annotations["workers/triggered_by"] // "unknown")"'
-}
-# Prints the commit of each deploy that was going on at one of the given times, or nothing when one of these times has no
-# deploy: what was uploaded then is unknown, whatever the others say. A run can start again for 30 days after it
-# was created, and does nothing between two attempts. GitHub lists at most 1000 runs for one question, so ask for a week
-# at a time.
-deployed_at() {
-  if (($# == 0)); then return; fi
-  local from to end runs= found sha id attempts made attempt going
-  from=$(jq -nr '$ARGS.positional | min | fromdate - 32 * 86400 | todate' --args "$@")
-  end=$(jq -nr '$ARGS.positional | max' --args "$@")
-  while [[ $from < $end ]]; do
-    to=$(jq -nr --arg from "$from" --arg end "$end" '[($from | fromdate + 7 * 86400 | todate), $end] | min')
-    runs+=$(gh api "$api/actions/workflows/deploy-production.yml/runs?branch=main&created=$from..$to&per_page=100" --paginate |
-      jq -cs 'if any(.[]; .total_count | type != "number") or (map(.workflow_runs | length) | add) != .[0].total_count
-        then error("GitHub did not list every deploy run") else .[].workflow_runs[] end')$'\n'
-    from=$to
-  done
-  # A run that waits since it was created has done nothing.
-  found=$(jq -rs '[.[] | select(.status == "completed" or .updated_at != .created_at)] as $runs
-    | [$ARGS.positional[] as $made | $runs[]
-      | select(.created_at <= $made and (.status != "completed" or .updated_at >= $made))
-      | if [.head_sha, .id, .run_attempt | type] == ["string", "number", "number"]
-        then "\(.head_sha) \(.id) \(.run_attempt) \($made)" else error("unreadable run") end] | unique[]' --args "$@" <<<"$runs")
-  while read -r sha id attempts made; do
-    if [[ -z $sha ]]; then continue; fi
-    for ((attempt = 1; attempt <= attempts; attempt++)); do
-      going=true
-      if ((attempts > 1)); then
-        going=$(gh api "$api/actions/runs/$id/attempts/$attempt" | jq -r --arg made "$made" '
-          if [.status, .run_started_at, .updated_at] | all(type == "string")
-          then .run_started_at <= $made and (.status != "completed" or .updated_at >= $made) else error("unreadable attempt") end')
-      fi
-      if [[ $going == true ]]; then
-        echo "$made $sha"
-        break
-      fi
-    done
-  done <<<"$found" | sort -u | jq -Rrs '[splits("\n") | select(. != "") | split(" ")]
-    | if (map(.[0]) | unique) == ($ARGS.positional | unique) then map(.[1]) | unique[] else empty end' --args "$@"
+    | "\(.number | numbers) \(.resources.script.etag | strings) \(.annotations["workers/triggered_by"] // "unknown") \(.annotations["workers/tag"] // "" | if test("^[0-9a-f]{40}$") then . else "none" end)"'
 }
 for name in "$@"; do
   worker=${name%%:*}
@@ -116,26 +77,26 @@ for name in "$@"; do
     jq -er '.result.deployments[0].versions[] | select(.percentage > 0) | .version_id')
   for version in $versions; do
     serving=$(details "$worker" "$version")
-    read -r number code made by <<<"$serving"
-    uploads=("$made")
-    if [[ $by != upload && $by != version_upload ]]; then
-      # A changed secret makes a new version of code that was uploaded before. The etag tells which code, but not which
-      # container came with it, so each upload of that code counts. Cloudflare can serve only the last 100 versions.
+    read -r number code by mark <<<"$serving"
+    marks=("$mark")
+    if [[ $mark == none && $by != upload && $by != version_upload ]]; then
+      # A changed secret makes a new version of code that was uploaded before, without its mark. The etag tells which code,
+      # but not which container came with it, so each upload of that code counts. Cloudflare can serve only the last 100.
       older=$(cloudflare "$worker/versions?per_page=100" | jq -r --argjson number "$number" '.result.items[]
         | select(.number < $number and (.annotations["workers/triggered_by"] | . == "upload" or . == "version_upload")) | .id')
-      uploads=()
+      marks=()
       for id in $older; do
         upload=$(details "$worker" "$id")
-        read -r _ same made _ <<<"$upload"
-        if [[ $same == "$code" ]]; then uploads+=("$made"); fi
+        read -r _ same _ mark <<<"$upload"
+        if [[ $same == "$code" ]]; then marks+=("$mark"); fi
       done
+      if ((${#marks[@]} == 0)); then marks=(none); fi
     fi
-    releases=$(deployed_at "${uploads[@]}")
-    if [[ -z $releases ]]; then
-      echo "::error::No deploy uploaded the code that $worker serves, or not every upload of it has a known deploy. Roll it back to a version from a deploy, then start again." >&2
-      exit 1
-    fi
-    for sha in $releases; do
+    for sha in $(printf '%s\n' "${marks[@]}" | sort -u); do
+      if [[ $sha == none ]] || ! git merge-base --is-ancestor "$sha" HEAD; then
+        echo "::error::$worker serves code that is not marked with a commit of main. Roll it back to a version from a deploy, then start again." >&2
+        exit 1
+      fi
       # The migration check also reads the code of this commit, which covers a Worker with the same source.
       if [[ $name == *:* ]] && git diff --quiet "$sha" HEAD -- "${name#*:}"; then continue; fi
       if [[ $sha == "$newest" ]]; then continue; fi
