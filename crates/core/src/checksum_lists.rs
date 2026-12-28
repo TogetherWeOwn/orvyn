@@ -53,8 +53,11 @@ impl ListKind {
         }
         if let Some((checksum, name)) = line.split_once(char::is_whitespace) {
             if let (Self::Md5, Some(checksum)) = (self, self.checksum(checksum)) {
-                let name = name.trim_start();
-                return Some((name.strip_prefix('*').unwrap_or(name), checksum));
+                // GNU md5sum puts one mode marker after the separator, before the filename.
+                let name = name
+                    .strip_prefix([' ', '*'])
+                    .unwrap_or_else(|| name.trim_start());
+                return Some((name, checksum));
             }
         }
         let (name, checksum) = line.rsplit_once(char::is_whitespace)?;
@@ -248,6 +251,22 @@ mod tests {
             assert_eq!(ListKind::Sfv.line(line), None, "{line}");
         }
         assert_eq!(ListKind::Md5.line("film.mkv 0badcafe"), None);
+    }
+
+    #[test]
+    fn md5sum_mode_marker_is_separate_from_a_literal_star() {
+        for marker in [' ', '*'] {
+            let starred = format!("{A} {marker}*film.bin");
+            let both = format!("{starred}\n{B} {marker}film.bin");
+            assert_eq!(
+                claims(&["*film.bin"], &[(ListKind::Md5, starred)]),
+                Ok(vec![(vec![0], vec![md5(A)])])
+            );
+            assert_eq!(
+                claims(&["*film.bin", "film.bin"], &[(ListKind::Md5, both)]),
+                Ok(vec![(vec![0], vec![md5(A)]), (vec![1], vec![md5(B)])])
+            );
+        }
     }
 
     #[test]
