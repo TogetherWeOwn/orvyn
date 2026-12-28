@@ -13,7 +13,7 @@ from deployment import register_secret, secret
 
 API = "https://api.cloudflare.com/client/v4"
 USER_AGENT = "prodproof/1"
-R2_WRITE = "2efd5506f9c8494dacb1fa10a3e7d5b6"
+R2_READ = "6a018a9f2fc74eb6b293b0c548f38b39"
 
 
 class HttpError(RuntimeError):
@@ -139,9 +139,17 @@ class Cloudflare:
             raise RuntimeError("Cloudflare GraphQL query failed")
         return payload["data"]
 
+    def delete_object(self, bucket, key):
+        try:
+            self.call(f"/r2/buckets/{bucket}/objects/{_quote(key)}", "DELETE")
+        except HttpError as error:
+            if error.status != 404:
+                raise
+
     @contextmanager
-    def r2_grant(self, buckets, label, hours=2):
-        expires = (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def r2_grant(self, buckets, label, seconds):
+        """Read-only S3 access. R2 tokens cover whole buckets, so nothing that writes may use one."""
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
         label = label[:120]
         try:
             token = self.call("/tokens", "POST", {
@@ -149,7 +157,7 @@ class Cloudflare:
                 "expires_on": expires,
                 "policies": [{
                     "effect": "allow",
-                    "permission_groups": [{"id": R2_WRITE}],
+                    "permission_groups": [{"id": R2_READ}],
                     "resources": {f"com.cloudflare.edge.r2.bucket.{self.account}_default_{bucket}": "*"
                                   for bucket in buckets},
                 }],
@@ -160,10 +168,12 @@ class Cloudflare:
         try:
             s3 = S3(f"https://{self.account}.r2.cloudflarestorage.com", token["id"],
                     register_secret(hashlib.sha256(register_secret(token["value"]).encode()).hexdigest()))
-            # A new token takes a few seconds to reach R2; wait until it authenticates.
+            # A new token takes a few seconds to reach R2; wait until it allows every listing the audit needs.
             for attempt in range(30):
                 try:
-                    s3.list(buckets[0], "_prodproof-probe/")
+                    for bucket in buckets:
+                        s3.list(bucket, "_prodproof-probe/")
+                        s3.uploads(bucket, "_prodproof-probe/")
                     break
                 except HttpError as error:
                     if error.status not in (401, 403) or attempt == 29:
@@ -269,9 +279,3 @@ class S3:
                 digest.update(chunk)
                 size += len(chunk)
         return size, digest.hexdigest()
-
-    def put(self, bucket, key, body):
-        self._send("PUT", self._url(bucket, key), body, retry=True)
-
-    def delete(self, bucket, key):
-        self._send("DELETE", self._url(bucket, key))

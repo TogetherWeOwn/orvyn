@@ -11,7 +11,7 @@ use crate::{
     api::{self, Grab},
     config::{self, WebhookEvent},
     db::{Db, Job, JobFilters, QueueSort, Upload, QUEUE_ORDER},
-    error, integrations, media_duplicates,
+    error, hold, integrations, media_duplicates,
     meter::{route_io, Binding},
     notifications::{
         events::{self, Guard},
@@ -1237,6 +1237,10 @@ impl QueueCoordinator {
                 WorkflowSyncFailure::Sync
             }
         })?;
+        // The run waits between two steps. The engine cannot pause it in a step without failing the
+        // job, so the queue lets it come to such a wait by itself. An older version paused the engine.
+        let held = matches!(status.status.as_str(), "running" | "queued" | "waiting")
+            && hold::is_held(db, &job.id).await?;
         match status.status.as_str() {
             "complete" | "errored" | "terminated" => {
                 let download_bytes = status
@@ -1338,27 +1342,40 @@ impl QueueCoordinator {
                         .await?;
                 }
             }
-            "paused" if job.state == "paused" => {
+            stopped if (held || stopped == "paused") && job.state == "paused" => {
                 db.sql(
-                    "UPDATE jobs SET running = 0 WHERE id = ? AND state = 'paused'",
-                    &[job.id.as_str().into()],
+                    &format!(
+                        "UPDATE jobs SET running = 0
+                         WHERE id = ?1 AND state = 'paused' AND (NOT ?2 OR {})",
+                        hold::held()
+                    ),
+                    &[job.id.as_str().into(), u8::from(held).into()],
                 )?
                 .run()
                 .await?;
             }
-            "paused" if job.state == "active" && yield_slot.is_some() => {
+            stopped
+                if (held || stopped == "paused")
+                    && job.state == "active"
+                    && yield_slot.is_some() =>
+            {
                 let (eligible, blocked) = yield_slot.expect("manual pause");
                 db.sql(
-                    "UPDATE jobs SET state = 'queued', running = 0, download_rate = 0
+                    &format!(
+                        "UPDATE jobs SET state = 'queued', running = 0, download_rate = 0
                      WHERE id = ?1 AND state = 'active' AND running = 1 AND priority <> 2
                        AND (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
                             FROM queue_control WHERE id = 1)
                        AND EXISTS (SELECT 1 FROM jobs WHERE state = 'queued' AND priority = 2
-                            AND (started = 1 OR (posted_at <= ?2 AND NOT ?3)))",
+                            AND (started = 1 OR (posted_at <= ?2 AND NOT ?3)))
+                       AND (NOT ?4 OR {})",
+                        hold::held()
+                    ),
                     &[
                         job.id.as_str().into(),
                         (eligible as f64).into(),
                         u8::from(blocked).into(),
+                        u8::from(held).into(),
                     ],
                 )?
                 .run()
@@ -1367,11 +1384,7 @@ impl QueueCoordinator {
             "paused" if job.state == "cancelling" || (!paused && job.state != "paused") => {
                 instance.resume().await?;
             }
-            "running" | "queued" | "waiting"
-                if job.state != "cancelling" && (paused || job.state == "paused") =>
-            {
-                instance.pause().await?;
-            }
+            _ if held && (!paused || job.state == "cancelling") => instance.wake().await?,
             _ => {}
         }
         Ok(())
@@ -1424,6 +1437,11 @@ impl QueueCoordinator {
                     return Ok(());
                 }
                 "complete" | "errored" | "terminated" => {}
+                // It waits between two steps and gets no slot any more.
+                _ if hold::is_held(db, id).await? => {
+                    instance.terminate().await?;
+                    return Ok(());
+                }
                 _ => return Ok(()),
             }
         }
