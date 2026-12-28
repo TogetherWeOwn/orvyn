@@ -6358,12 +6358,14 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
         Object.assign(rows, {
           "one missing, no recovery": [[x, left, index, bare], [x, left, right, bare]],
           "one missing, no Main packet": [[x, left, index, nameless], [x, left, right, nameless]],
-          "both present, no Main packet": [[x, left, right, index, nameless], [x, left, right, nameless]],
+          // As before, nothing that can be read vouches for the two files.
+          "both present, no Main packet": [[x, left, right, index, nameless], "fails"],
           "one renamed, one missing": [[x, odd, index, pair], [x, odd, right, pair]],
           "one set each, right missing": [[x, left, index, first, second], [x, left, right, first, second]],
           "one set each, left missing": [[x, right, index, first, second], [x, left, right, first, second]],
           "other set is used": [[x, left, index, known, second], [x, left, right, second]],
-          "both missing": [[x, index, pair], [x, left, right, pair]],
+          // One recovery block cannot rebuild two files.
+          "both missing": [[x, index, pair], "fails"],
           "both missing, no recovery": [[x, index, bare], "fails"],
         });
       }
