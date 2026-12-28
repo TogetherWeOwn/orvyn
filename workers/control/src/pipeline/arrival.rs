@@ -38,23 +38,27 @@ impl Arrivals {
         self.proven.contains(&object(artifact))
     }
 
-    /// Whether the content of the file is among the downloads or the verified files. Without a block
-    /// size, the MD5 decides.
-    pub(super) async fn has(
+    /// Whether a set has verified or repaired a file with this content.
+    pub(super) fn is_verified(&self, file: &File) -> bool {
+        self.verified.contains(&(file.length, file.md5))
+    }
+
+    /// The downloads with the content of the file. Without a block size, the MD5 decides.
+    pub(super) async fn find(
         &mut self,
         context: &Phase<'_>,
         origins: &Downloads,
         (file, block_size): (&File, Option<u64>),
         downloads: impl Iterator<Item = &Artifact>,
-    ) -> Result<bool> {
-        let mut found = self.verified.contains(&(file.length, file.md5));
+    ) -> Result<Vec<Artifact>> {
+        let mut found = Vec::new();
         for artifact in downloads {
             if artifact.complete
                 && artifact.is_described(origins, file)
                 && self.is(context, artifact, (file, block_size)).await?
             {
                 self.proven.insert(object(artifact));
-                found = true;
+                found.push(artifact.clone());
             }
         }
         Ok(found)

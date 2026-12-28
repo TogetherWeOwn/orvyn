@@ -6306,7 +6306,7 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
   // Two files can have the same length and the same first 16 KiB. One of them does not show that the other arrived.
   const plain = Buffer.alloc(20_000, 7);
   const twin = (at) => { const copy = Buffer.from(plain); copy[at] = 8; return ["y.bin", copy]; };
-  for (const [place, at] of [["first byte", 0], ["byte 16384", 16_384], ["last byte", plain.length - 1]]) {
+  for (const [place, at] of [["start", 0], ["16K", 16_384], ["end", plain.length - 1]]) {
     const [x, y] = [["x.bin", plain], twin(at)];
     const index = par2Index([x], 32_768);
     const renamed = ["renamed.bin", y[1]];
@@ -6324,12 +6324,12 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
         "missing, no recovery": [[x, ["x.par2", index], volume(false)], "fails"],
         "missing, no Main packet": [[x, ["x.par2", index], ["y.par2", withoutMain(volume(false)[1])]], "fails"],
         "present": [[x, y, ["x.par2", index], led], [x, y, ...kept]],
-        "present, renamed": [[x, renamed, ["x.par2", index], led], [x, y, ...kept]],
-        "present, renamed, volume first": [[led, x, renamed, ["x.par2", index]], [x, y, ...kept]],
+        "renamed": [[x, renamed, ["x.par2", index], led], [x, header === "own" ? y : renamed, ...kept]],
+        "renamed, volume first": [[led, x, renamed, ["x.par2", index]], [x, y, ...kept]],
       };
       for (const [label, [posted, expected]] of Object.entries(lookalikes)) {
         posted.forEach((file, number) => parts.set(`<twin-${number}>`, file));
-        await check(`twin ${label}, ${place}, ${header} header`, posted.map((_, number) => `twin-${number}`), expected);
+        await check(`twin ${label}, ${place}, ${header}`, posted.map((_, number) => `twin-${number}`), expected);
       }
     }
   }

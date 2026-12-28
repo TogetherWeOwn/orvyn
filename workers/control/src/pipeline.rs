@@ -1933,12 +1933,15 @@ impl Pipeline {
                     // another version of it. Under another name, only the content shows it.
                     let mut arrived = true;
                     let mut whole = true;
+                    let mut same_content = Vec::new();
                     for file in set.files() {
                         let block_size = Some(set.block_size());
                         let downloads = files.values().chain(&replaced);
-                        let same = arrivals
-                            .has(context, &origins, (file, block_size), downloads)
+                        let found = arrivals
+                            .find(context, &origins, (file, block_size), downloads)
                             .await?;
+                        let same = arrivals.is_verified(file) || !found.is_empty();
+                        same_content.push(found);
                         whole &= same;
                         arrived &= same
                             || std::str::from_utf8(&file.name)
@@ -1949,25 +1952,15 @@ impl Pipeline {
                         if whole {
                             settled.insert(*id);
                             if members.iter().any(|part| part.2.leads_to(id)) {
-                                match_parity_names(
-                                    context,
-                                    &scopes,
-                                    &origins,
-                                    &set,
-                                    &covered,
-                                    &mut files,
-                                    &mut unknown,
-                                )
-                                .await?;
-                                for file in set.files() {
-                                    if let Ok(name) = std::str::from_utf8(&file.name) {
-                                        if files.get(name).is_some_and(|artifact| {
-                                            arrivals.is_proven(artifact)
-                                                && artifact.is_described(&origins, file)
-                                        }) {
-                                            covered.insert(name.to_owned());
-                                        }
-                                    }
+                                for (file, found) in set.files().iter().zip(same_content) {
+                                    name_proven(
+                                        file,
+                                        &found,
+                                        &mut covered,
+                                        &mut files,
+                                        &mut replaced,
+                                        &mut unknown,
+                                    );
                                 }
                             }
                         }
@@ -2265,9 +2258,11 @@ impl Pipeline {
             let mut absent = false;
             for file in &lost {
                 absent |= !is_named(&files, file, |_| true)
-                    && !arrivals
-                        .has(context, &origins, (file, None), files.values())
-                        .await?;
+                    && !arrivals.is_verified(file)
+                    && arrivals
+                        .find(context, &origins, (file, None), files.values())
+                        .await?
+                        .is_empty();
             }
             // A volume that no set accounts for may describe the files that no set covers. Its name
             // proves nothing, because two sets can share a base name. A file with the size of a
@@ -4436,6 +4431,48 @@ fn reusable(checked: &[CheckedFile]) -> usize {
             total <= REUSE_BYTES
         })
         .count()
+}
+
+/// Gives a download the name of the PAR2 file that it is. `found` are the downloads with its content.
+fn name_proven(
+    file: &nzb_par2::File,
+    found: &[Artifact],
+    covered: &mut BTreeSet<String>,
+    files: &mut BTreeMap<String, Artifact>,
+    replaced: &mut Vec<Artifact>,
+    unknown: &mut usize,
+) {
+    let Some(name) = std::str::from_utf8(&file.name)
+        .ok()
+        .filter(|name| safe_name(name))
+    else {
+        return;
+    };
+    if let Some(present) = files.get(name) {
+        if found.iter().any(|artifact| artifact.is(present)) {
+            covered.insert(name.to_owned());
+        }
+        return;
+    }
+    let Some(artifact) = found.first() else {
+        return;
+    };
+    // A set can have taken it for a damaged copy of another file.
+    replaced.retain(|old| !old.is(artifact));
+    let posted = files
+        .iter()
+        .find(|(old, file)| file.is(artifact) && !covered.contains(*old))
+        .map(|(old, _)| old.clone());
+    if let Some(old) = posted {
+        files.remove(&old);
+        *unknown -= usize::from(old == format!("unknown-{}", artifact.scope));
+    }
+    let artifact = Artifact {
+        name: name.to_owned(),
+        ..artifact.clone()
+    };
+    files.insert(name.to_owned(), artifact);
+    covered.insert(name.to_owned());
 }
 
 /// Gives each download with the length and the first 16 KiB of a PAR2 file the name of that file.
