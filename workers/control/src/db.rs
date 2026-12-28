@@ -157,6 +157,37 @@ impl ServerTotals {
     }
 }
 
+/// Counters by host, port and the reset generation their batches started in. Without a
+/// generation they always count.
+pub type CounterKey = (String, u16, Option<u32>);
+
+/// A handful of servers at most, so a list keeps the Worker smaller than a map would.
+#[derive(Default)]
+pub struct PendingCounters(Vec<(CounterKey, ServerTotals)>);
+
+impl PendingCounters {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn add(&mut self, key: CounterKey, totals: &ServerTotals) {
+        match self.0.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, sum)) => sum.merge(totals),
+            None => self.0.push((key, *totals)),
+        }
+    }
+
+    pub fn append(&mut self, other: Self) {
+        for (key, totals) in other.0 {
+            self.add(key, &totals);
+        }
+    }
+}
+
 pub struct Db(pub D1Database);
 
 const QUEUE_CONTROLS: &str = "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
@@ -236,16 +267,20 @@ pub struct Dashboard {
 pub struct LiveControls {
     pub sealed: Option<String>,
     pub speed_limit: Option<i64>,
+    /// A `host:port=generation` line for each server whose counters were reset.
+    pub counter_resets: String,
     pub read_at: u64,
 }
 
 const LIVE_CONTROLS: &str = "(SELECT sealed FROM configuration WHERE id = 1) AS sealed,
-    (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit";
+    (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit,
+    (SELECT coalesce(group_concat(host || ':' || port || '=' || generation, char(10)), '') FROM server_counters_reset) AS counter_resets";
 
 #[derive(Deserialize)]
 struct LiveControlsRow {
     sealed: Option<String>,
     speed_limit: Option<i64>,
+    counter_resets: String,
 }
 
 impl LiveControlsRow {
@@ -253,6 +288,7 @@ impl LiveControlsRow {
         LiveControls {
             sealed: self.sealed,
             speed_limit: self.speed_limit,
+            counter_resets: self.counter_resets,
             read_at,
         }
     }
@@ -387,8 +423,10 @@ impl Db {
             snapshot: Option<String>,
             live_sealed: Option<String>,
             live_speed_limit: Option<i64>,
+            live_counter_resets: String,
             post_processing_paused: Option<u8>,
         }
+        let read_at = worker::Date::now().as_millis();
         let result = self
             .sql(
                 "UPDATE jobs SET phase = CASE WHEN ?2 IS NOT NULL AND running = 1
@@ -398,6 +436,7 @@ impl Db {
                  WHERE id = ?1
                  RETURNING *, (SELECT sealed FROM configuration WHERE id = 1) AS live_sealed,
                     (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit,
+                    (SELECT coalesce(group_concat(host || ':' || port || '=' || generation, char(10)), '') FROM server_counters_reset) AS live_counter_resets,
                     (SELECT post_processing_paused FROM queue_control WHERE id = 1) AS post_processing_paused",
                 &[id.into(), phase.map_or(JsValue::NULL, Into::into), u8::from(post_processing).into()],
             )?
@@ -416,7 +455,8 @@ impl Db {
             live: LiveControls {
                 sealed: extra.live_sealed,
                 speed_limit: extra.live_speed_limit,
-                read_at: worker::Date::now().as_millis(),
+                counter_resets: extra.live_counter_resets,
+                read_at,
             },
         }))
     }
@@ -495,45 +535,45 @@ impl Db {
     ) -> Result<()> {
         let mut totals = ServerTotals::default();
         totals.add(counters);
-        self.add_server_stats(&BTreeMap::from([(
-            (server.host_key(), server.port),
-            totals,
-        )]))
-        .await
+        let mut servers = PendingCounters::new();
+        servers.add((server.host_key(), server.port, None), &totals);
+        self.add_server_stats(&servers).await
     }
 
-    pub async fn add_server_stats(
-        &self,
-        servers: &BTreeMap<(String, u16), ServerTotals>,
-    ) -> Result<()> {
+    pub async fn add_server_stats(&self, servers: &PendingCounters) -> Result<()> {
+        if !servers.is_empty() {
+            self.server_stats_statement(servers)?.run().await?;
+        }
+        Ok(())
+    }
+
+    /// Leaves out counters whose batch started before the server's last counter reset.
+    fn server_stats_statement(&self, servers: &PendingCounters) -> Result<D1PreparedStatement> {
         let rows: Vec<_> = servers
+            .0
             .iter()
-            .map(|((host, port), totals)| {
+            .map(|((host, port, generation), totals)| {
                 serde_json::json!([
                     host,
                     port,
                     totals.bytes,
                     totals.articles_ok,
                     totals.articles_missing,
-                    totals.errors
+                    totals.errors,
+                    generation
                 ])
             })
             .collect();
-        if rows.is_empty() {
-            return Ok(());
-        }
         self.sql(
             "INSERT INTO server_stats (host, port, bytes, articles_ok, articles_missing, errors)
              SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3, value ->> 4, value ->> 5
-             FROM json_each(?1) WHERE true
+             FROM json_each(?1) WHERE value ->> 6 IS NULL OR value ->> 6 = coalesce(
+                (SELECT generation FROM server_counters_reset WHERE host = value ->> 0 AND port = value ->> 1), 0)
              ON CONFLICT (host, port) DO UPDATE SET
              bytes = bytes + excluded.bytes, articles_ok = articles_ok + excluded.articles_ok,
              articles_missing = articles_missing + excluded.articles_missing, errors = errors + excluded.errors",
             &[serde_json::to_string(&rows)?.into()],
-        )?
-        .run()
-        .await?;
-        Ok(())
+        )
     }
 
     pub async fn server_stats(&self) -> Result<Vec<ServerStats>> {
@@ -774,6 +814,7 @@ impl Db {
         file: &crate::queue_files::FileProgress,
         step_total: Option<u64>,
         checkpoint: &str,
+        counters: &PendingCounters,
     ) -> Result<()> {
         let progress = self.sql(
             "INSERT INTO job_file_progress (job_id, file_id, attempt, position, name, posted_at, bytes, done_bytes, complete, download_checkpoint, checkpoint_version)
@@ -797,16 +838,35 @@ impl Db {
                 checkpoint.into(),
             ],
         )?;
+        let mut writes = Vec::new();
         if let Some(total) = step_total {
-            let job = self.sql(
+            writes.push(self.sql(
                 "UPDATE jobs SET phase = 'Downloading', done_bytes = max(done_bytes, min(bytes, ?2)) WHERE id = ?1 AND running = 1",
                 &[id.into(), (total.min(crate::api::MAX_SAFE_INTEGER) as f64).into()],
-            )?;
-            self.0.batch(vec![progress, job]).await?;
-        } else {
+            )?);
+        }
+        if !counters.is_empty() {
+            writes.push(self.server_stats_statement(counters)?);
+        }
+        if writes.is_empty() {
             progress.run().await?;
+        } else {
+            writes.insert(0, progress);
+            self.0.batch(writes).await?;
         }
         Ok(())
+    }
+
+    /// Whether a checkpoint is stored. Its write can commit and still return an error.
+    pub async fn has_checkpoint(&self, id: &str, file_id: usize, checkpoint: &str) -> Result<bool> {
+        let found = self
+            .sql(
+                "SELECT 1 AS found FROM job_file_progress WHERE job_id = ?1 AND file_id = ?2 AND download_checkpoint = ?3",
+                &[id.into(), (file_id as u32).into(), checkpoint.into()],
+            )?
+            .first::<u8>(Some("found"))
+            .await?;
+        Ok(found.is_some())
     }
 
     pub async fn file_committed(
