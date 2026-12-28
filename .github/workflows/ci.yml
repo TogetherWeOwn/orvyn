@@ -139,11 +139,6 @@ jobs:
 
   migrations:
     name: Migrations
-    permissions:
-      contents: read
-      # Find the releases that can be live.
-      actions: read
-      statuses: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -153,24 +148,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Test the migration check
-        run: node --test .github/scripts/check-migrations.test.cjs
-
-      - name: Check migrations are rollback-safe
+      # Main can be ahead of production, so this only warns. The deploy asks production itself and stops.
+      - name: Warn about changed or rollback-unsafe migrations
         env:
-          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if ! node .github/scripts/check-migrations.cjs "$BASE_SHA"; then
-            # A pull request that only takes migrations out may do so when no release can have applied them.
-            [[ -z $(git diff --no-renames --diff-filter=d --name-only "$BASE_SHA" -- workers/control/migrations/) ]] || exit 1
-            echo "Main can be ahead of production. Checking against every release that can be live."
-            releases=$(bash .github/scripts/live-release.sh)
-            node .github/scripts/removed-migrations.cjs "$BASE_SHA" "$releases" workers/control/migrations/
-            for live in $releases; do
-              node .github/scripts/check-migrations.cjs "$live"
-            done
-          fi
+          node --test .github/scripts/check-migrations.test.cjs
+          found=0
+          node .github/scripts/check-migrations.cjs "$BASE_SHA" > found.txt || found=$?
+          sed 's/^::error/::warning/' found.txt
+          # 1 is a finding. Anything else is a check that did not run.
+          ((found <= 1))
 
   build:
     name: Build and Typecheck

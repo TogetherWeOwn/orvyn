@@ -81,8 +81,7 @@ function main(base) {
     console.log("No pull request base commit; migrations were checked before this merge.");
     return 0;
   }
-  // The live release can have older code than the migrations that are applied (live-release.sh).
-  const applied = migrations(git("merge-base", base, "HEAD").trim());
+  const applied = migrations(base);
   const pending = migrations("HEAD");
   const isUsed = (name) => {
     try {
