@@ -264,7 +264,11 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 Err(Error::Storage(StorageError::SizeMismatch { .. }))
             ));
             assert!(matches!(
-                RecoverySet::find_sets(&ranges, &volume, &cancel).await,
+                RecoverySet::find_id(&ranges, std::slice::from_ref(&volume), &cancel).await,
+                Err(Error::Storage(StorageError::SizeMismatch { .. }))
+            ));
+            assert!(matches!(
+                RecoverySet::framed_sets(&ranges, &volume, &cancel).await,
                 Err(Error::Storage(StorageError::SizeMismatch { .. }))
             ));
 
@@ -276,6 +280,10 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 Err(Error::Storage(StorageError::Cancelled))
             ));
 
+            let gone = job
+                .stage("gone", stream::iter([Ok(PARITY.to_vec())]))
+                .await?;
+            storage.delete(gone.key()).await?;
             let blank = job
                 .stage("blank", stream::iter([Ok(vec![0; MAX_RANGE_BYTES + 1])]))
                 .await?;
@@ -286,7 +294,7 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 cancel_on_read: Some(&during_lookup),
             };
             assert!(matches!(
-                RecoverySet::find_sets(&ranges, &blank, &during_lookup).await,
+                RecoverySet::find_id(&ranges, &[gone, blank], &during_lookup).await,
                 Err(Error::Storage(StorageError::Cancelled))
             ));
             Ok(())
@@ -315,8 +323,11 @@ fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
             both[32..48].copy_from_slice(&first);
             append_packet(&mut both, &other, b"PAR 2.0\0Main\0\0\0\0", &main);
             let both = job.stage("both", stream::iter([Ok(both)])).await?;
-            let found = RecoverySet::find_sets(&storage, &both, &cancel).await;
-            assert_eq!(found.unwrap().shown, BTreeSet::from([first, other]));
+            let found = RecoverySet::framed_sets(&storage, &both, &cancel).await;
+            assert_eq!(
+                found.unwrap().unwrap().shown,
+                BTreeSet::from([first, other])
+            );
             for (id, files) in [(first, 2), (other, 0)] {
                 let volumes = [&both];
                 let set = RecoverySet::read_set(&storage, id, &volumes, &cancel)
@@ -331,8 +342,9 @@ fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
             append_packet(&mut mixed, &first, b"PAR 2.0\0RecvSlic", &[0; 8]);
             append_packet(&mut mixed, &other, b"PAR 2.0\0Main\0\0\0\0", &main);
             let mixed = job.stage("mixed", stream::iter([Ok(mixed)])).await?;
-            let found = RecoverySet::find_sets(&storage, &mixed, &cancel).await;
-            let found = found.unwrap();
+            let found = RecoverySet::framed_sets(&storage, &mixed, &cancel).await;
+            let found = found.unwrap().unwrap();
+            assert_eq!(found.main, Some(other));
             assert_eq!(found.shown, BTreeSet::from([other]));
             assert_eq!(found.named, BTreeSet::from([first, other]));
 
@@ -341,8 +353,8 @@ fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
                 named[at..at + 16].fill(0);
             }
             let named = job.stage("named", stream::iter([Ok(named)])).await?;
-            let found = RecoverySet::find_sets(&storage, &named, &cancel).await;
-            assert_eq!(found.unwrap().shown, BTreeSet::from([first]));
+            let found = RecoverySet::framed_sets(&storage, &named, &cancel).await;
+            assert_eq!(found.unwrap().unwrap().shown, BTreeSet::from([first]));
             let volumes = [&named];
             assert!(matches!(
                 RecoverySet::read_set(&storage, first, &volumes, &cancel).await,
@@ -359,139 +371,44 @@ fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
     .unwrap();
 }
 
-async fn shown(
-    storage: &support::Memory,
-    volume: &StagedArtifact,
-    files: &[&StagedArtifact],
-) -> BTreeSet<[u8; 16]> {
-    let cancel = CancellationToken::new();
-    let mut sets = [RecoverySet::find_sets(storage, volume, &cancel)
-        .await
-        .unwrap()];
-    let mut embedded = Embedded::new(sets.iter_mut());
-    for file in files
-        .iter()
-        .filter(|file| embedded.may_be_in(file.bytes()))
-        .collect::<Vec<_>>()
-    {
-        embedded.look_in(storage, file, &cancel).await.unwrap();
-    }
-    embedded.finish(sets.iter_mut());
-    let [sets] = sets;
-    sets.shown
-}
-
+/// A recovery slice of a one-block set is a copy of the file. Nothing that is cut from its volume, and
+/// no damage to one byte of it, may make the PAR2 packets in that file a set of the download.
 #[test]
-fn packets_inside_an_intact_recovery_slice_show_no_set() {
+fn no_cut_or_flipped_byte_shows_the_set_in_a_copied_file() {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
     futures_executor::block_on(run_job(
         &storage,
         &storage,
-        "nested",
+        "copied",
         &cancel,
         async |job| {
             let inner = <[u8; 16]>::try_from(&PARITY[32..48]).unwrap();
-            let main = |block: u64| [block.to_le_bytes().as_slice(), &[0; 4]].concat();
-            let set = |main: &[u8]| -> [u8; 16] { <md5::Md5 as md5::Digest>::digest(main).into() };
-            // With one block, the recovery slice with exponent 0 is a copy of the file.
-            let main_a = main(PARITY.len() as u64);
-            let outer = set(&main_a);
-            let mut slice = Vec::new();
-            let body = [&[0; 4], PARITY].concat();
-            append_packet(&mut slice, &outer, b"PAR 2.0\0RecvSlic", &body);
-            let mut index = Vec::new();
-            append_packet(&mut index, &outer, b"PAR 2.0\0Main\0\0\0\0", &main_a);
-            let main_b = main(4);
-            let other = set(&main_b);
-            let mut after = Vec::new();
-            append_packet(&mut after, &other, b"PAR 2.0\0Main\0\0\0\0", &main_b);
+            let file = [&[7; 40], PARITY, &[9; 100]].concat();
+            let block = (file.len() as u64 + 400).next_multiple_of(4);
+            let main = [block.to_le_bytes().as_slice(), &[0; 4]].concat();
+            let outer: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&main).into();
+            let mut slice = [&[0; 4], file.as_slice()].concat();
+            slice.resize(block as usize + 4, 0);
+            let mut whole = Vec::new();
+            append_packet(&mut whole, &outer, b"PAR 2.0\0RecvSlic", &slice);
+            append_packet(&mut whole, &outer, b"PAR 2.0\0Main\0\0\0\0", &main);
 
-            let mut damaged = slice.clone();
-            damaged[16] ^= 1;
-            // A header whose length covers all that comes after it.
-            let covering = |rest: &[u8]| {
-                let mut header = slice[..64].to_vec();
-                header[8..16].copy_from_slice(&(64 + rest.len() as u64).to_le_bytes());
-                [&header, rest].concat()
-            };
-            let whole = [slice.as_slice(), &index, &after].concat();
-            let cases = [
-                ("intact", whole.clone(), vec![outer, other]),
-                (
-                    "index first",
-                    [index.as_slice(), &slice].concat(),
-                    vec![outer],
-                ),
-                (
-                    "twice",
-                    [whole.as_slice(), &whole].concat(),
-                    vec![outer, other],
-                ),
-                (
-                    "own packets after it",
-                    [slice.as_slice(), PARITY].concat(),
-                    vec![inner],
-                ),
-                (
-                    "wrong checksum",
-                    [damaged.as_slice(), &index, &after].concat(),
-                    vec![inner, outer, other],
-                ),
-                (
-                    "wrong length",
-                    covering(&[index.as_slice(), &after].concat()),
-                    vec![outer, other],
-                ),
-                (
-                    "wrong length before an intact slice",
-                    covering(&whole),
-                    vec![outer, other],
-                ),
-                // The scan hashes at most twice the volume. After that a slice hides nothing.
-                (
-                    "two wrong lengths",
-                    covering(&covering(&whole)),
-                    vec![inner, outer, other],
-                ),
-            ];
-            let file = job
-                .stage("file", stream::iter([Ok(PARITY.to_vec())]))
-                .await?;
-            for (label, bytes, expected) in cases {
-                let volume = job.stage(label, stream::iter([Ok(bytes)])).await?;
-                let found = shown(&storage, &volume, &[]).await;
-                assert_eq!(found, BTreeSet::from_iter(expected), "{label}");
-                if label != "own packets after it" {
-                    let found = shown(&storage, &volume, &[&file]).await;
-                    assert!(!found.contains(&inner), "{label}, with the file");
-                    assert!(found.contains(&outer), "{label}, with the file");
-                }
-            }
-            // The file explains its packets wherever the slice is damaged.
-            for at in [0, 8, 16, 32, 48, 64] {
+            let cuts = (1..=whole.len()).map(|end| (format!("cut-{end}"), whole[..end].to_vec()));
+            let flips = (0..whole.len()).map(|at| {
                 let mut bytes = whole.clone();
                 bytes[at] ^= 1;
-                let volume = job
-                    .stage(&format!("damaged-{at}"), stream::iter([Ok(bytes)]))
-                    .await?;
-                let found = shown(&storage, &volume, &[]).await;
-                assert_eq!(found, BTreeSet::from([inner, outer, other]), "byte {at}");
-                let found = shown(&storage, &volume, &[&file]).await;
-                assert_eq!(
-                    found,
-                    BTreeSet::from([outer, other]),
-                    "byte {at}, with the file"
-                );
+                (format!("flip-{at}"), bytes)
+            });
+            for (label, bytes) in cuts.chain(flips) {
+                let volume = job.stage(&label, stream::iter([Ok(bytes)])).await?;
+                let found = RecoverySet::framed_sets(&storage, &volume, &cancel).await;
+                let sets = found.unwrap().unwrap_or_default();
+                assert!(!sets.shown.contains(&inner), "{label}");
+                if label == format!("cut-{}", whole.len()) {
+                    assert_eq!(sets.shown, BTreeSet::from([outer]));
+                }
             }
-            // There is no room for a slice before packets that the volume holds itself.
-            let own = job
-                .stage("own", stream::iter([Ok(covering(PARITY))]))
-                .await?;
-            assert_eq!(
-                shown(&storage, &own, &[&file]).await,
-                BTreeSet::from([inner])
-            );
             Ok(())
         },
     ))
@@ -531,10 +448,31 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
                 [0, 1, 2].map(|number| set.holds(number)),
                 [Some(true), None, Some(true)]
             );
-            let found = shown(&storage, &volume, &[]).await;
-            assert_eq!(found, BTreeSet::from([set.id()]));
-            let found = RecoverySet::find_sets(&storage, &unreadable, &cancel).await;
-            assert!(matches!(found, Err(Error::Storage(_))), "{found:?}");
+            let id = set.id();
+            let volumes = [unreadable, volume, index];
+            let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+            assert_eq!(found.unwrap(), Some(id));
+
+            let mut forged = Vec::new();
+            append_packet(
+                &mut forged,
+                &<md5::Md5 as md5::Digest>::digest([0; 12]),
+                b"PAR 2.0\0Main\0\0\0\0",
+                &[0; 12],
+            );
+            let forged = job.stage("forged", stream::iter([Ok(forged)])).await?;
+            let [unreadable, _, index] = volumes;
+            let volumes = [forged, index];
+            let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+            assert_eq!(found.unwrap(), Some(id));
+
+            let [forged, _] = volumes;
+            let mut volumes = [unreadable, forged];
+            for _ in 0..2 {
+                let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+                assert!(matches!(found, Err(Error::Storage(_))), "{found:?}");
+                volumes.reverse();
+            }
             Ok(())
         },
     ))

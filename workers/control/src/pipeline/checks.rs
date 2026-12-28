@@ -109,7 +109,8 @@ impl Pipeline {
             let mut files = BTreeMap::new();
             let mut sets = BTreeMap::<_, Vec<_>>::new();
             let mut lent = Vec::new();
-            let mut found = Vec::new();
+            let mut mixed = Vec::new();
+            let mut mains = BTreeSet::new();
             let mut parity_count = 0;
             let manifest = context.read_manifest(source).await?;
             let any_parity = manifest
@@ -149,16 +150,43 @@ impl Pipeline {
                         named_set = nzb_par2::probe_set_id(&prefix).is_some();
                         Some(staged)
                     };
-                    let shows = match &volume {
-                        Some(volume) => context.parity_sets(volume).await?,
-                        None => nzb_par2::VolumeSets::default(),
+                    let framed = match &volume {
+                        Some(volume) => context.framed_sets(volume).await?,
+                        None => None,
                     };
-                    let volume = LentVolume {
-                        directory,
-                        named_set,
-                        volume,
+                    let shown = if let Some(framed) = framed {
+                        // A volume that shows no set is lent to all.
+                        let others = framed.named.difference(&framed.shown);
+                        for &id in others.filter(|_| !framed.shown.is_empty()) {
+                            mixed.push(((directory.clone(), id), volume.clone()));
+                        }
+                        mains.extend(framed.main.map(|id| (directory.clone(), id)));
+                        framed.shown
+                    } else {
+                        // A damaged header can name another real set. Only this volume's
+                        // own Main packet can place it in a set.
+                        RecoverySet::find_id(&context.store, &volume, &context.cancel)
+                            .await
+                            .map_err(|err| error(err.to_string()))?
+                            .into_iter()
+                            .inspect(|&id| {
+                                mains.insert((directory.clone(), id));
+                            })
+                            .collect()
                     };
-                    found.push((volume, shows));
+                    if shown.is_empty() {
+                        lent.push(LentVolume {
+                            directory,
+                            named_set,
+                            volume,
+                        });
+                    } else {
+                        for id in shown {
+                            sets.entry((directory.clone(), id))
+                                .or_default()
+                                .extend(volume.clone());
+                        }
+                    }
                     if !keep_parity {
                         continue;
                     }
@@ -169,34 +197,6 @@ impl Pipeline {
             }
             if !any_parity {
                 return Ok(ExtractedVerification::Changed(false));
-            }
-            // A set belongs to one directory.
-            let directories: BTreeSet<_> = found
-                .iter()
-                .map(|(part, _)| part.directory.clone())
-                .collect();
-            for directory in directories {
-                let shows = found
-                    .iter_mut()
-                    .filter(|(part, _)| part.directory == directory)
-                    .map(|(_, shows)| shows)
-                    .collect();
-                context.settle_sets(&scopes, &files, shows).await?;
-            }
-            let mut mixed = Vec::new();
-            for (part, shows) in found {
-                if shows.shown.is_empty() {
-                    lent.push(part);
-                    continue;
-                }
-                for &id in shows.named.difference(&shows.shown) {
-                    mixed.push(((part.directory.clone(), id), part.volume.clone()));
-                }
-                for id in shows.shown {
-                    sets.entry((part.directory.clone(), id))
-                        .or_default()
-                        .extend(part.volume.clone());
-                }
             }
             // A volume that shows one set can also hold recovery slices of another.
             for (key, volume) in mixed {
@@ -229,7 +229,15 @@ impl Pipeline {
                 )
                 .map(|repair_failure| ExtractedVerification::Unrepairable { repair_failure })
             };
-            for (group, ((directory, id), volumes)) in sets.iter().enumerate() {
+            // A set that is not the first of any volume comes last, because it is of no use if the
+            // others describe all of its files.
+            let (first, further): (Vec<_>, Vec<_>) =
+                sets.iter().partition(|(key, _)| mains.contains(*key));
+            let ordered = first
+                .into_iter()
+                .map(|set| (false, set))
+                .chain(further.into_iter().map(|set| (true, set)));
+            for (group, (further, ((directory, id), volumes))) in ordered.enumerate() {
                 let own = volumes.len();
                 let volumes = volumes
                     .iter()
@@ -271,7 +279,19 @@ impl Pipeline {
                     .iter()
                     .map(|file| (directory, file.name.clone(), file.length, file.md5))
                     .collect::<Vec<_>>();
-                if described.iter().all(|file| checked.contains(file)) {
+                let known = |file: &nzb_par2::File| {
+                    std::str::from_utf8(&file.name).is_ok_and(|name| {
+                        let path = if directory.is_empty() {
+                            name.to_lowercase()
+                        } else {
+                            format!("{directory}/{name}").to_lowercase()
+                        };
+                        covered.contains(&path)
+                    })
+                };
+                if described.iter().all(|file| checked.contains(file))
+                    || further && set.files().iter().all(known)
+                {
                     continue;
                 }
                 checked.extend(described);

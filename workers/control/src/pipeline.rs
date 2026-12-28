@@ -18,8 +18,8 @@ use nzb_core::{
 };
 use nzb_index::NzbDocument;
 use nzb_par2::{
-    workers::ServiceExecutor, CheckedFile, Damaged, DownloadDigest, Embedded, FileNames,
-    RecoverySet, VolumeSets,
+    workers::ServiceExecutor, CheckedFile, Damaged, DownloadDigest, FileNames, RecoverySet,
+    VolumeSets,
 };
 use nzb_storage::{
     cleanup_job,
@@ -50,6 +50,7 @@ mod failed;
 mod join;
 mod lane_plan;
 mod nested;
+mod parity_sets;
 mod publication;
 mod rar5;
 mod saved_names;
@@ -58,6 +59,7 @@ mod stand_in;
 mod stored;
 mod volumes;
 
+use parity_sets::{Group, Placed};
 use staged_generation::StagedGeneration;
 use volumes::archive_volume;
 
@@ -815,40 +817,10 @@ impl Phase<'_> {
         }
     }
 
-    /// The IDs of the PAR2 sets that a volume holds packets of.
-    async fn parity_sets(&self, volume: &StagedArtifact) -> Result<VolumeSets> {
-        RecoverySet::find_sets(&self.store, volume, &self.cancel)
+    async fn framed_sets(&self, volume: &StagedArtifact) -> Result<Option<VolumeSets>> {
+        RecoverySet::framed_sets(&self.store, volume, &self.cancel)
             .await
             .map_err(|err| error(err.to_string()))
-    }
-
-    /// Decides which volumes show sets of their own, and not of a posted file that a damaged recovery
-    /// slice is a copy of.
-    async fn settle_sets(
-        &self,
-        scopes: &StagedScopes,
-        files: &BTreeMap<String, Artifact>,
-        mut sets: Vec<&mut VolumeSets>,
-    ) -> Result<()> {
-        let mut embedded = Embedded::new(sets.iter_mut().map(|sets| &mut **sets));
-        let mut budget = stand_in::IDENTIFY_BYTES;
-        for (name, file) in files {
-            if file.bytes == 0
-                || file.bytes > budget
-                || parity_name(name).is_some()
-                || !embedded.may_be_in(file.bytes)
-            {
-                continue;
-            }
-            budget -= file.bytes;
-            let staged = self.open_from(scopes, file).await?;
-            embedded
-                .look_in(&self.store, &staged, &self.cancel)
-                .await
-                .map_err(|err| error(err.to_string()))?;
-        }
-        embedded.finish(sets.into_iter());
-        Ok(())
     }
 
     async fn open_archive(&self, archive: &Archive) -> Result<Vec<StagedArtifact>> {
@@ -1786,7 +1758,6 @@ impl Pipeline {
             let policy = &settings.output;
             let mut files = BTreeMap::new();
             let mut volumes = Vec::new();
-            let mut groups = BTreeSet::new();
             let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut checked = Vec::new();
@@ -1854,9 +1825,9 @@ impl Pipeline {
             let late = volumes::late_volumes(&mut downloads.iter().map(|file| file.name.as_str()));
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if let Some((staged, prefix, _)) = probe {
-                    if parity_key(&artifact.name, &prefix).is_some() {
-                        let sets = context.parity_sets(&staged).await?;
-                        volumes.push((staged, artifact, sets));
+                    if let Some(key) = parity_key(&artifact.name, &prefix) {
+                        let sets = context.framed_sets(&staged).await?;
+                        volumes.push((staged, artifact, Placed::new(key, sets)));
                         continue;
                     }
                     let lower = artifact.name.to_ascii_lowercase();
@@ -1880,11 +1851,7 @@ impl Pipeline {
                     return Err(error("output filenames collide"));
                 }
             }
-            let found = volumes.iter_mut().map(|(_, _, sets)| sets).collect();
-            context.settle_sets(&scopes, &files, found).await?;
-            for (_, _, sets) in &volumes {
-                groups.extend(&sets.shown);
-            }
+            let (groups, proven) = parity_sets::place(context, &mut volumes).await?;
             let scope = format!("{}-repair", self.id);
             let journal = context.journal();
             let mut job = context.fresh(&journal, &scope).await?;
@@ -1901,17 +1868,35 @@ impl Pipeline {
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
             let mut accounted = BTreeSet::new();
             let mut lost = Vec::new();
-            for &id in &groups {
-                // A volume that shows no set can hold recovery slices of any set.
+            for wanted in &groups {
                 let members: Vec<_> = volumes
                     .iter()
-                    .filter(|(_, _, sets)| sets.shown.is_empty() || sets.named.contains(&id))
+                    .filter(|part| part.2.serves(wanted))
                     .collect();
+                if members
+                    .iter()
+                    .all(|(staged, ..)| accounted.contains(staged.key()))
+                {
+                    continue;
+                }
                 let staged: Vec<_> = members.iter().map(|(staged, ..)| staged).collect();
-                let read = RecoverySet::read_set(&context.store, id, &staged, &context.cancel);
-                let set = match read.await {
+                let read = match *wanted {
+                    Group::Set(id) | Group::Further(id) => {
+                        RecoverySet::read_set(&context.store, id, &staged, &context.cancel).await
+                    }
+                    Group::Name(_) => {
+                        RecoverySet::read(&context.store, &staged, &context.cancel).await
+                    }
+                };
+                let set = match read {
                     Ok(set) => set,
                     Err(nzb_par2::Error::MissingIndex(_)) => {
+                        let &(Group::Set(id) | Group::Further(id)) = wanted else {
+                            continue;
+                        };
+                        if !proven.contains(&id) {
+                            continue;
+                        }
                         let files =
                             RecoverySet::described(&context.store, id, &staged, &context.cancel)
                                 .await
@@ -1925,6 +1910,12 @@ impl Pipeline {
                     }
                     Err(err) => return Err(error(err.to_string())),
                 };
+                let known = |file: &nzb_par2::File| {
+                    std::str::from_utf8(&file.name).is_ok_and(|name| covered.contains(name))
+                };
+                if matches!(wanted, Group::Further(_)) && set.files().iter().all(known) {
+                    continue;
+                }
                 if !claimed.claim(set.files()) {
                     return failed::unrepairable(
                         "PAR2 names two different files the same",

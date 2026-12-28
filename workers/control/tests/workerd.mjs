@@ -6162,8 +6162,36 @@ const firstPacket = (body, type) => {
   return body.subarray(at, at + Number(body.readBigUInt64LE(at + 8)));
 };
 
-// A byte in each part of a recovery slice that starts its volume.
-const sliceDamage = { magic: 0, length: 8, checksum: 16, "set ID": 32, type: 48, exponent: 64, padding: 4150 };
+// Every kind of damage to the recovery volume of a one-block set. Its slice is a copy of `file`, which
+// holds PAR2 packets. `volume` starts with the slice.
+function damagedCopies(file, volume) {
+  const slice = Number(volume.readBigUInt64LE(8));
+  const packets = [];
+  for (let at = 0; (at = file.indexOf("PAR2\0PKT", at, "latin1")) >= 0; at += Number(file.readBigUInt64LE(at + 8))) packets.push(at);
+  const last = packets.at(-1);
+  const cuts = {
+    "in the header": 32, "after the header": 64, "before the copy": 68,
+    ...Object.fromEntries(packets.map((at, number) => [`before copied packet ${number}`, 68 + at])),
+    "after the last copied packet": 68 + last + Number(file.readBigUInt64LE(last + 8)),
+    "before the last byte of the copy": 68 + file.length - 1, "after the copy": 68 + file.length,
+    "one byte into the padding": 68 + file.length + 1, "in the padding": slice - 14, "before the last byte of the slice": slice - 1,
+    "after the slice": slice, "in the next header": slice + 32,
+    "after the next packet": slice + Number(volume.readBigUInt64LE(slice + 8)), "before the last byte": volume.length - 1,
+  };
+  const flips = { magic: 0, length: 8, checksum: 16, "set ID": 32, type: 48, exponent: 64, "first copied byte": 68,
+    "copied packet": 68 + packets[0] + 70, padding: 4150, "next packet": slice + 20 };
+  // The copied Main packet is whole from here on, but the volume does not end where a packet ends.
+  const shows = 68 + last + Number(file.readBigUInt64LE(last + 8));
+  const whole = [cuts["after the slice"], cuts["after the next packet"]];
+  return [["intact", volume, {}],
+    ...Object.entries(cuts).map(([place, end]) => [`cut ${place}`, volume.subarray(0, end),
+      { framed: whole.includes(end), shows: end >= shows && !whole.includes(end) }]),
+    ...Object.entries(flips).map(([place, at]) => {
+      const copy = Buffer.from(volume);
+      copy[at] ^= 1;
+      return [`flipped ${place}`, copy, { headless: ["magic", "length", "type"].includes(place) }];
+    })];
+}
 
 // The first header of a volume can name another set. Its other packets show what it describes.
 async function misplacedVolumeSmoke(bucket, published, mode) {
@@ -6180,14 +6208,14 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
   const verdicts = {};
   const check = async (label, articles, expected, fields = {}) => {
     try {
-      if (expected) {
+      if (Array.isArray(expected)) {
         await published(`Misplaced PAR2 ${mode} ${label}`, articles, expected, fields);
       } else {
         const name = `Misplaced PAR2 ${mode} ${label}`;
         const id = await add(name, articles, 0, "", { pp: "1" });
         const result = await finished(id);
         assert.equal(result.status, "Failed", name);
-        assert.match(result.fail_message, /without usable recovery data/);
+        if (expected !== "fails") assert.match(result.fail_message, /without usable recovery data/);
         assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, []);
       }
       verdicts[label] = "ok";
@@ -6221,6 +6249,9 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
   const both = ["both.par2", Buffer.concat([own, par2Index([extra]), par2Index([extra], 4096, true)])];
   parts.set("<misplaced-both>", both);
   await check("two sets in one file", ["misplaced-a", "misplaced-both"], [["a.bin", sharedBytes], extra, both]);
+  const disagree = ["disagree.par2", Buffer.concat([own, par2Index([["a.bin", extra[1]]])])];
+  parts.set("<misplaced-disagree>", disagree);
+  await check("two sets that name different files the same", ["misplaced-a", "misplaced-disagree"], [["a.bin", sharedBytes], disagree]);
   // A recovery slice can be in a volume that describes only files of another set.
   const mixed = [firstPacket(par2Index([extra], 4096, true), "RecvSlic"), firstPacket(own, "FileDesc")];
   parts.set("<mixed-index>", ["extra.par2", par2Index([extra])]);
@@ -6242,16 +6273,22 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
       await check(`one block that holds ${holds}${unpacked ? ", unpacked" : ""}`, ["one-block", "one-block-index", "one-block-recovery"],
         unpacked ? members.map(([path, body]) => [`disc/${path}`, body]) : [disc], unpacked ? { pp: "3" } : {});
       if (recovery || unpacked) continue;
-      for (const [part, at] of Object.entries(sliceDamage)) {
-        const volume = ["disc.vol0+1.par2", Buffer.from(parts.get("<one-block-recovery>")[1])];
-        volume[1][at] ^= 1;
+      for (const [damage, body, { framed, shows, headless }] of damagedCopies(disc[1], parts.get("<one-block-recovery>")[1])) {
+        const volume = ["disc.vol0+1.par2", body];
         parts.set("<one-block-damaged>", volume);
-        await check(`one block, slice with a damaged ${part}`, ["one-block", "one-block-index", "one-block-damaged"], [disc, volume]);
+        for (const [order, articles] of Object.entries({
+          "index first": ["one-block", "one-block-index", "one-block-damaged"],
+          "volume first": ["one-block-damaged", "one-block", "one-block-index"],
+        })) {
+          // Only the order can place a volume that shows no end. Without its header, nothing can.
+          const fails = headless || shows && mode === "all" && order === "volume first";
+          await check(`copy ${damage}, ${order}`, articles, fails ? "fails" : damage === "intact" || framed ? [disc] : [disc, volume]);
+        }
       }
     }
   }
   // Nothing can rebuild what it describes, but it names the missing file.
-  const named = (described) => ["named.par2", withoutMain(headers.zeroed(par2Index(described)))];
+  const named = (described) => ["named.par2", withoutMain(headers["other set"](par2Index(described)))];
   parts.set("<misplaced-named>", named([extra]));
   await check("no Main packet, file missing", ["misplaced-a", "misplaced-a-par2", "misplaced-named"], null);
   const film = ["renamed.zip", zip[1]];
@@ -7147,7 +7184,6 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const [small, large] = [par2Index([other[0]]), par2Index([other[0]], 8192)];
   const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
   const mixed = [firstPacket(par2Index([extra], 4096, true), "RecvSlic"), firstPacket(other[1][1], "FileDesc")];
-  const disagree = "two sets that name different files the same";
   const verdicts = {};
   const mismatches = [];
   for (const [label, members, expected, keep_parity = false] of [
@@ -7158,17 +7194,17 @@ async function extractedParitySmoke(bucket, staging, settings) {
       [recovery[0], changed(recovery[1], copy => other[1][1].copy(copy, 32, 32, 48))],
     ], [alpha, beta, other[0]]],
     ["two sets in one volume", [other[0], alpha, ["both.par2", Buffer.concat([other[1][1], recovery[1]])]], [alpha, beta, other[0]]],
-    ["two sets in one volume that lost its first packet",
-      [other[0], alpha, ["both.par2", headless(Buffer.concat([other[1][1], other[1][1], recovery[1]]))]], [alpha, beta, other[0]]],
     ["one block that holds an index", [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", par2Index([disc], 4096, true)]], [disc]],
     ...[["first", mixed], ["last", mixed.toReversed()]].map(([order, packets]) => [`slice ${order} in a volume of another set`,
       [...other, ["combined.par2", Buffer.concat(packets)], ["extra.par2", par2Index([extra])]], [other[0], extra]]),
-    ...Object.entries(sliceDamage).map(([part, at]) => [`one block, slice with a damaged ${part}`, [disc, ["disc.par2", par2Index([disc])],
-      ["disc.vol0+1.par2", changed(par2Index([disc], 4096, true), (copy) => { copy[at] ^= 1; })]], [disc]]),
+    ...damagedCopies(disc[1], par2Index([disc], 4096, true)).map(([damage, body, { framed }]) => [`copy ${damage}`,
+      [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", body]],
+      damage.startsWith("cut") && !framed && damage !== "cut in the header" || ["flipped magic", "flipped length"].includes(damage) ? "fails" : [disc]]),
     ["two sets of one file in one volume", [other[0], ["a.par2", Buffer.concat([small, large])]], [other[0]]],
     ["two sets of one file in two volumes", [other[0], ["a.par2", small], ["b.par2", large]], [other[0]]],
-    [disagree, [other[0], ["a.par2", Buffer.concat([small, par2Index([["a.bin", note[1]]])])]], null],
-    ["no Main packet beside checked files", [...other, [recovery[0], withoutMain(headless(recovery[1]))]], null],
+    ["two sets that name different files the same", [other[0], ["a.par2", Buffer.concat([small, par2Index([["a.bin", note[1]]])])]], [other[0]]],
+    ["no Main packet beside checked files", [...other,
+      [recovery[0], withoutMain(changed(recovery[1], (copy) => other[1][1].copy(copy, 32, 32, 48)))]], null],
     ["no Main packet beside its index", [alpha, index, [recovery[0], withoutMain(headless(recovery[1]))]], [alpha, beta]],
     ["recovery volume lost its first packet", [alpha, index, [recovery[0], headless(recovery[1])]], [alpha, beta]],
     ["recovery volume has a wrong set ID", [alpha, index, [recovery[0], renamed(recovery[1])]], [alpha, beta]],
@@ -7199,15 +7235,16 @@ async function extractedParitySmoke(bucket, staging, settings) {
     ])));
     verdicts[label] = { status: result.status, message: result.fail_message, files: Object.keys(actual) };
     try {
-      assert.equal(result.status, expected ? "Completed" : "Failed", result.fail_message);
+      const outputs = Array.isArray(expected) ? expected : [];
+      assert.equal(result.status, Array.isArray(expected) ? "Completed" : "Failed", result.fail_message);
       if (label === "replace shared") {
         assert.ok(stagedChangeReads.get(id)?.some(attempt => attempt.changed));
         stagedChangeReads.delete(id);
         assert.equal(result.fail_message, "staged object changed after it was written");
-      } else if (!expected && label !== disagree) {
+      } else if (!expected) {
         assert.match(result.fail_message, /extracted PAR2 data is damaged and leaves files unchecked/);
       }
-      assert.deepEqual(actual, files(expected ?? []));
+      assert.deepEqual(actual, files(outputs));
       assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
     } catch (error) {
       mismatches.push(`${label}: ${error.message}`);
