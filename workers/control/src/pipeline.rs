@@ -1933,27 +1933,34 @@ impl Pipeline {
                 };
                 if let Group::Further(id) = wanted {
                     if set.files().iter().all(arrived) {
-                        let matches = |file: &nzb_par2::File| {
-                            known.contains(&(file.length, file.md5))
-                                || files.values().any(|artifact| {
-                                    artifact.complete
-                                        && artifact.checked
-                                        && artifact.is_described(&origins, file)
-                                })
+                        let Some(proven) = prove(context, &origins, &set, &known, &files).await?
+                        else {
+                            continue;
                         };
-                        if set.files().iter().all(matches) {
-                            settled.insert(*id);
-                            if members.iter().any(|part| part.2.leads_to(id)) {
-                                match_parity_names(
-                                    context,
-                                    &scopes,
-                                    &origins,
-                                    &set,
-                                    &covered,
-                                    &mut files,
-                                    &mut unknown,
-                                )
-                                .await?;
+                        settled.insert(*id);
+                        if members.iter().any(|part| part.2.leads_to(id)) {
+                            match_parity_names(
+                                context,
+                                &scopes,
+                                &origins,
+                                &set,
+                                &covered,
+                                &mut files,
+                                &mut unknown,
+                            )
+                            .await?;
+                            for file in set.files() {
+                                if let Ok(name) = std::str::from_utf8(&file.name) {
+                                    if files.get(name).is_some_and(|artifact| {
+                                        proven.contains(&(
+                                            artifact.scope.clone(),
+                                            artifact.key.clone(),
+                                            file.md5,
+                                        ))
+                                    }) {
+                                        covered.insert(name.to_owned());
+                                    }
+                                }
                             }
                         }
                         continue;
@@ -4418,6 +4425,39 @@ fn reusable(checked: &[CheckedFile]) -> usize {
             total <= REUSE_BYTES
         })
         .count()
+}
+
+/// The downloads that are files of this set, each by its scope, its key and the MD5 of the file.
+/// `None` if a file is neither a download by its whole checksum nor `known` from an earlier set.
+async fn prove(
+    context: &Phase<'_>,
+    downloads: &Downloads,
+    set: &RecoverySet<'_>,
+    known: &BTreeSet<(u64, [u8; 16])>,
+    files: &BTreeMap<String, Artifact>,
+) -> Result<Option<BTreeSet<(String, String, [u8; 16])>>> {
+    let mut proven = BTreeSet::new();
+    for file in set.files() {
+        let mut found = known.contains(&(file.length, file.md5));
+        if let Some(checksum) = file.checksum(set.block_size()) {
+            for artifact in files.values() {
+                if artifact.complete
+                    && artifact.is_described(downloads, file)
+                    && checksum.matches(
+                        artifact.bytes,
+                        checks::sfv_crc(context, artifact, None).await?,
+                    )
+                {
+                    found = true;
+                    proven.insert((artifact.scope.clone(), artifact.key.clone(), file.md5));
+                }
+            }
+        }
+        if !found {
+            return Ok(None);
+        }
+    }
+    Ok(Some(proven))
 }
 
 /// Gives each download with the length and the first 16 KiB of a PAR2 file the name of that file.
