@@ -1,20 +1,6 @@
 name: Deploy production
 
 on:
-  push:
-    branches:
-      - main
-    # A push that changes only these files deploys nothing: no build reads them.
-    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
-    # deploy or a manual run.
-    paths-ignore:
-      - crates/*/tests/**
-      - workers/*/tests/**
-      - .github/workflows/deploy-production.yml
-      - .github/scripts/check-nightly-release.cjs
-      - .github/scripts/check-nightly-release.test.cjs
-      - .github/scripts/workflow-policy.test.cjs
-      - docs/operations/03_release.md
   workflow_dispatch:
 
 permissions:
@@ -32,6 +18,7 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-agent-4[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
+      checks: read
       contents: read
       statuses: write
     environment:
@@ -42,7 +29,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Check the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-gate.sh
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+
+      - name: Check the pending migrations against production
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          scripts/shared-check live-base \
+            --worker nzb-egress --worker nzb-articles --worker nzb-par2 --worker nzb-control \
+            --d1 workers/control/migrations/=9f8bcee6-65c1-462f-91d6-0ceed0bc4cc5 \
+            -- node .github/scripts/check-migrations.cjs "{base}"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
@@ -55,11 +63,6 @@ jobs:
         with:
           shared-key: build
           save-if: false
-
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: "24"
 
       - name: Restore worker-build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -78,6 +81,7 @@ jobs:
         run: bash .github/scripts/build-workers.sh
 
       - name: Deploy to production
+        id: deploy
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -92,8 +96,9 @@ jobs:
           OPS_ALERT_WEBHOOK: ${{ secrets.OPS_ALERT_WEBHOOK }}
         run: bash .github/scripts/alert.sh "Production deploy failed"
 
+      # A run that stopped before the deploy changed nothing: the status of a live commit stays.
       - name: Publish production deploy commit status
-        if: always()
+        if: always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
         env:
           JOB_STATUS: ${{ job.status }}

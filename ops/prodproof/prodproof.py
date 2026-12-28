@@ -77,6 +77,8 @@ def verdict(receipt):
         words.append(f"step={failure['step']}")
         if verdict_class := receipt.get("triage"):
             words.append(f"class={verdict_class['class']}")
+            if "run recover" in verdict_class.get("action", ""):
+                words.append("next=recover")
         reason = re.sub(r"\s+", " ", failure["reason"])[:160]
         words.append(json.dumps(reason))
     if receipt.get("path"):
@@ -87,7 +89,7 @@ def verdict(receipt):
 def finish(receipt, path, operator):
     receipt["finished"] = stamp()
     if not receipt["ok"]:
-        receipt["triage"] = triage.classify(receipt["failure"], clef_config(operator) if operator else None)
+        receipt["triage"] = triage.advise(receipt, clef_config(operator) if operator else None)
     receipt["path"] = str(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(receipt, indent=2, default=str) + "\n")
@@ -204,8 +206,7 @@ def cmd_fixture(args):
 
 def cmd_triage(args):
     receipt = json.loads(Path(args.receipt).read_text())
-    failure = receipt.get("failure") or (receipt.get("proof") or {}).get("failure")
-    if not failure:
+    if not (receipt.get("failure") or (receipt.get("proof") or {}).get("failure")):
         print("PASS prodproof triage nothing-to-triage")
         return 0
     operator = None
@@ -213,7 +214,7 @@ def cmd_triage(args):
         operator = deployment.operator(args.config)
     except (OSError, ValueError):
         pass
-    result = triage.classify(failure, clef_config(operator) if operator else None)
+    result = triage.advise(receipt, clef_config(operator) if operator else None)
     print(f"FAIL prodproof triage class={result['class']} by={result['by']} action={json.dumps(result['action'])}")
     return 1
 

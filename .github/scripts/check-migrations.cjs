@@ -87,8 +87,10 @@ function main(base) {
     try {
       git("grep", "-qwiF", name, base, "--", "workers", "crates", `:!${MIGRATIONS}`);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // 1 is "not found". Anything else is a search that did not run.
+      if (error.status === 1) return false;
+      throw error;
     }
   };
   let failed = false;
