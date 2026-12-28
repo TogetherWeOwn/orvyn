@@ -43,6 +43,7 @@ use crate::{
     staging,
 };
 
+mod arrival;
 mod checks;
 mod compose;
 mod direct;
@@ -59,6 +60,7 @@ mod stand_in;
 mod stored;
 mod volumes;
 
+use arrival::Arrivals;
 use parity_sets::{Group, Placed};
 use staged_generation::StagedGeneration;
 use volumes::archive_volume;
@@ -1876,7 +1878,7 @@ impl Pipeline {
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
             let mut accounted = BTreeSet::new();
             let mut lost = Vec::new();
-            let mut known = BTreeSet::new();
+            let mut arrivals = Arrivals::default();
             // Sets that were not needed, because every file is there as they describe it.
             let mut settled = BTreeSet::new();
             for wanted in &groups {
@@ -1926,39 +1928,45 @@ impl Pipeline {
                     }
                     Err(err) => return Err(error(err.to_string())),
                 };
-                let arrived = |file: &nzb_par2::File| {
-                    let name = std::str::from_utf8(&file.name).ok();
-                    name.is_some_and(|name| covered.contains(name))
-                        || is_present(&files, &origins, file, |artifact| artifact.complete)
-                };
                 if let Group::Further(id) = wanted {
-                    if set.files().iter().all(arrived) {
-                        let Some(proven) = prove(context, &origins, &set, &known, &files).await?
-                        else {
-                            continue;
-                        };
-                        settled.insert(*id);
-                        if members.iter().any(|part| part.2.leads_to(id)) {
-                            match_parity_names(
-                                context,
-                                &scopes,
-                                &origins,
-                                &set,
-                                &covered,
-                                &mut files,
-                                &mut unknown,
-                            )
+                    // A file with the name of a described file arrived, also if this set describes
+                    // another version of it. Under another name, only the content shows it.
+                    let mut arrived = true;
+                    let mut whole = true;
+                    for file in set.files() {
+                        let block_size = Some(set.block_size());
+                        let downloads = files.values().chain(&replaced);
+                        let same = arrivals
+                            .has(context, &origins, (file, block_size), downloads)
                             .await?;
-                            for file in set.files() {
-                                if let Ok(name) = std::str::from_utf8(&file.name) {
-                                    if files.get(name).is_some_and(|artifact| {
-                                        proven.contains(&(
-                                            artifact.scope.clone(),
-                                            artifact.key.clone(),
-                                            file.md5,
-                                        ))
-                                    }) {
-                                        covered.insert(name.to_owned());
+                        whole &= same;
+                        arrived &= same
+                            || std::str::from_utf8(&file.name)
+                                .is_ok_and(|name| covered.contains(name))
+                            || is_named(&files, file, |artifact| artifact.complete);
+                    }
+                    if arrived {
+                        if whole {
+                            settled.insert(*id);
+                            if members.iter().any(|part| part.2.leads_to(id)) {
+                                match_parity_names(
+                                    context,
+                                    &scopes,
+                                    &origins,
+                                    &set,
+                                    &covered,
+                                    &mut files,
+                                    &mut unknown,
+                                )
+                                .await?;
+                                for file in set.files() {
+                                    if let Ok(name) = std::str::from_utf8(&file.name) {
+                                        if files.get(name).is_some_and(|artifact| {
+                                            arrivals.is_proven(artifact)
+                                                && artifact.is_described(&origins, file)
+                                        }) {
+                                            covered.insert(name.to_owned());
+                                        }
                                     }
                                 }
                             }
@@ -1966,7 +1974,7 @@ impl Pipeline {
                         continue;
                     }
                 }
-                known.extend(set.files().iter().map(|file| (file.length, file.md5)));
+                arrivals.verify(set.files());
                 if !claimed.claim(set.files()) {
                     return failed::unrepairable(
                         "PAR2 names two different files the same",
@@ -2253,22 +2261,29 @@ impl Pipeline {
             .await?;
             let listed = std::mem::take(&mut lists.proven);
             let proven = |name: &str| covered.contains(name) || listed.contains(name);
+            // A set that cannot be read can still name a file that never arrived.
+            let mut absent = false;
+            for file in &lost {
+                absent |= !is_named(&files, file, |_| true)
+                    && !arrivals
+                        .has(context, &origins, (file, None), files.values())
+                        .await?;
+            }
             // A volume that no set accounts for may describe the files that no set covers. Its name
             // proves nothing, because two sets can share a base name. A file with the size of a
             // described file can be a damaged copy of it. Only the checksums of its articles show that
             // it is what was posted.
             let doubtful = |name: &str, file: &Artifact| {
                 !proven(name)
+                    && !arrivals.is_proven(file)
                     && (unread && !strays.contains(&file.scope)
                         || !file.checked && sizes.contains(&file.bytes))
             };
-            // A set that cannot be read can still name a file that never arrived.
-            let present = |file: &nzb_par2::File| is_present(&files, &origins, file, |_| true);
             // What lent its blocks is not unpacked, so no archive checksum vouches for it. An archive
             // can have damage that unpacking does not find.
             let failed = unknown != 0
                 || files.is_empty()
-                || !lost.iter().all(present)
+                || absent
                 || files.len() > MAX_FILES
                 || files.iter().any(|(name, file)| {
                     !file.complete
@@ -4271,19 +4286,15 @@ pub(crate) fn parity_name(name: &str) -> Option<String> {
     Some(stem.to_owned())
 }
 
-/// Whether a file that PAR2 describes is among the files that are accepted, by its name or by its
-/// length and first 16 KiB. PAR2 files are not published, so none of them is missing.
-fn is_present(
+/// Whether an accepted file has the name of a file that PAR2 describes. PAR2 files are not published, so
+/// none of them is missing.
+fn is_named(
     files: &BTreeMap<String, Artifact>,
-    origins: &Downloads,
     file: &nzb_par2::File,
     accept: impl Fn(&Artifact) -> bool,
 ) -> bool {
     std::str::from_utf8(&file.name)
-        .is_ok_and(|name| parity_name(name).is_some() || files.get(name).is_some_and(&accept))
-        || files
-            .values()
-            .any(|artifact| accept(artifact) && artifact.is_described(origins, file))
+        .is_ok_and(|name| parity_name(name).is_some() || files.get(name).is_some_and(accept))
 }
 
 /// Starts the key of volumes that share only a name: other files, or volumes that lost their first
@@ -4425,39 +4436,6 @@ fn reusable(checked: &[CheckedFile]) -> usize {
             total <= REUSE_BYTES
         })
         .count()
-}
-
-/// The downloads that are files of this set, each by its scope, its key and the MD5 of the file.
-/// `None` if a file is neither a download by its whole checksum nor `known` from an earlier set.
-async fn prove(
-    context: &Phase<'_>,
-    downloads: &Downloads,
-    set: &RecoverySet<'_>,
-    known: &BTreeSet<(u64, [u8; 16])>,
-    files: &BTreeMap<String, Artifact>,
-) -> Result<Option<BTreeSet<(String, String, [u8; 16])>>> {
-    let mut proven = BTreeSet::new();
-    for file in set.files() {
-        let mut found = known.contains(&(file.length, file.md5));
-        if let Some(checksum) = file.checksum(set.block_size()) {
-            for artifact in files.values() {
-                if artifact.complete
-                    && artifact.is_described(downloads, file)
-                    && checksum.matches(
-                        artifact.bytes,
-                        checks::sfv_crc(context, artifact, None).await?,
-                    )
-                {
-                    found = true;
-                    proven.insert((artifact.scope.clone(), artifact.key.clone(), file.md5));
-                }
-            }
-        }
-        if !found {
-            return Ok(None);
-        }
-    }
-    Ok(Some(proven))
 }
 
 /// Gives each download with the length and the first 16 KiB of a PAR2 file the name of that file.
