@@ -1,3 +1,6 @@
+import argparse
+from contextlib import redirect_stdout
+import io
 import os
 from pathlib import Path
 import shutil
@@ -7,6 +10,7 @@ from unittest.mock import patch
 
 import deployment
 import origin
+import prodproof
 import proof
 import triage
 from test_prodproof import FakeLease, FakeWorld
@@ -139,6 +143,39 @@ class WindowTest(unittest.TestCase):
             self.new_run().preflight()
         self.assertIn(receipt["tag"], failure.exception.reason)
         self.assertIn("recover", failure.exception.reason)
+
+    def test_a_window_left_open_puts_recover_before_the_advice_for_the_first_failure(self):
+        sql = self.world.sql
+
+        def lose_clear(database, query, *params):
+            if "SET dispatch_tag = NULL" in query:
+                raise ConnectionError("POST /query: TimeoutError")
+            return sql(database, query, *params)
+
+        self.world.sql, self.world.window_fault = lose_clear, "applied"
+        run = self.new_run(["zip"]).execute()
+        self.assert_window_open(run)
+        self.assertEqual(triage.classify(run["failure"])["action"], "re-run once; escalate if it repeats")
+        path = self.root / "receipt.json"
+        receipt = {"command": "run", "target": "staging", "ok": False, "proof": run, "failure": run["failure"]}
+        args = argparse.Namespace(receipt=str(path), config=str(self.root / "no-config.json"))
+        with redirect_stdout(io.StringIO()) as out:
+            prodproof.finish(receipt, path, None)
+            prodproof.cmd_triage(args)
+            args.receipt = str(self.root / "run" / "receipt.json")
+            prodproof.cmd_triage(args)
+        verdict, *advice = out.getvalue().splitlines()
+        self.assertIn("step=configure class=transient next=recover", verdict)
+        self.assertEqual(len(advice), 2)
+        for line in advice:
+            self.assertIn('class=transient by=rule action="run recover for this run first; then re-run once', line)
+
+    def test_a_regression_stays_a_regression_when_cleanup_needs_recover(self):
+        failure = {"step": "readback", "reason": "zip: SHA-256 mismatch"}
+        for errors, action in (([], "block the release"), (["x; run recover"], "run recover for this run first; then block")):
+            result = triage.advise({"failure": failure, "cleanup_errors": errors})
+            self.assertEqual(result["class"], "regression")
+            self.assertTrue(result["action"].startswith(action), result)
 
     def test_lost_clear_response_is_confirmed_before_resume(self):
         self.world.on_readback = lambda: setattr(self.world, "window_fault", "applied")
