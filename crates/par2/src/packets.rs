@@ -258,10 +258,21 @@ enum Find {
     Sets,
 }
 
+/// The sets that a volume has packets of.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct VolumeSets {
+    /// The sets of which it has an intact Main or file description packet. Packets inside an intact
+    /// recovery slice do not count.
+    pub shown: BTreeSet<Digest>,
+    /// The sets that any packet header names. No checksum proves them, so they only tell which known
+    /// sets the volume can have packets of, such as a recovery slice.
+    pub named: BTreeSet<Digest>,
+}
+
 #[derive(Default)]
 struct Index {
     id: Option<Digest>,
-    sets: BTreeSet<Digest>,
+    sets: VolumeSets,
     main: Option<Main>,
     files: BTreeMap<Digest, File>,
     checksums: BTreeMap<Digest, Vec<SliceChecksum>>,
@@ -353,14 +364,13 @@ impl<'a> RecoverySet<'a> {
         }
     }
 
-    /// The IDs of the sets of which a volume has an intact Main or file description packet. The
-    /// first packet header proves nothing, because its checksum may not match, and one file can hold
-    /// the packets of several sets. Packets inside an intact recovery slice do not count.
+    /// The IDs of the sets that a volume has packets of. The first packet header proves nothing,
+    /// because its checksum may not match, and one file can hold the packets of several sets.
     pub async fn find_sets(
         store: &impl RangeStore,
         volume: &StagedArtifact,
         cancel: &CancellationToken,
-    ) -> Result<BTreeSet<Digest>> {
+    ) -> Result<VolumeSets> {
         let mut index = Index::default();
         let mut reader = Window::new(store, volume);
         index
@@ -481,6 +491,9 @@ impl Index {
                 continue;
             }
             let packet_type: &[u8; 16] = &array_at(&header, 48);
+            if find == Find::Sets && self.sets.named.len() < MAX_FILES {
+                self.sets.named.insert(set_id);
+            }
             if find == Find::Sets && packet_type == RECOVERY {
                 let inside = slice
                     .as_ref()
@@ -494,7 +507,7 @@ impl Index {
                 Find::Set => true,
                 Find::Main => packet_type == MAIN,
                 Find::Sets => {
-                    [MAIN, FILE_DESC].contains(&packet_type) && !self.sets.contains(&set_id)
+                    [MAIN, FILE_DESC].contains(&packet_type) && !self.sets.shown.contains(&set_id)
                 }
             };
             if !wanted {
@@ -576,7 +589,7 @@ impl Index {
             }
             position = end;
             if find == Find::Sets {
-                self.sets.insert(set_id);
+                self.sets.shown.insert(set_id);
                 continue;
             }
             if packet_type != RECOVERY {

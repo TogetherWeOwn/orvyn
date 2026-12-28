@@ -109,6 +109,7 @@ impl Pipeline {
             let mut files = BTreeMap::new();
             let mut sets = BTreeMap::<_, Vec<_>>::new();
             let mut lent = Vec::new();
+            let mut mixed = Vec::new();
             let mut parity_count = 0;
             let manifest = context.read_manifest(source).await?;
             let any_parity = manifest
@@ -148,18 +149,21 @@ impl Pipeline {
                         named_set = nzb_par2::probe_set_id(&prefix).is_some();
                         Some(staged)
                     };
-                    let ids = match &volume {
+                    let found = match &volume {
                         Some(volume) => context.parity_sets(volume).await?,
-                        None => BTreeSet::new(),
+                        None => nzb_par2::VolumeSets::default(),
                     };
-                    if ids.is_empty() {
+                    if found.shown.is_empty() {
                         lent.push(LentVolume {
                             directory,
                             named_set,
                             volume,
                         });
                     } else {
-                        for id in ids {
+                        for &id in found.named.difference(&found.shown) {
+                            mixed.push(((directory.clone(), id), volume.clone()));
+                        }
+                        for id in found.shown {
                             sets.entry((directory.clone(), id))
                                 .or_default()
                                 .extend(volume.clone());
@@ -175,6 +179,12 @@ impl Pipeline {
             }
             if !any_parity {
                 return Ok(ExtractedVerification::Changed(false));
+            }
+            // A volume that shows one set can also hold recovery slices of another.
+            for (key, volume) in mixed {
+                if let Some(volumes) = sets.get_mut(&key) {
+                    volumes.extend(volume);
+                }
             }
             if sets.len() > MAX_EXTRACTED_PARITY_SETS {
                 return Err(error("too many PAR2 volumes in extracted output"));

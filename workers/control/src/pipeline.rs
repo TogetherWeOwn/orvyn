@@ -19,6 +19,7 @@ use nzb_core::{
 use nzb_index::NzbDocument;
 use nzb_par2::{
     workers::ServiceExecutor, CheckedFile, Damaged, DownloadDigest, FileNames, RecoverySet,
+    VolumeSets,
 };
 use nzb_storage::{
     cleanup_job,
@@ -815,7 +816,7 @@ impl Phase<'_> {
     }
 
     /// The IDs of the PAR2 sets that a volume holds packets of.
-    async fn parity_sets(&self, volume: &StagedArtifact) -> Result<BTreeSet<[u8; 16]>> {
+    async fn parity_sets(&self, volume: &StagedArtifact) -> Result<VolumeSets> {
         RecoverySet::find_sets(&self.store, volume, &self.cancel)
             .await
             .map_err(|err| error(err.to_string()))
@@ -1826,7 +1827,7 @@ impl Pipeline {
                 if let Some((staged, prefix, _)) = probe {
                     if parity_key(&artifact.name, &prefix).is_some() {
                         let sets = context.parity_sets(&staged).await?;
-                        groups.extend(&sets);
+                        groups.extend(&sets.shown);
                         volumes.push((staged, artifact, sets));
                         continue;
                     }
@@ -1871,7 +1872,7 @@ impl Pipeline {
                 // A volume that shows no set can hold recovery slices of any set.
                 let members: Vec<_> = volumes
                     .iter()
-                    .filter(|(_, _, sets)| sets.is_empty() || sets.contains(&id))
+                    .filter(|(_, _, sets)| sets.shown.is_empty() || sets.named.contains(&id))
                     .collect();
                 let staged: Vec<_> = members.iter().map(|(staged, ..)| staged).collect();
                 let read = RecoverySet::read_set(&context.store, id, &staged, &context.cancel);

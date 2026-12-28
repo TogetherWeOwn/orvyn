@@ -10,7 +10,7 @@ mod volumes;
 pub mod workers;
 
 pub use identify::FileChecksum;
-pub use packets::{probe_set_id, File, FileNames, RecoverySet, SliceChecksum};
+pub use packets::{probe_set_id, File, FileNames, RecoverySet, SliceChecksum, VolumeSets};
 pub use repair::{InlineExecutor, PartJob, RepairPlan, Span, StripeExecutor, StripeJob};
 pub use verify::{BlockStatus, FileStatus, Verification};
 pub use verify_stripes::{
