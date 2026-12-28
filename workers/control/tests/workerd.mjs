@@ -6333,6 +6333,46 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
       }
     }
   }
+  // Two described files can have the same content. One download does not show that both arrived.
+  {
+    const same = Buffer.from("matching data");
+    const [x, left, right, odd] = [["x.bin", Buffer.from("other data")], ...["left.bin", "right.bin", "odd.bin"].map((name) => [name, same])];
+    const index = ["x.par2", par2Index([x])];
+    for (const header of ["own", "other"]) {
+      const volume = (name, described, recovery = true) => {
+        const body = Buffer.concat([par2Index(described), ...(recovery ? [par2Index(described, 4096, true)] : [])]);
+        if (header === "other") index[1].copy(body, 32, 32, 48);
+        return [name, body];
+      };
+      const pair = volume("pair.par2", [left, right]);
+      const kept = header === "other" ? [pair] : [];
+      const rows = {
+        "one missing": [[x, left, index, pair], [x, left, right, ...kept]],
+        "one missing, volume first": [[pair, x, left, index], [x, left, right, ...kept]],
+        "both present": [[x, left, right, index, pair], [x, left, right, ...kept]],
+      };
+      if (header === "other") {
+        const [bare, first, second] = [volume("pair.par2", [left, right], false), volume("left.par2", [left]), volume("right.par2", [right])];
+        const nameless = ["pair.par2", withoutMain(bare[1])];
+        const known = ["left.par2", par2Index([left])];
+        Object.assign(rows, {
+          "one missing, no recovery": [[x, left, index, bare], [x, left, right, bare]],
+          "one missing, no Main packet": [[x, left, index, nameless], [x, left, right, nameless]],
+          "both present, no Main packet": [[x, left, right, index, nameless], [x, left, right, nameless]],
+          "one renamed, one missing": [[x, odd, index, pair], [x, odd, right, pair]],
+          "one set each, right missing": [[x, left, index, first, second], [x, left, right, first, second]],
+          "one set each, left missing": [[x, right, index, first, second], [x, left, right, first, second]],
+          "other set is used": [[x, left, index, known, second], [x, left, right, second]],
+          "both missing": [[x, index, pair], [x, left, right, pair]],
+          "both missing, no recovery": [[x, index, bare], "fails"],
+        });
+      }
+      for (const [label, [posted, expected]] of Object.entries(rows)) {
+        posted.forEach((file, number) => parts.set(`<same-${number}>`, file));
+        await check(`same ${label}, ${header}`, posted.map((_, number) => `same-${number}`), expected);
+      }
+    }
+  }
   // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
   for (const [holds, recovery] of [["an index", false], ["an index and recovery", true]]) {
     const members = [inner, ["inner.par2", par2Index([inner], 64, recovery)]];
