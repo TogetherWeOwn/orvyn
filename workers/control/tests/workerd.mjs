@@ -6162,6 +6162,9 @@ const firstPacket = (body, type) => {
   return body.subarray(at, at + Number(body.readBigUInt64LE(at + 8)));
 };
 
+// A byte in each part of a recovery slice that starts its volume.
+const sliceDamage = { magic: 0, length: 8, checksum: 16, "set ID": 32, type: 48, exponent: 64, padding: 4150 };
+
 // The first header of a volume can name another set. Its other packets show what it describes.
 async function misplacedVolumeSmoke(bucket, published, mode) {
   const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
@@ -6238,6 +6241,13 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
       parts.set("<one-block-recovery>", ["disc.vol0+1.par2", par2Index([disc], 4096, true)]);
       await check(`one block that holds ${holds}${unpacked ? ", unpacked" : ""}`, ["one-block", "one-block-index", "one-block-recovery"],
         unpacked ? members.map(([path, body]) => [`disc/${path}`, body]) : [disc], unpacked ? { pp: "3" } : {});
+      if (recovery || unpacked) continue;
+      for (const [part, at] of Object.entries(sliceDamage)) {
+        const volume = ["disc.vol0+1.par2", Buffer.from(parts.get("<one-block-recovery>")[1])];
+        volume[1][at] ^= 1;
+        parts.set("<one-block-damaged>", volume);
+        await check(`one block, slice with a damaged ${part}`, ["one-block", "one-block-index", "one-block-damaged"], [disc, volume]);
+      }
     }
   }
   // Nothing can rebuild what it describes, but it names the missing file.
@@ -7153,6 +7163,8 @@ async function extractedParitySmoke(bucket, staging, settings) {
     ["one block that holds an index", [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", par2Index([disc], 4096, true)]], [disc]],
     ...[["first", mixed], ["last", mixed.toReversed()]].map(([order, packets]) => [`slice ${order} in a volume of another set`,
       [...other, ["combined.par2", Buffer.concat(packets)], ["extra.par2", par2Index([extra])]], [other[0], extra]]),
+    ...Object.entries(sliceDamage).map(([part, at]) => [`one block, slice with a damaged ${part}`, [disc, ["disc.par2", par2Index([disc])],
+      ["disc.vol0+1.par2", changed(par2Index([disc], 4096, true), (copy) => { copy[at] ^= 1; })]], [disc]]),
     ["two sets of one file in one volume", [other[0], ["a.par2", Buffer.concat([small, large])]], [other[0]]],
     ["two sets of one file in two volumes", [other[0], ["a.par2", small], ["b.par2", large]], [other[0]]],
     [disagree, [other[0], ["a.par2", Buffer.concat([small, par2Index([["a.bin", note[1]]])])]], null],
