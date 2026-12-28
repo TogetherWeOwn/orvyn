@@ -6,6 +6,7 @@ import hashlib
 from http.client import HTTPMessage
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -68,7 +69,10 @@ class FakeControlService:
     def __init__(self, plan, operator_paused=False):
         self.plan = plan
         self.operator_paused = operator_paused
-        self.paused = 1 if operator_paused else 0
+        self.queue = sqlite3.connect(":memory:")
+        self.queue.row_factory = sqlite3.Row
+        self.queue.execute("CREATE TABLE queue_control (id INTEGER, paused INTEGER, pause_until INTEGER, dispatch_tag TEXT)")
+        self.queue.execute("INSERT INTO queue_control (id, paused) VALUES (1, ?)", (operator_paused,))
         self.settings_locked = False
         self.advance_revision_on_noop = True
         self.omit_put_revision_header = False
@@ -98,6 +102,10 @@ class FakeControlService:
         self.on_before_put = None
         self.on_after_put = None
         self.on_before_resume = None
+
+    @property
+    def paused(self):
+        return self.queue.execute("SELECT paused FROM queue_control WHERE id = 1").fetchone()[0]
 
     def fixture_installed(self):
         return any(f"{server['host']}:{server['port']}" == FIXTURE_KEY for server in self.config["servers"])
@@ -183,6 +191,8 @@ class FakeControlService:
             return 200, json_headers(), json.dumps({"queue": {"slots": []}}).encode()
         if path == "/api" and method == "POST" and query.get("mode") in ("pause", "resume"):
             return self._handle_queue_mode(url, query["mode"])
+        if path == "/api" and method == "POST" and query.get("mode") == "rss_now":
+            return 200, json_headers(), json.dumps({"status": True}).encode()
         if path == "/api/admin" and method == "GET":
             return 200, json_headers(), json.dumps({"post_processing_paused": False}).encode()
         raise AssertionError(f"unexpected endpoint {method} {url}")
@@ -262,7 +272,7 @@ class FakeControlService:
 
     def _handle_queue_mode(self, url, mode):
         if mode == "pause":
-            self.paused = 1
+            self.queue.execute("UPDATE queue_control SET paused = 1 WHERE id = 1")
             self._check_safety("pause")
             return 200, json_headers(), json.dumps({"status": True}).encode()
         if self.on_before_resume:
@@ -274,7 +284,7 @@ class FakeControlService:
             raise ConnectionError("POST /api?mode=resume: connection dropped")
         if fault == "stuck_paused":
             return 200, json_headers(), json.dumps({"status": True}).encode()
-        self.paused = 0
+        self.queue.execute("UPDATE queue_control SET paused = 0 WHERE id = 1")
         self.resumes += 1
         self._check_safety("resume")
         if fault == "commit_lost":
@@ -300,8 +310,8 @@ class FakeControlService:
         pass
 
     def sql(self, database, query, *params):
-        if "FROM queue_control" in query:
-            return [{"paused": self.paused, "pause_until": None}]
+        if "queue_control" in query:
+            return [dict(row) for row in self.queue.execute(query, params)]
         return []
 
 
@@ -335,6 +345,7 @@ class Harness:
         self.tgt = target.Target("staging", self.operator["targets"]["staging"], self.plan)
 
     def close(self):
+        self.service.queue.close()
         self.tmp.cleanup()
 
     def new_run(self):
