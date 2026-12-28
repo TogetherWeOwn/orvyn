@@ -166,6 +166,7 @@ jobs:
             [[ -z $(git diff --no-renames --diff-filter=d --name-only "$BASE_SHA" -- workers/control/migrations/) ]] || exit 1
             echo "Main can be ahead of production. Checking against every release that can be live."
             releases=$(bash .github/scripts/live-release.sh)
+            node .github/scripts/removed-migrations.cjs "$BASE_SHA" "$releases" workers/control/migrations/
             for live in $releases; do
               node .github/scripts/check-migrations.cjs "$live"
             done
