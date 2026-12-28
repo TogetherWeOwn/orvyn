@@ -6156,6 +6156,12 @@ const withoutMain = (body) => {
   return copy;
 };
 
+// The first packet of a type in a PAR2 file.
+const firstPacket = (body, type) => {
+  const at = body.indexOf(`PAR 2.0\0${type}`, 0, "latin1") - 48;
+  return body.subarray(at, at + Number(body.readBigUInt64LE(at + 8)));
+};
+
 // The first header of a volume can name another set. Its other packets show what it describes.
 async function misplacedVolumeSmoke(bucket, published, mode) {
   const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
@@ -6212,6 +6218,15 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
   const both = ["both.par2", Buffer.concat([own, par2Index([extra]), par2Index([extra], 4096, true)])];
   parts.set("<misplaced-both>", both);
   await check("two sets in one file", ["misplaced-a", "misplaced-both"], [["a.bin", sharedBytes], extra, both]);
+  // A recovery slice can be in a volume that describes only files of another set.
+  const mixed = [firstPacket(par2Index([extra], 4096, true), "RecvSlic"), firstPacket(own, "FileDesc")];
+  parts.set("<mixed-index>", ["extra.par2", par2Index([extra])]);
+  for (const [order, packets] of [["first", mixed], ["last", mixed.toReversed()]]) {
+    const combined = ["combined.par2", Buffer.concat(packets)];
+    parts.set("<mixed-volume>", combined);
+    await check(`slice ${order} in a volume of another set`, ["misplaced-a", "mixed-index", "mixed-volume", "misplaced-a-par2"],
+      [["a.bin", sharedBytes], extra, combined]);
+  }
   // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
   const inner = ["inner.txt", Buffer.from("a file inside the container")];
   for (const [holds, recovery] of [["an index", false], ["an index and recovery", true]]) {
@@ -7120,6 +7135,8 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const inner = ["inner.txt", Buffer.from("a file inside the container")];
   const disc = ["disc.bin", storedZip([inner, ["inner.par2", par2Index([inner], 64)]])];
   const [small, large] = [par2Index([other[0]]), par2Index([other[0]], 8192)];
+  const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
+  const mixed = [firstPacket(par2Index([extra], 4096, true), "RecvSlic"), firstPacket(other[1][1], "FileDesc")];
   const disagree = "two sets that name different files the same";
   const verdicts = {};
   const mismatches = [];
@@ -7134,6 +7151,8 @@ async function extractedParitySmoke(bucket, staging, settings) {
     ["two sets in one volume that lost its first packet",
       [other[0], alpha, ["both.par2", headless(Buffer.concat([other[1][1], other[1][1], recovery[1]]))]], [alpha, beta, other[0]]],
     ["one block that holds an index", [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", par2Index([disc], 4096, true)]], [disc]],
+    ...[["first", mixed], ["last", mixed.toReversed()]].map(([order, packets]) => [`slice ${order} in a volume of another set`,
+      [...other, ["combined.par2", Buffer.concat(packets)], ["extra.par2", par2Index([extra])]], [other[0], extra]]),
     ["two sets of one file in one volume", [other[0], ["a.par2", Buffer.concat([small, large])]], [other[0]]],
     ["two sets of one file in two volumes", [other[0], ["a.par2", small], ["b.par2", large]], [other[0]]],
     [disagree, [other[0], ["a.par2", Buffer.concat([small, par2Index([["a.bin", note[1]]])])]], null],
