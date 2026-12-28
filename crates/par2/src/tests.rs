@@ -332,11 +332,9 @@ fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
             append_packet(&mut mixed, &other, b"PAR 2.0\0Main\0\0\0\0", &main);
             let mixed = job.stage("mixed", stream::iter([Ok(mixed)])).await?;
             let found = RecoverySet::find_sets(&storage, &mixed, &cancel).await;
-            let expected = VolumeSets {
-                shown: BTreeSet::from([other]),
-                named: BTreeSet::from([first, other]),
-            };
-            assert_eq!(found.unwrap(), expected);
+            let found = found.unwrap();
+            assert_eq!(found.shown, BTreeSet::from([other]));
+            assert_eq!(found.named, BTreeSet::from([first, other]));
 
             let mut named = PARITY.to_vec();
             while let Some(at) = memchr::memmem::find(&named, b"PAR 2.0\0Main") {
@@ -359,6 +357,28 @@ fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
         },
     ))
     .unwrap();
+}
+
+async fn shown(
+    storage: &support::Memory,
+    volume: &StagedArtifact,
+    files: &[&StagedArtifact],
+) -> BTreeSet<[u8; 16]> {
+    let cancel = CancellationToken::new();
+    let mut sets = [RecoverySet::find_sets(storage, volume, &cancel)
+        .await
+        .unwrap()];
+    let mut embedded = Embedded::new(sets.iter_mut());
+    for file in files
+        .iter()
+        .filter(|file| embedded.may_be_in(file.bytes()))
+        .collect::<Vec<_>>()
+    {
+        embedded.look_in(storage, file, &cancel).await.unwrap();
+    }
+    embedded.finish(sets.iter_mut());
+    let [sets] = sets;
+    sets.shown
 }
 
 #[test]
@@ -435,15 +455,43 @@ fn packets_inside_an_intact_recovery_slice_show_no_set() {
                     vec![inner, outer, other],
                 ),
             ];
+            let file = job
+                .stage("file", stream::iter([Ok(PARITY.to_vec())]))
+                .await?;
             for (label, bytes, expected) in cases {
                 let volume = job.stage(label, stream::iter([Ok(bytes)])).await?;
-                let found = RecoverySet::find_sets(&storage, &volume, &cancel).await;
+                let found = shown(&storage, &volume, &[]).await;
+                assert_eq!(found, BTreeSet::from_iter(expected), "{label}");
+                if label != "own packets after it" {
+                    let found = shown(&storage, &volume, &[&file]).await;
+                    assert!(!found.contains(&inner), "{label}, with the file");
+                    assert!(found.contains(&outer), "{label}, with the file");
+                }
+            }
+            // The file explains its packets wherever the slice is damaged.
+            for at in [0, 8, 16, 32, 48, 64] {
+                let mut bytes = whole.clone();
+                bytes[at] ^= 1;
+                let volume = job
+                    .stage(&format!("damaged-{at}"), stream::iter([Ok(bytes)]))
+                    .await?;
+                let found = shown(&storage, &volume, &[]).await;
+                assert_eq!(found, BTreeSet::from([inner, outer, other]), "byte {at}");
+                let found = shown(&storage, &volume, &[&file]).await;
                 assert_eq!(
-                    found.unwrap().shown,
-                    BTreeSet::from_iter(expected),
-                    "{label}"
+                    found,
+                    BTreeSet::from([outer, other]),
+                    "byte {at}, with the file"
                 );
             }
+            // There is no room for a slice before packets that the volume holds itself.
+            let own = job
+                .stage("own", stream::iter([Ok(covering(PARITY))]))
+                .await?;
+            assert_eq!(
+                shown(&storage, &own, &[&file]).await,
+                BTreeSet::from([inner])
+            );
             Ok(())
         },
     ))
@@ -483,8 +531,8 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
                 [0, 1, 2].map(|number| set.holds(number)),
                 [Some(true), None, Some(true)]
             );
-            let found = RecoverySet::find_sets(&storage, &volume, &cancel).await;
-            assert_eq!(found.unwrap().shown, BTreeSet::from([set.id()]));
+            let found = shown(&storage, &volume, &[]).await;
+            assert_eq!(found, BTreeSet::from([set.id()]));
             let found = RecoverySet::find_sets(&storage, &unreadable, &cancel).await;
             assert!(matches!(found, Err(Error::Storage(_))), "{found:?}");
             Ok(())

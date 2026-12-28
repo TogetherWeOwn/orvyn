@@ -109,7 +109,7 @@ impl Pipeline {
             let mut files = BTreeMap::new();
             let mut sets = BTreeMap::<_, Vec<_>>::new();
             let mut lent = Vec::new();
-            let mut mixed = Vec::new();
+            let mut found = Vec::new();
             let mut parity_count = 0;
             let manifest = context.read_manifest(source).await?;
             let any_parity = manifest
@@ -149,26 +149,16 @@ impl Pipeline {
                         named_set = nzb_par2::probe_set_id(&prefix).is_some();
                         Some(staged)
                     };
-                    let found = match &volume {
+                    let shows = match &volume {
                         Some(volume) => context.parity_sets(volume).await?,
                         None => nzb_par2::VolumeSets::default(),
                     };
-                    if found.shown.is_empty() {
-                        lent.push(LentVolume {
-                            directory,
-                            named_set,
-                            volume,
-                        });
-                    } else {
-                        for &id in found.named.difference(&found.shown) {
-                            mixed.push(((directory.clone(), id), volume.clone()));
-                        }
-                        for id in found.shown {
-                            sets.entry((directory.clone(), id))
-                                .or_default()
-                                .extend(volume.clone());
-                        }
-                    }
+                    let volume = LentVolume {
+                        directory,
+                        named_set,
+                        volume,
+                    };
+                    found.push((volume, shows));
                     if !keep_parity {
                         continue;
                     }
@@ -179,6 +169,34 @@ impl Pipeline {
             }
             if !any_parity {
                 return Ok(ExtractedVerification::Changed(false));
+            }
+            // A set belongs to one directory.
+            let directories: BTreeSet<_> = found
+                .iter()
+                .map(|(part, _)| part.directory.clone())
+                .collect();
+            for directory in directories {
+                let shows = found
+                    .iter_mut()
+                    .filter(|(part, _)| part.directory == directory)
+                    .map(|(_, shows)| shows)
+                    .collect();
+                context.settle_sets(&scopes, &files, shows).await?;
+            }
+            let mut mixed = Vec::new();
+            for (part, shows) in found {
+                if shows.shown.is_empty() {
+                    lent.push(part);
+                    continue;
+                }
+                for &id in shows.named.difference(&shows.shown) {
+                    mixed.push(((part.directory.clone(), id), part.volume.clone()));
+                }
+                for id in shows.shown {
+                    sets.entry((part.directory.clone(), id))
+                        .or_default()
+                        .extend(part.volume.clone());
+                }
             }
             // A volume that shows one set can also hold recovery slices of another.
             for (key, volume) in mixed {

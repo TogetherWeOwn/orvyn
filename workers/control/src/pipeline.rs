@@ -18,8 +18,8 @@ use nzb_core::{
 };
 use nzb_index::NzbDocument;
 use nzb_par2::{
-    workers::ServiceExecutor, CheckedFile, Damaged, DownloadDigest, FileNames, RecoverySet,
-    VolumeSets,
+    workers::ServiceExecutor, CheckedFile, Damaged, DownloadDigest, Embedded, FileNames,
+    RecoverySet, VolumeSets,
 };
 use nzb_storage::{
     cleanup_job,
@@ -820,6 +820,35 @@ impl Phase<'_> {
         RecoverySet::find_sets(&self.store, volume, &self.cancel)
             .await
             .map_err(|err| error(err.to_string()))
+    }
+
+    /// Decides which volumes show sets of their own, and not of a posted file that a damaged recovery
+    /// slice is a copy of.
+    async fn settle_sets(
+        &self,
+        scopes: &StagedScopes,
+        files: &BTreeMap<String, Artifact>,
+        mut sets: Vec<&mut VolumeSets>,
+    ) -> Result<()> {
+        let mut embedded = Embedded::new(sets.iter_mut().map(|sets| &mut **sets));
+        let mut budget = stand_in::IDENTIFY_BYTES;
+        for (name, file) in files {
+            if file.bytes == 0
+                || file.bytes > budget
+                || parity_name(name).is_some()
+                || !embedded.may_be_in(file.bytes)
+            {
+                continue;
+            }
+            budget -= file.bytes;
+            let staged = self.open_from(scopes, file).await?;
+            embedded
+                .look_in(&self.store, &staged, &self.cancel)
+                .await
+                .map_err(|err| error(err.to_string()))?;
+        }
+        embedded.finish(sets.into_iter());
+        Ok(())
     }
 
     async fn open_archive(&self, archive: &Archive) -> Result<Vec<StagedArtifact>> {
@@ -1827,7 +1856,6 @@ impl Pipeline {
                 if let Some((staged, prefix, _)) = probe {
                     if parity_key(&artifact.name, &prefix).is_some() {
                         let sets = context.parity_sets(&staged).await?;
-                        groups.extend(&sets.shown);
                         volumes.push((staged, artifact, sets));
                         continue;
                     }
@@ -1851,6 +1879,11 @@ impl Pipeline {
                 if files.insert(artifact.name.clone(), artifact).is_some() {
                     return Err(error("output filenames collide"));
                 }
+            }
+            let found = volumes.iter_mut().map(|(_, _, sets)| sets).collect();
+            context.settle_sets(&scopes, &files, found).await?;
+            for (_, _, sets) in &volumes {
+                groups.extend(&sets.shown);
             }
             let scope = format!("{}-repair", self.id);
             let journal = context.journal();

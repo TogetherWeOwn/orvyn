@@ -15,6 +15,8 @@ const IFSC: &[u8; 16] = b"PAR 2.0\0IFSC\0\0\0\0";
 const CREATOR: &[u8; 16] = b"PAR 2.0\0Creator\0";
 pub(crate) const RECOVERY: &[u8; 16] = b"PAR 2.0\0RecvSlic";
 const HEADER: usize = 64;
+/// The header and the exponent of a recovery slice.
+const SLICE_START: u64 = HEADER as u64 + 4;
 const MAX_NAME: usize = 4096;
 const MAX_CREATOR: usize = 4096;
 
@@ -267,6 +269,89 @@ pub struct VolumeSets {
     /// The sets that any packet header names. No checksum proves them, so they only tell which known
     /// sets the volume can have packets of, such as a recovery slice.
     pub named: BTreeSet<Digest>,
+    /// Intact packets of sets that are not shown, in places where they can also be of a file that a
+    /// damaged recovery slice is a copy of. `Embedded` decides which.
+    doubtful: Vec<Doubtful>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Doubtful {
+    header: [u8; HEADER],
+    position: u64,
+    volume_bytes: u64,
+}
+
+/// Finds the doubtful packets of the volumes of one job that belong to a posted file.
+///
+/// With one block, a recovery slice is a copy of the file, so it holds the PAR2 packets in that
+/// file. If the slice is damaged, nothing in its volume shows where it starts or ends. The file does.
+#[derive(Debug)]
+pub struct Embedded(BTreeMap<[u8; HEADER], Vec<(usize, Doubtful)>>);
+
+impl Embedded {
+    pub fn new<'a>(volumes: impl Iterator<Item = &'a mut VolumeSets>) -> Self {
+        let mut shown = BTreeSet::new();
+        let mut packets: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (number, volume) in volumes.enumerate() {
+            shown.extend(volume.shown.iter().copied());
+            for packet in volume.doubtful.drain(..) {
+                packets
+                    .entry(packet.header)
+                    .or_default()
+                    .push((number, packet));
+            }
+        }
+        packets.retain(|header, _| !shown.contains(&array_at::<16>(header, 32)));
+        Self(packets)
+    }
+
+    /// Whether a file of this size can hold a packet that is still in doubt.
+    pub fn may_be_in(&self, bytes: u64) -> bool {
+        self.0
+            .values()
+            .flatten()
+            .any(|(_, packet)| bytes <= packet.volume_bytes.saturating_sub(SLICE_START))
+    }
+
+    /// Settles the packets that a copy of this file in a recovery slice explains.
+    pub async fn look_in(
+        &mut self,
+        store: &impl RangeStore,
+        file: &StagedArtifact,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut reader = Window::new(store, file);
+        let mut position = 0;
+        while let Some(offset) = find_packet(&mut reader, position, cancel).await? {
+            position = offset + 1;
+            let mut header = [0; HEADER];
+            reader.fill(offset, &mut header).await?;
+            let Some(packets) = self.0.get_mut(&header) else {
+                continue;
+            };
+            // The whole copy and the start of its slice must fit where the packet is.
+            packets.retain(|(_, packet)| {
+                packet.position.checked_sub(offset).is_none_or(|start| {
+                    start < SLICE_START || start + file.bytes() > packet.volume_bytes
+                })
+            });
+            if packets.is_empty() {
+                self.0.remove(&header);
+            }
+        }
+        Ok(())
+    }
+
+    /// No file explains the packets that are left, so their volumes show their sets.
+    pub fn finish<'a>(self, volumes: impl Iterator<Item = &'a mut VolumeSets>) {
+        for (number, volume) in volumes.enumerate() {
+            for (header, packets) in &self.0 {
+                if packets.iter().any(|(of, _)| *of == number) {
+                    volume.shown.insert(array_at(header, 32));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -474,6 +559,8 @@ impl Index {
         // The slice that the scan for sets is in, and its checksum.
         let mut slice: Option<(Range<u64>, Digest)> = None;
         let mut slice_budget = hash_budget;
+        // Where the packets that follow each other from the start of the volume end.
+        let mut chain = 0;
         while let Some(candidate) = find_packet(reader, position, cancel).await? {
             position = candidate + 1;
             let mut header = [0; HEADER];
@@ -486,6 +573,10 @@ impl Index {
                 continue;
             }
 
+            let chained = candidate == chain;
+            if chained {
+                chain = end;
+            }
             let set_id = array_at(&header, 32);
             if self.id.is_some_and(|id| id != set_id) {
                 continue;
@@ -589,7 +680,15 @@ impl Index {
             }
             position = end;
             if find == Find::Sets {
-                self.sets.shown.insert(set_id);
+                if chained || self.sets.doubtful.len() >= MAX_FILES {
+                    self.sets.shown.insert(set_id);
+                } else {
+                    self.sets.doubtful.push(Doubtful {
+                        header,
+                        position: candidate,
+                        volume_bytes: size,
+                    });
+                }
                 continue;
             }
             if packet_type != RECOVERY {
