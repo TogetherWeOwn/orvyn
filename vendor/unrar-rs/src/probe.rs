@@ -96,7 +96,9 @@ fn probe_rar5<R: Read + Seek>(reader: &mut R) -> RarResult<VolumeProbe> {
     let (is_multi_volume, volume_number, is_solid) = match &parsed.main {
         Some(main) => (
             main.is_volume,
-            main.volume_number.map(|v| v as usize),
+            main.volume_number
+                .map(crate::limits::checked_volume_number)
+                .transpose()?,
             main.is_solid,
         ),
         None => (false, None, false),
