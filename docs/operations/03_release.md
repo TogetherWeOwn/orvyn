@@ -4,7 +4,9 @@ How Orvyn ships. A merge to `main` changes nothing in production; a maintainer s
 
 ## Deploying
 
-A pull request merges only when the required `Check` is green and review is done. Start a deploy of the head of `main` once its own `Check` is green:
+A pull request merges only when the required `Check` is green and review is done. Start a deploy of the head of `main` once its own `Check` is green.
+
+Before the first deploy that contains #329, [empty the queue](./01_control-worker.md#deploying-the-par2-check-for-the-first-time). Nothing in the workflow checks this. Then run:
 
 ```sh
 gh workflow run deploy-production.yml --ref main
@@ -40,8 +42,6 @@ Nothing has changed in production. The log names the reason:
 - **A migration had more than one text on `main`.** D1 records only the name of a migration, and the serving code lacks this one because a deploy stopped halfway. Compare the production schema and data with each text (`git log -p -- FILE`). Then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`.
 - **Production has a migration that this commit lacks.** Put the file back as it was.
 - **Cloudflare gave no answer.** Start a new run.
-
-A schema that the previous release can use does not make that release's own results correct. Before the first deploy that contains #329, [empty the queue](./01_control-worker.md#deploying-the-par2-check-for-the-first-time).
 
 ## Version tags
 
@@ -237,6 +237,8 @@ This does not undo what unmarked objects do until they restart, as [above](#leas
 ### Going back past the lane fix
 
 Before the `/lane-articles` route in `workers/control/src/download.rs`, a job could stay at `Downloading` for good: three download lanes in one isolate block each other, and the provider object keeps counting a batch that an aborted lane never read.
+
+A version from before this fix is also from before the PAR2 check (#329). Once #329 has been live, follow [the steps for that](./01_control-worker.md#going-back-past-the-par2-check) too. The older Control then runs no job, so leave out the test job below.
 
 First set a speed limit above your line speed on the dashboard, such as `1000000` (KiB/s), and keep it for as long as the older version runs. With any limit a job downloads with one reader and no lanes, in every version. Articles stays at or above its [rollback floor](#lease-reports), so only Control goes back:
 
