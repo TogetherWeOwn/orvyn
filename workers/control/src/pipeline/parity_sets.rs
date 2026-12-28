@@ -45,6 +45,15 @@ impl Placed {
         self.key.starts_with(HEADLESS)
     }
 
+    /// Whether the volume is intact and its first header names the set of its own first Main packet.
+    pub(super) fn leads_to(&self, id: &SetId) -> bool {
+        self.key == hex_bytes(id)
+            && self
+                .framed
+                .as_ref()
+                .is_some_and(|sets| sets.main.as_ref() == Some(id))
+    }
+
     /// Whether the volume is intact and has packets of no set but these.
     pub(super) fn only_of(&self, known: &BTreeSet<SetId>) -> bool {
         self.framed

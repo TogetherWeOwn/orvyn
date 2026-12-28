@@ -1943,6 +1943,18 @@ impl Pipeline {
                         };
                         if set.files().iter().all(matches) {
                             settled.insert(*id);
+                            if members.iter().any(|part| part.2.leads_to(id)) {
+                                match_parity_names(
+                                    context,
+                                    &scopes,
+                                    &origins,
+                                    &set,
+                                    &covered,
+                                    &mut files,
+                                    &mut unknown,
+                                )
+                                .await?;
+                            }
                         }
                         continue;
                     }
