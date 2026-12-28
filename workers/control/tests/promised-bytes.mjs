@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 const hash = (body) => createHash("sha256").update(body).digest("hex");
 
 export async function promisedBytesSmoke(context) {
-  const { addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, save, settings, stagedHeads, staging, yencFrame } = context;
+  const { addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, save, settings, stagedHeads, staging, storedZip, yencFrame } = context;
   let posted = 0;
   // A file in articles of the given sizes. Lost articles are in the NZB, but not on the server. `sums` has one
   // mark for each article: the checksum of the whole file that it gives. `w` is the one of the film, `b` the
@@ -56,7 +56,9 @@ export async function promisedBytesSmoke(context) {
   // Each case has the downloads and whether the job must fail, or `either` if it may. `files` are what the sets
   // describe.
   const either = "either";
-  const check = (name, downloads, refuse = false, files = described, pp = "1") => cases.push({ name, downloads, refuse, files, pp });
+  const check = (name, downloads, refuse = false, files = described, pp = "1", notes) => cases.push({ name, downloads, refuse, files, pp, notes });
+
+  const omittedParity = (name) => [false, described, "1", [name + " could not be checked."]];
 
   // Files that a set does not describe, but that look like its volumes or have the name of its file.
   for (const [state, base] of [["whole", whole], ["damaged", hurt]]) {
@@ -66,10 +68,10 @@ export async function promisedBytesSmoke(context) {
       check(`ordinary ${name} with a checksum beside a ${state} film`, [base, ...pair, { ...more, sums: "b" }]);
       for (const lost of [0, 1]) {
         const cut = { ...more, sizes: [4_096, 4_904], lost };
-        check(`incomplete ${name} without article ${lost} beside a ${state} film`, [base, ...pair, cut], true);
+        check(`incomplete ${name} without article ${lost} beside a ${state} film`, [base, ...pair, cut], ...(lost === 0 ? omittedParity(name) : [true]));
         check(`incomplete ${name} without article ${lost} and with a checksum beside a ${state} film`, [base, ...pair, { ...cut, sums: "bb" }], true);
       }
-      check(`lost ${name} beside a ${state} film`, [base, ...pair, { ...more, lost: 0 }], true);
+      check(`lost ${name} beside a ${state} film`, [base, ...pair, { ...more, lost: 0 }], ...omittedParity(name));
     }
     for (const name of ["data.bin", "data.par2"]) {
       const more = { name, body: leading };
@@ -105,11 +107,12 @@ export async function promisedBytesSmoke(context) {
   check("two damaged films", [hurt, { name: "FILM.BIN", body: film, sizes: five, lost: 3 }, ...pair], true);
   check("two proven damaged films", [{ ...hurt, sums: "wwwww" }, { name: "FILM.BIN", body: film, sizes: five, lost: 3, sums: "wwwww" }, ...pair]);
 
-  // Nothing arrived, so nothing shows what it was.
+  // Without an article, only an exact name and size can identify one missing file.
   for (const name of ["film.bin", "FILM.BIN", "holiday.bin", scrambled]) {
     for (const sizes of [[20_000], five]) {
       const gone = { name, body: film, sizes, lost: sizes.map((_, number) => number) };
-      check(`lost ${name} of ${sizes.length} articles and enough recovery data`, [gone, enough], true);
+      check(`lost ${name} of ${sizes.length} articles and enough recovery data`, [gone, enough], name !== "film.bin",
+        described, "1", ["film.bin was rebuilt from PAR2. No part of the original arrived."]);
       check(`lost ${name} of ${sizes.length} articles beside the film`, [{ name: "copy.bin", body: film }, gone, enough], true);
     }
   }
@@ -156,12 +159,12 @@ export async function promisedBytesSmoke(context) {
     check(`scrambled film without article ${lost}`, [{ name: scrambled, body: film, sizes: five, lost }, ...pair], true);
   }
 
-  // A volume with a lost article. Only the checksum of the whole volume shows what the article was.
+  // With no whole checksum, report a unique damaged volume by name. Duplicate names are ambiguous.
   const slices = [4_500, 1_000, volume[1].length - 5_500];
   for (const [state, base] of [["whole", whole], ["damaged", { ...hurt, lost: 4 }]]) {
     for (const lost of [0, 1, 2]) {
       const cut = { sizes: slices, lost };
-      check(`volume without article ${lost} beside a ${state} film`, [base, pair[0], parity(volume, cut)], true);
+      check(`volume without article ${lost} beside a ${state} film`, [base, pair[0], parity(volume, cut)], ...omittedParity(volume[0]));
       check(`volume without article ${lost} and with its checksum beside a ${state} film`, [base, pair[0], parity(volume, { ...cut, sums: "bbb" })]);
       const start = [0, 4_500, 5_500][lost];
       const foreign = volume[1].map((byte, at) => at >= start && at < start + slices[lost] ? (at * 7 + 1) % 241 : byte);
@@ -212,6 +215,7 @@ export async function promisedBytesSmoke(context) {
     const list = Buffer.from(`${listed.name} ${crc32(listed.body).toString(16).padStart(8, "0")}\n`);
     const lostStart = { name: "m-copy.bin", body: film, sizes: five, lost: 0, sums: "wwwww" };
     for (const [title, downloads, refuse] of [
+      ["original name", [{ ...lostStart, name: reels[0][0] }, listed, { ...summed, sums: "----b" }, { name: "look.sfv", body: list }], false],
       ["proven", [lostStart, listed, { ...summed, sums: "----b" }, { name: "look.sfv", body: list }], false],
       ["without the SFV", [lostStart, listed, { ...summed, sums: "----b" }], true],
       ["without the checksum of a look-alike", [lostStart, listed, summed, { name: "look.sfv", body: list }], true],
@@ -336,6 +340,245 @@ export async function promisedBytesSmoke(context) {
   check("independent matching CRC alone", [{ ...extraFile(received, { sums: "--b", bare: [] }), noHead: true }], false, []);
   check("independent matching CRC first", [extraFile(received, { sums: "b--", bare: [] })], false, []);
 
+  {
+    const part = (n) => Buffer.from(Array.from({ length: 20_000 }, (_, i) => (i * (7 + n) + n * 13) % 251));
+    const set = [0, 1, 2].map((n) => [`show.part${n + 1}.bin`, part(n)]);
+    const f = (n, more) => ({ name: set[n][0], body: part(n), sizes: five, sums: "----b", ...more });
+    const index = parity(["show.par2", par2Index(set, 20_000)]);
+    const body = par2Index(set, 20_000, true);
+    const vol = (name, more) => ({ ...parity([name, body]), sizes: [body.length - 9_000, 9_000], sums: "-b", ...more });
+    const one = (name, more) => ({ ...parity([name, body]), sums: "b", ...more });
+    const all = [f(0), f(1), f(2)], hurt2 = [f(0), f(1, { lost: 2 }), f(2)];
+    const spare = one("show.vol1+1.par2", { lost: 0 });
+    const good = vol("show.vol0+1.par2");
+    const gone = f(1, { lost: [0, 1, 2, 3, 4] });
+    const restored = [f(0), gone, f(2), index, good];
+    const rebuilt = "show.part2.bin was rebuilt from PAR2. No part of the original arrived.";
+    const rr = (name, downloads, ...notes) => check(`recovery note ${name}`, downloads, false, set, "3", notes);
+    rr("intact", [...all, index, good]);
+    rr("one repair", [...hurt2, index, good]);
+    rr("missing member", restored, rebuilt);
+    rr("different original, same missing member", [f(0), { ...gone, body: Buffer.alloc(20_000, 87) }, f(2), index, good], rebuilt);
+    const missingIndex = { ...index, lost: 0 };
+    for (const [title, arrived, missing] of [
+      ["volume missing its end", [...all, index], { ...good, lost: 1 }],
+      ["missing volume", [...all, index], one(good.name, { lost: 0 })],
+      ["missing spare", [...all, index, good], spare],
+      ["missing index", [...all, good], missingIndex],
+      ["repair without spare", [...hurt2, index, good], spare],
+    ]) {
+      const note = missing.name + " could not be checked.";
+      rr(title, [...arrived, missing], note);
+      const other = Buffer.from(missing.body);
+      other.fill(87, missing.lost === 1 ? missing.sizes[0] : 0);
+      rr(title + " with ordinary data", [...arrived, { ...missing, body: other, parity: false }], note);
+    }
+    rr("two missing", [...all, good, missingIndex, spare],
+      "show.par2 could not be checked.", "show.vol1+1.par2 could not be checked.");
+    const reject = (name, downloads) => check("recovery note conflict " + name, downloads, true, set, "3");
+    reject("SFV", [...restored, list("show.sfv", `${gone.name} ${hex(part(0))}\n`)]);
+    reject("MD5", [...restored, list("MD5SUMS", `${md5(part(0))} *${gone.name}\n`)]);
+    reject("CRC", [f(0), f(1, { lost: 1, sums: "----o" }), f(2), index, good]);
+    reject("survivor", [f(0), f(1, { lost: 1, arrives: changed(part(1), 100) }), f(2), index, good]);
+    reject("size", [f(0), { ...gone, body: part(1).subarray(1), sizes: [19_999], lost: 0 }, f(2), index, good]);
+    reject("two posts", [...restored, gone]);
+    reject("two spellings", [...restored, { ...gone, name: "SHOW.PART2.BIN" }]);
+    reject("duplicate volume name", [...all, index, good, { ...spare, name: good.name }]);
+    reject("missing ordinary post", [...all, index, good, { ...spare, name: "another.bin" }]);
+    for (const n of [0, 1]) {
+      reject("second set " + n, [...restored, parity(["other.par2", par2Index([[gone.name, part(n)]], 20_000, true)])]);
+    }
+  }
+
+  // Every ordinary file arrived, and each of its articles matched a checksum. Only posts named like PAR2 are lost or
+  // damaged, so the job completes and names them.
+  {
+    const part = (n) => Buffer.from(Array.from({ length: 20_000 }, (_, i) => (i * (9 + n) + n * 17) % 247));
+    const set = [0, 1, 2].map((n) => [`own.part${n + 1}.bin`, part(n)]);
+    const f = (n, more) => ({ name: set[n][0], body: part(n), sizes: five, sums: "----b", ...more });
+    const all = [f(0), f(1), f(2)];
+    const [ibody, vbody] = [par2Index(set, 20_000), par2Index(set, 20_000, true)];
+    const index = (more) => ({ ...parity(["own.par2", ibody]), sums: "b", ...more });
+    const vol = (name, more) => ({ ...parity([name, vbody]), sizes: [vbody.length - 9_000, 9_000], sums: "-b", ...more });
+    const v0 = (more) => vol("own.vol0+1.par2", more), v1 = (more) => vol("own.vol1+1.par2", more);
+    const gone = { lost: [0, 1] };
+    const text = ["own.nfo", Buffer.from("Release notes. ".repeat(40))];
+    const nfo = (more) => ({ name: text[0], body: text[1], sums: "b", ...more });
+    const pack = ["movie.zip", storedZip([["inner.bin", part(5)]])];
+    const zip = (more) => ({ ...parity(pack), sizes: [10_000, pack[1].length - 10_000], sums: "-b", ...more });
+    const zidx = (more) => ({ ...parity(["movie.par2", par2Index([pack], 12_288)]), sums: "b", ...more });
+    const zvol = (n, more) => ({ ...parity([`movie.vol${n}+1.par2`, par2Index([pack], 12_288, true)]), sums: "b", ...more });
+    const [withNfo, unpacked] = [[...set, text], [["movie/inner.bin", part(5)], text]];
+    const whole3 = (name, downloads, files, ...missing) =>
+      check(`intact files ${name}`, downloads, false, files, "3", missing.map((post) => post + " could not be checked."));
+    whole3("control with PAR2", [...all, nfo(), index(), v0(), v1()], withNfo);
+    whole3("control archive with PAR2", [zip(), nfo(), zidx(), zvol(0), zvol(1)], unpacked);
+    // The ten kinds that failed the trial.
+    whole3("archive and nfo, one of two volumes lost", [zip(), nfo(), zidx(), zvol(0), zvol(1, { lost: 0 })], unpacked, "movie.vol1+1.par2");
+    whole3("archive and nfo, index lost", [zip(), nfo(), zidx({ lost: 0 }), zvol(0), zvol(1)], unpacked, "movie.par2");
+    whole3("nfo, one of two volumes lost", [...all, nfo(), index(), v0(), v1(gone)], withNfo, "own.vol1+1.par2");
+    whole3("nfo, a volume lost one article", [...all, nfo(), index(), v0({ lost: 1 })], withNfo, "own.vol0+1.par2");
+    whole3("nfo, index lost", [...all, nfo(), index({ lost: 0 }), v0(), v1()], withNfo, "own.par2");
+    whole3("only PAR2 post lost", [...all, index({ lost: 0 })], set, "own.par2");
+    whole3("one file, only PAR2 post lost", [f(0), index({ lost: 0 })], [set[0]], "own.par2");
+    whole3("index and both volumes lost", [...all, index({ lost: 0 }), v0(gone), v1(gone)], set, "own.par2", "own.vol0+1.par2", "own.vol1+1.par2");
+    const [badVolume, badIndex] = [{ arrives: changed(vbody, 200) }, { arrives: changed(ibody, 200) }];
+    whole3("volume contradicts its checksum", [...all, index(), v0(badVolume)], set, "own.vol0+1.par2");
+    whole3("index contradicts its checksum", [...all, index(badIndex), v0()], set, "own.par2");
+    // Neighbours of them.
+    whole3("archive, only PAR2 post lost", [zip(), nfo(), zidx({ lost: 0 })], unpacked, "movie.par2");
+    whole3("all PAR2 damaged", [...all, nfo(), index(badIndex), v0({ ...badVolume, sums: "--" })], [...withNfo, ["own.vol0+1.par2", badVolume.arrives]],
+      "own.par2", "own.vol0+1.par2");
+    whole3("only PAR2 post contradicts its checksum", [...all, index(badIndex)], set, "own.par2");
+    whole3("damaged volume has an article without a checksum", [...all, index(), v0({ ...badVolume, bare: [0], sums: "--" })], set, "own.vol0+1.par2");
+    // No set can be read, so nothing shows what the volume lost.
+    const short = { sizes: [9_000, vbody.length - 9_000] };
+    whole3("only volume lost its start", [...all, v0({ sizes: [vbody.length - 100, 100], lost: 0 })], set, "own.vol0+1.par2");
+    whole3("only volume lost its end", [...all, nfo(), v0({ ...short, lost: 1 })], withNfo, "own.vol0+1.par2");
+    whole3("volume of another set lost its end", [zip(), zidx(), ...all, v0({ ...short, lost: 1 })], [unpacked[0], ...set], "own.vol0+1.par2");
+    const names = list("own.sfv", [...set, ["own.vol1+1.par2", vbody]].map(([name, body]) => `${name} ${hex(body)}\n`).join(""));
+    whole3("lost volume that an SFV names", [...all, names, index(), v0(), v1(gone)], [...set, [names.name, names.body]], "own.vol1+1.par2");
+    // Without a checksum of its articles, a file can be damaged, and the lost PAR2 data could have shown it.
+    const refuse = (name, downloads) => check(`intact files refused ${name}`, downloads, true, set, "3");
+    const unproven = { bare: [0], sums: "-----" };
+    refuse("unchecked nfo beside a lost index", [...all, nfo(unproven), index({ lost: 0 }), v0()]);
+    for (const [title, more] of [["lost", { lost: 0 }], ["damaged", badIndex]]) {
+      refuse(`unchecked file, only PAR2 post ${title}`, [f(0), f(1, unproven), f(2), index(more)]);
+      refuse(`damaged unchecked file, only PAR2 post ${title}`, [f(0), f(1, { ...unproven, arrives: changed(part(1), 100) }), f(2), index(more)]);
+      refuse(`file that contradicts its checksum, only PAR2 post ${title}`, [f(0), f(1, { arrives: changed(part(1), 100) }), f(2), index(more)]);
+      refuse(`file without one article, only PAR2 post ${title}`, [f(0), f(1, { lost: 2 }), f(2), index(more)]);
+      refuse(`lost file, only PAR2 post ${title}`, [f(0), f(1, { lost: [0, 1, 2, 3, 4] }), f(2), index(more)]);
+      refuse(`file that an SFV contradicts, only PAR2 post ${title}`, [...all, list("own.sfv", `${set[1][0]} ${hex(part(0))}\n`), index(more)]);
+    }
+    refuse("ordinary data named like PAR2 that contradicts its checksum", [...all, index(), v0(), { name: "x.par2", body: lone, arrives: changed(lone, 100), sums: "b" }]);
+  }
+
+  // The names of these PAR2 posts do not show what they are. What arrived of them does, so each case above with a lost or
+  // damaged PAR2 post comes once more with scrambled names. Nothing shows it if the start of the post is lost.
+  const veil = (name) => createHash("md5").update(`veil ${name}`).digest("hex");
+  for (const one of [...cases]) {
+    const names = new Map();
+    let [damaged, shown] = [false, true];
+    const downloads = one.downloads.map((file) => {
+      if (!/\.par2$/i.test(file.name)) return file;
+      names.set(file.name, veil(file.name));
+      damaged ||= file.lost !== undefined || file.arrives !== undefined;
+      shown &&= ![file.lost].flat().includes(0);
+      return { ...file, name: names.get(file.name) };
+    });
+    if (!damaged) continue;
+    const veiled = (text) => [...names].reduce((all, [from, to]) => all.replace(from, to), text);
+    cases.push({ ...one, name: `scrambled PAR2 ${one.name}`, downloads, refuse: shown ? one.refuse : true,
+      files: one.files.map(([name, body]) => [veiled(name), body]), notes: one.notes?.map(veiled) });
+  }
+
+  // Ordinary posts, whose articles have checksums of their own only. The PAR2 posts have scrambled names.
+  {
+    const part = (n) => Buffer.from(Array.from({ length: 20_000 }, (_, i) => (i * (9 + n) + n * 17) % 247));
+    const set = [0, 1, 2].map((n) => [`own.part${n + 1}.bin`, part(n)]);
+    const f = (n, more) => ({ name: veil(n), body: part(n), sizes: five, ...more });
+    const all = [f(0), f(1), f(2)];
+    const [ibody, slice] = [par2Index(set, 20_000), par2Index(set, 20_000, true)];
+    // A recovery slice, and then what describes the set three times, each in an article.
+    const vbody = Buffer.concat([slice, ibody, ibody]), sizes = [slice.length, ibody.length, ibody.length];
+    const [i, a, b] = [10, 11, 12].map(veil);
+    const post = (name, body, more) => ({ ...parity([name, body]), ...more });
+    const vol = (name, more) => post(name, vbody, { sizes, ...more });
+    const [index, spare] = [post(i, ibody), vol(a)];
+    const pack = ["movie.zip", storedZip([["inner.bin", part(5)]])];
+    const zip = { ...parity(pack), name: veil(5), sizes: [10_000, pack[1].length - 10_000] };
+    const [zslice, zindex] = [par2Index([pack], 12_288, true), par2Index([pack], 12_288)];
+    const zvol = (name, more) => post(name, Buffer.concat([zslice, zindex, zindex]), { sizes: [zslice.length, zindex.length, zindex.length], ...more });
+    const done = (name, downloads, missing, files = set) => check(`scrambled ${name}`, downloads, false, files, "3", missing.toSorted().map((post) => `${post} could not be checked.`));
+    const refuse = (name, downloads, files = set) => check(`scrambled refused ${name}`, downloads, true, files, "3");
+    const named = [0, 1, 2].map((n) => ({ ...all[n], name: set[n][0] }));
+    done("control, everything arrived", [...all, index, spare, vol(b)], []);
+    done("control, PAR2 has its own names, a volume lost one article", [...all, { ...index, name: "own.par2" }, { ...spare, name: "own.vol0+1.par2" }, vol("own.vol1+1.par2", { lost: 1 })], ["own.vol1+1.par2"]);
+    for (const lost of [1, 2, [1, 2]]) {
+      done(`one of two volumes lost article ${lost}`, [...all, index, spare, vol(b, { lost })], [b]);
+      done(`only PAR2, one of two volumes lost article ${lost}`, [...named, index, spare, vol(b, { lost })], [b]);
+      done(`the only volume lost article ${lost}`, [...all, index, vol(a, { lost })], [a]);
+      done(`the only PAR2 post lost article ${lost}`, [...all, vol(a, { lost })], [a]);
+      done(`archive, one of two volumes lost article ${lost}`, [zip, post(i, zindex), zvol(a), zvol(b, { lost })], [b], [["movie/inner.bin", part(5)]]);
+      done(`one article of a file lost, a volume repairs it, a spare volume lost article ${lost}`, [all[0], { ...all[1], lost: 2, sums: "----b" }, all[2], index, spare, vol(b, { lost })], [b]);
+    }
+    done("both volumes lost an article", [...all, index, vol(a, { lost: 1 }), vol(b, { lost: 2 })], [a, b]);
+    // The packets of a post without a readable set must follow each other from its start.
+    const cut = (body, size) => Array.from({ length: Math.ceil(body.length / size) }, (_, n) => Math.min(size, body.length - n * size));
+    for (const lost of [1, 7, cut(slice, 1_500).length - 1]) {
+      // No set can be read, so the files keep the names that they were posted with.
+      done(`the only PAR2 post has one copy of each packet and lost article ${lost}`, [...named, post(a, slice, { sizes: cut(slice, 1_500), lost })], [a]);
+    }
+    // Nothing else shows how this post begins or ends, or its last packet, of which there is one copy.
+    const single = Buffer.concat([ibody.subarray(0, 64), Buffer.from("the only one")]);
+    single.writeUInt32LE(single.length, 8);
+    single.write("PAR 2.0\0Creator\0", 48, "latin1");
+    createHash("md5").update(single.subarray(32)).digest().copy(single, 16);
+    for (const [title, body] of [["", vbody], [" and one more packet", Buffer.concat([vbody, single])]]) {
+      const small = cut(body, 1_500);
+      for (const lost of [13, 14, 15].filter((article) => article < small.length)) {
+        done(`the only PAR2 post has three copies${title} and lost article ${lost}`, [...all, post(a, body, { sizes: small, lost })], [a]);
+      }
+      done(`the only PAR2 post has three copies${title} and lost its last bytes`, [...all, post(a, body, { sizes: [body.length - 10, 10], lost: 1 })], [a]);
+    }
+    // The slice in this volume is not the one that its name gives.
+    done("a volume with a wrong number in its name lost its first article", [...named, { ...index, name: "own.par2" }, { ...spare, name: "own.vol0+1.par2" },
+      post("own.vol1+1.par2", vbody, { sizes: cut(vbody, 1_500), lost: 0 })], ["own.vol1+1.par2"]);
+    for (const lost of [1, 2]) done(`index lost article ${lost}`, [...all, spare, post(i, ibody, { sizes: cut(ibody, 200), lost })], [i]);
+    // A byte is damaged on its way: in the header of the first packet, in the one of the next packet, or in a packet.
+    const fields = { "the magic": 1, "the length": 8, "the packet checksum": 17, "the set ID": 33, "the type": 50 };
+    const places = [...[["first", 0], ["next", slice.readUInt32LE(8)]].flatMap(([order, start]) =>
+      Object.entries(fields).map(([field, at]) => [`${field} of the ${order} packet`, start + at])), ["a slice", 200], ["the last packet", vbody.length - 1]];
+    for (const [place, at] of places) {
+      const hit = { arrives: changed(vbody, at) };
+      done(`a volume contradicts its checksum in ${place}`, [...all, index, spare, vol(b, { ...hit, sums: "--b" })], [b]);
+      done(`an article without a checksum is damaged in ${place}`, [...all, index, spare, vol(b, { ...hit, bare: [0, 1, 2] })], [b]);
+      done(`the only PAR2 post contradicts its checksum in ${place}`, [...all, vol(b, { ...hit, sums: "--b" })], [b]);
+      done(`the only PAR2 post has no checksum and is damaged in ${place}`, [...all, vol(b, { ...hit, bare: [0, 1, 2] })], [b]);
+    }
+    // The header of the only slice is lost. Its exponent is the one after the slices of the other volume, or 0.
+    const swap = parts.get("<swap-par2>")[1];
+    const packets = [];
+    for (let at = 0; at < volume[1].length; at += packets.at(-1).length) packets.push(volume[1].subarray(at, at + volume[1].readUInt32LE(at + 8)));
+    const [first, last] = packets.filter((packet) => packet.includes("RecvSlic"));
+    for (const [title, early, late] of [["second", first, last], ["first", last, first]]) {
+      const body = Buffer.concat([swap, late, swap]);
+      const cutSlice = post(b, body, { sizes: [swap.length - 10, 200, body.length - swap.length - 190], lost: 1 });
+      for (const [beside, others] of [["the other slice", [post(a, Buffer.concat([early, swap]))]], ["both slices", [post(a, volume[1])]], ["no slice", []]]) {
+        done(`the header of the ${title} slice is lost beside ${beside}`, [whole, post(i, swap), ...others, cutSlice], [b], described);
+      }
+    }
+    // Ordinary bytes arrived in these, whatever they are named, or nothing shows what they are.
+    const [ahead, mixed] = [Buffer.concat([ibody, lone]), Buffer.concat([ibody, lone, ibody])];
+    for (const [beside, others] of [["beside a set", [index, spare]], ["without another set", []]]) {
+      for (const name of ["data.bin", b]) {
+        for (const [kind, body] of [["and other data", ahead], ["around other data", mixed]]) {
+          done(`control, whole ${name} with packets ${kind}, ${beside}`, [...all, ...others, { name, body }], [], [...set, [name, body]]);
+        }
+        refuse(`packets and other data in ${name}, one article lost, ${beside}`, [...all, ...others, { name, body: ahead, sizes: [ahead.length - 4_000, 4_000], lost: 1 }]);
+        refuse(`packets and other data in ${name} against its checksum, ${beside}`, [...all, ...others, { name, body: ahead, arrives: changed(ahead, ahead.length - 9), sums: "b" }]);
+        for (const [field, at] of Object.entries(fields)) {
+          refuse(`packets and other data in ${name}, damaged in ${field} of the first packet, ${beside}`, [...all, ...others, { name, body: ahead, arrives: changed(ahead, at), sums: "b" }]);
+        }
+        for (const lost of [1, 2, 3]) {
+          refuse(`other data between packets in ${name}, article ${lost} lost, ${beside}`, [...all, ...others, { name, body: mixed, sizes: [ibody.length, 3_000, 3_000, 3_000, ibody.length], lost }]);
+        }
+      }
+      refuse(`a PAR2 post lost its first article, ${beside}`, [...all, ...others, vol(b, { lost: 0 })]);
+      refuse(`a PAR2 post lost all its articles, ${beside}`, [...all, ...others, vol(b, { lost: [0, 1, 2] })]);
+      refuse(`a file lost an article like a PAR2 post, ${beside}`, [all[0], { ...all[1], lost: 2 }, all[2], ...others, vol(b, { lost: 1 })]);
+    }
+    // What is left after the start of the last packet can be other data, and there is no other PAR2 post to compare it with.
+    refuse("the only PAR2 post lost the start of its last packet", [...all, post(i, ibody, { sizes: cut(ibody, 200), lost: 3 })]);
+    // All other data is lost. If another post shows how a volume of this set ends, this is none.
+    const cutOff = { name: "data.bin", body: ahead, sizes: [ibody.length, lone.length], lost: 1 };
+    refuse("packets in data.bin, all other data lost, beside a set", [...all, index, spare, cutOff]);
+    done("packets in data.bin, all other data lost, without another set", [...all, cutOff], ["data.bin"]);
+    // Nothing that arrived of it differs from a volume, and the note says so.
+    done("other data in the lost article of a volume", [...all, index, spare, vol(b, { body: Buffer.concat([slice, lone.subarray(0, ibody.length), ibody]), lost: 1 })], [b]);
+    refuse("other data in a slice and a lost article", [...all, index, spare, vol(b, { body: changed(vbody, 200), lost: 1 })]);
+  }
+
   // Each case runs in one of the four modes: with articles that the lane decodes or that arrive decoded, and
   // with all volumes from the start or on demand. The digest of a download is known in two of them.
   // `PROMISED_BYTES=0,1` runs all cases in these modes.
@@ -352,13 +595,13 @@ export async function promisedBytesSmoke(context) {
   for (const [mode, [raw, all]] of modes.entries()) {
     settings.output = { ...output, download_all_parity: all, direct_unpack: false, quick_verify: raw === all, join_numbered_parts: true };
     await save();
-    for (const [position, { name, downloads, refuse, files, pp }] of cases.entries()) {
+    for (const [position, { name, downloads, refuse, files, pp, notes }] of cases.entries()) {
       if (chosen ? !chosen.includes(mode) : position % modes.length !== mode) continue;
       if (!wanted.test(name)) continue;
       const title = `${name} (${raw ? "raw" : "decoded"}, ${all ? "all" : "needed"} volumes)`;
       const job = `PAR2 promised ${mode}-${position}`;
       const id = await addIndex(job, `<nzb><head></head>${downloads.map((file) => article(file, raw)).join("")}</nzb>`, 0, { pp });
-      const { status, fail_message, path, storage } = await finished(id);
+      const { status, fail_message, path, storage, stage_log } = await finished(id);
       const { objects } = await bucket.list({ prefix: `tv/${job}-${id}` });
       const folder = `${path?.replace("/media/incoming/", "")}/`;
       const found = new Map(await Promise.all(objects.map(async ({ key }) =>
@@ -375,7 +618,20 @@ export async function promisedBytesSmoke(context) {
         if (!storage?.startsWith(path)) problems.push(`history names ${storage}`);
         const known = new Map([...files, ...downloads.map(({ name, body }) => [name, body])].map(([name, body]) => [hash(body), name]));
         for (const [name, body] of files) if (found.get(name) !== hash(body)) problems.push(`lost ${name}`);
+        if (notes) {
+          if (status !== "Completed") problems.push("did not complete");
+          const notices = stage_log.filter((stage) => stage.actions.includes("notice")).map((stage) => stage.name);
+          const audit = (await context.api(`/api/audit/${id}`)).filter((event) => event.state === "notice").map((event) => event.phase);
+          for (const messages of [notices, audit]) {
+            if (messages.length !== Number(notes.length > 0) || (messages[0] ?? "") !== notes.join(" ")) {
+              problems.push("unexpected notes " + JSON.stringify(messages));
+            }
+          }
+          if (found.size !== files.length) problems.push("unexpected output count");
+        }
         for (const file of downloads.filter((file) => !file.parity)) {
+          if (notes?.includes(file.name + " could not be checked.") ||
+              notes?.includes(file.name + " was rebuilt from PAR2. No part of the original arrived.")) continue;
           if (![...found.values()].includes(hash(file.body))) problems.push(`lost the ${[file.lost ?? []].flat().length ? "incomplete" : "whole"} download ${file.name}`);
         }
         for (const [name, sum] of found) if (!known.has(sum)) problems.push(`unknown bytes in ${name}`);

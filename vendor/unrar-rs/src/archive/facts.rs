@@ -1037,17 +1037,18 @@ impl RarArchive {
                     // An answer from the Quick Open cache holds every header
                     // at once; the next walk asks the cache again from the
                     // signature, as a walk without a cursor does.
-                    let outcome = FactsWalkOutcome::new(
-                        short,
-                        rar5_volume_facts(
-                            parsed.main.as_ref(),
-                            parsed.end.as_ref(),
-                            parsed.is_encrypted,
-                            true,
-                            rar5_member_facts(0, parsed.files),
-                            rar5_service_facts(0, parsed.services),
-                        ),
-                    );
+                    let facts = match rar5_volume_facts(
+                        parsed.main.as_ref(),
+                        parsed.end.as_ref(),
+                        parsed.is_encrypted,
+                        true,
+                        rar5_member_facts(0, parsed.files),
+                        rar5_service_facts(0, parsed.services),
+                    ) {
+                        Ok(facts) => facts,
+                        Err(error) => return (Err(error), None, Changed::default()),
+                    };
+                    let outcome = FactsWalkOutcome::new(short, facts);
                     return (Ok(outcome), None, Changed::default());
                 }
                 // A resumed walk only adds to what the walks before it read.
@@ -1064,14 +1065,25 @@ impl RarArchive {
                 } else {
                     (0, 0)
                 };
-                let facts = rar5_volume_facts(
+                let facts = match rar5_volume_facts(
                     parsed.main.as_ref(),
                     parsed.end.as_ref(),
                     parsed.is_encrypted,
                     false,
                     state.members[members_from..].to_vec(),
                     state.services[services_from..].to_vec(),
-                );
+                ) {
+                    Ok(facts) => facts,
+                    Err(error) => {
+                        state.services.truncate(changed.services);
+                        state.members.truncate(changed.members);
+                        return (
+                            Err(error),
+                            Some(FactsResume::Rar5(state)),
+                            Changed::default(),
+                        );
+                    }
+                };
                 state.main = parsed.main;
                 state.encryption = parsed.encryption;
                 state.at = stop;
@@ -1632,12 +1644,24 @@ fn rar5_volume_facts(
     headers_from_quick_open: bool,
     members: Vec<RarVolumeMemberFacts>,
     services: Vec<RarVolumeServiceFacts>,
-) -> RarVolumeFacts {
-    RarVolumeFacts {
+) -> RarResult<RarVolumeFacts> {
+    let volume_number = main
+        .and_then(|main| main.volume_number)
+        .map(|value| {
+            let checked = crate::limits::checked_volume_number(value)?;
+            u32::try_from(checked).map_err(|_| {
+                crate::error::RarError::resource_limit(
+                    crate::error::LimitKind::VolumeNumber,
+                    value,
+                    crate::limits::RAR_MAX_VOLUME_NUMBER,
+                    None,
+                )
+            })
+        })
+        .transpose()?;
+    Ok(RarVolumeFacts {
         format: 5,
-        volume_number: main
-            .and_then(|main| main.volume_number)
-            .map(|value| value as u32),
+        volume_number,
         more_volumes: end.is_some_and(|end| end.more_volumes),
         is_solid: main.is_some_and(|main| main.is_solid),
         is_encrypted,
@@ -1659,7 +1683,7 @@ fn rar5_volume_facts(
         ),
         members,
         services,
-    }
+    })
 }
 
 #[cfg(test)]

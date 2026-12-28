@@ -14,7 +14,7 @@ const FILE_DESC: &[u8; 16] = b"PAR 2.0\0FileDesc";
 const IFSC: &[u8; 16] = b"PAR 2.0\0IFSC\0\0\0\0";
 const CREATOR: &[u8; 16] = b"PAR 2.0\0Creator\0";
 pub(crate) const RECOVERY: &[u8; 16] = b"PAR 2.0\0RecvSlic";
-const HEADER: usize = 64;
+pub(crate) const HEADER: usize = 64;
 const MAX_NAME: usize = 4096;
 const MAX_CREATOR: usize = 4096;
 
@@ -166,13 +166,23 @@ fn gap(parts: &mut Vec<Part>, covered: u64, end: u64) {
     }
 }
 
+/// Which packet comes after which in the volumes of a set, without the slices.
+pub(crate) struct Order {
+    /// The pairs of neighbours, in order.
+    pub(crate) pairs: Vec<(Digest, Digest)>,
+    /// The packets of which a volume shows the next one, and those of which it shows the one before.
+    /// The other pairs follow from how programs repeat packets.
+    pub(crate) followed: BTreeSet<Digest>,
+    pub(crate) preceded: BTreeSet<Digest>,
+}
+
 /// Which packet comes after which in the intact parts of the volumes, without the slices.
 ///
 /// Programs repeat these packets in the same order, so the first one also comes after the last one.
 /// The last one of a volume can be a packet that is not repeated, so the first one also comes after
 /// the one before that. If no volume shows its start or its end, the first or the last packet that
 /// is left of each volume stands for it.
-fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
+fn order(layouts: &[Vec<Part>]) -> Order {
     let mut pairs = Vec::new();
     for parts in layouts.iter().filter(|parts| !parts.is_empty()) {
         let mut last = Some(EDGE);
@@ -199,6 +209,8 @@ fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
             packets.next()
         }
     };
+    let followed = pairs.iter().map(|pair| pair.0).collect();
+    let preceded = pairs.iter().map(|pair| pair.1).collect();
     if pairs.iter().all(|pair| pair.0 != EDGE) {
         pairs.extend(
             layouts
@@ -227,7 +239,11 @@ fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
     }
     pairs.sort_unstable();
     pairs.dedup();
-    pairs
+    Order {
+        pairs,
+        followed,
+        preceded,
+    }
 }
 
 fn before(pairs: &[(Digest, Digest)], packet: Digest) -> Vec<Digest> {
@@ -384,7 +400,7 @@ impl<'a> RecoverySet<'a> {
     }
 
     /// Which packet comes after which, without the slices, in order.
-    pub(crate) fn order(&self) -> Vec<(Digest, Digest)> {
+    pub(crate) fn order(&self) -> Order {
         order(&self.layouts)
     }
 
@@ -656,7 +672,7 @@ impl Index {
     }
 }
 
-async fn find_packet(
+pub(crate) async fn find_packet(
     reader: &mut Window<'_, impl RangeStore>,
     mut position: u64,
     cancel: &CancellationToken,
@@ -697,13 +713,13 @@ fn trim_padding(bytes: &[u8]) -> &[u8] {
     &bytes[..length]
 }
 
-fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+pub(crate) fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
     let mut array = [0; N];
     array.copy_from_slice(&bytes[offset..offset + N]);
     array
 }
 
-fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+pub(crate) fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(array_at(bytes, offset))
 }
 

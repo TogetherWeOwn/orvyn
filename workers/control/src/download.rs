@@ -80,6 +80,8 @@ thread_local! {
     static UNSAVED_COUNTERS: RefCell<PendingCounters> = const { RefCell::new(PendingCounters::new()) };
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
     static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
+    /// The configuration key, read once. It keeps a stored digest from confirming a guessed password.
+    static LOGIN_KEY: Cell<[u8; 32]> = const { Cell::new([0; 32]) };
 }
 
 /// Server counters one step has not written yet. Lanes share an isolate, so each step keeps its
@@ -225,10 +227,17 @@ struct LeaseRequest {
     cap: u8,
     /// Sockets the object has open or is about to open.
     holding: u16,
+    /// The failure to record. An original object from before `cooldown` may take the account from
+    /// the job's present settings, and holds back every account after a connection limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<FailureKind>,
-    /// The storage key and length of the cooldown to start if the job has stopped, when the
-    /// original object can no longer read the settings the failure belongs to.
+    /// A refused login or connection limit that an original object from before `cooldown` must
+    /// not see. No lane object sends it yet, so that one that does finds it understood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<FailureKind>,
+    /// The storage key and length of the failed account's or endpoint's own cooldown. It starts
+    /// instead of the failure's when the job is not known to run with the settings that failed.
+    /// The live policy can change the length of an outage's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cooldown: Option<(String, u64)>,
 }
@@ -680,6 +689,12 @@ pub struct ProviderConnections {
     saved: Cell<Option<u64>>,
     /// The sockets a lane object may have open, and until when it need not ask again.
     held: Cell<(u16, u64)>,
+    /// The account and endpoint whose cooldowns the original object checked for `held`, and
+    /// whether it ignored penalties.
+    held_for: RefCell<Option<(Cooldown, bool)>>,
+    /// How many requests for a lease got none, and how many commands came from the owner. What
+    /// the original object answered before the last of them does not count any more.
+    refusals: Cell<u32>,
     /// Until when the original object keeps a connection for its own reads, and until when it
     /// leaves the others to the lane objects because they have too few.
     reserved: Cell<u64>,
@@ -697,6 +712,7 @@ struct IdleSession {
 #[cfg(feature = "articles-worker")]
 impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
+        LOGIN_KEY.set(config::config_key(&env).unwrap_or_default());
         Self {
             state,
             connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
@@ -713,6 +729,8 @@ impl DurableObject for ProviderConnections {
             settled: Cell::new(0),
             saved: Cell::new(None),
             held: Cell::default(),
+            held_for: RefCell::default(),
+            refusals: Cell::default(),
             reserved: Cell::default(),
             short: Cell::default(),
             asking: futures_util::lock::Mutex::new(()),
@@ -872,13 +890,21 @@ impl ProviderConnections {
             (lanes != 0).then(|| (limit, InFlight::new(self.promised.clone(), lanes)))
         };
         let patience = now + CAPACITY_WAIT_MS;
+        let mut checked = (0, 0);
         // Set when the batch waited for connections, in which time its job, the live settings,
         // the quota and the cooldown can change.
         let mut waited = false;
         let (mut limit, mut promise) = loop {
             if batch.shard != 0 {
-                match self.renew_lease(&batch, server, cap_connections).await {
-                    Ok(asked) => waited |= asked,
+                let lease = self.renew_lease(
+                    &batch,
+                    server,
+                    live.policy.disable_penalties,
+                    cap_connections,
+                    &mut checked,
+                );
+                match lease.await {
+                    Ok(delayed) => waited |= delayed,
                     Err(status) => {
                         self.close_idle(server);
                         return Response::error("Provider is busy", status);
@@ -1112,8 +1138,27 @@ impl ProviderConnections {
         }
         if batch.shard == 0 {
             let failure = failure.as_ref().map(FailureKind::from);
-            keys.record(&storage, &live.policy, failure, halted())
+            keys.record(&storage, &live.policy, failure, LimitScope::Account)
                 .await?;
+            // Saved first, so that the account waits however this check ends.
+            if matches!(failure, Some(FailureKind::Limit)) && !halted() {
+                let settings = config::ArticleSettings::for_batch(
+                    &self.env,
+                    &db,
+                    &batch.job,
+                    &mut batch.snapshot,
+                );
+                match settings.await {
+                    Ok(Some(_)) => {
+                        keys.record(&storage, &live.policy, failure, LimitScope::Host)
+                            .await?;
+                    }
+                    Ok(None) => {
+                        ended.replace(Some(job_stopped()));
+                    }
+                    Err(_) => observability::note("provider_limit_scope_unknown"),
+                }
+            }
         } else if let Some(failure) = &failure {
             // The original object owns the cooldowns. It records the failure and the next
             // lease tells every object about it.
@@ -1371,21 +1416,49 @@ impl ProviderConnections {
         })
     }
 
-    /// Asks the original object for this object's connections, unless it did so just now, and
-    /// returns whether it asked. The error is the status to answer the batch with, which is 404
-    /// when the original object runs a version without leases.
+    /// Asks the original object for this object's connections, unless it did so just now for the
+    /// same account, endpoint and `unpenalized` policy, and returns whether that took any time.
+    /// The batch's own last answer counts too, so that waiting batches of two accounts do not ask
+    /// in turns: `checked` holds the `refusals` it came after and until when it counts. The error
+    /// is the status to answer the batch with, which is 404 when the original object runs a
+    /// version without leases.
     async fn renew_lease(
         &self,
         batch: &Batch,
         server: &config::Server,
+        unpenalized: bool,
         cap: u8,
+        checked: &mut (u32, u64),
     ) -> std::result::Result<bool, u16> {
-        let mut asked = false;
-        while self.held.get().1 <= worker::Date::now().as_millis() {
+        let keys = Cooldown::new(server);
+        let mut waited = false;
+        loop {
+            // The answer that another batch waits for may do for this one too.
+            if self.asking.try_lock().is_none() {
+                drop(self.asking.lock().await);
+                waited = true;
+            }
+            let now = worker::Date::now().as_millis();
+            let same = self
+                .held_for
+                .borrow()
+                .as_ref()
+                .is_some_and(|(held, ignored)| {
+                    held.account == keys.account
+                        && held.endpoint == keys.endpoint
+                        && *ignored == unpenalized
+                });
+            let refusals = self.refusals.get();
+            let own = checked.0 == refusals && now < checked.1;
+            if (same || own) && now < self.held.get().1 {
+                return Ok(waited);
+            }
             self.ask_lease(batch, server, cap, None).await?;
-            asked = true;
+            self.held_for
+                .replace(Some((Cooldown::new(server), unpenalized)));
+            *checked = (refusals, worker::Date::now().as_millis() + shards::LEASE_MS);
+            waited = true;
         }
-        Ok(asked)
     }
 
     async fn ask_lease(
@@ -1400,9 +1473,12 @@ impl ProviderConnections {
         // Until the answer is here this object opens no more sockets than it reports.
         let holding = self.holding() as u16;
         self.held.set((holding, 0));
+        // This counts as refused until the lease is here, however it fails.
+        let refusals = self.refusals.get();
+        self.refusals.set(refusals + 1);
         let cooldown = failure.and_then(|(failure, policy)| {
             let keys = Cooldown::new(server);
-            let (key, length) = keys.penalty(policy, failure, true)?;
+            let (key, length) = keys.penalty(policy, failure, LimitScope::Account)?;
             Some((key.to_owned(), length))
         });
         let request = LeaseRequest {
@@ -1414,6 +1490,7 @@ impl ProviderConnections {
             cap,
             holding,
             failure: failure.map(|(failure, _)| failure),
+            refused: None,
             cooldown,
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
@@ -1436,7 +1513,15 @@ impl ProviderConnections {
                 renew = 0;
             }
         }
+        if self.refusals.get() == refusals + 1 {
+            self.refusals.set(refusals);
+        } else {
+            // The original object may have answered before the owner's command.
+            renew = 0;
+        }
         self.held.set((granted, renew));
+        // `renew_lease` notes whom it asked for. The answer to a report is for no other batch.
+        self.held_for.take();
         Ok(())
     }
 
@@ -1450,24 +1535,53 @@ impl ProviderConnections {
             return Err(error("invalid provider lease"));
         }
         let db = Db::new(&self.env)?;
-        let settings =
-            config::ArticleSettings::for_batch(&self.env, &db, &request.job, &mut request.snapshot);
+        let settings = config::ArticleSettings::for_report(
+            &self.env,
+            &db,
+            &request.job,
+            &mut request.snapshot,
+        );
+        // Without its settings the job may have stopped or been given another account. The lane
+        // object gets no connections then, but its failure still starts its own cooldown.
+        let ((snapshot, current, active), refusal) = match settings.await {
+            Ok(settings) => (settings, job_stopped()),
+            Err(err) => (
+                config::ArticleSettings::remembered(request.snapshot.as_deref()),
+                Err(err),
+            ),
+        };
         let storage = self.state.storage();
-        let Some((snapshot, current)) = settings.await? else {
+        let Some(snapshot) = snapshot.filter(|_| active || request.cooldown.is_none()) else {
             if let Some((key, length)) = &request.cooldown {
-                storage
-                    .put(key, worker::Date::now().as_millis() + length)
-                    .await?;
+                // The remembered live settings may be old, so they count only after a read.
+                let length = if refusal.is_ok() {
+                    Cooldown::live_length(&current, key, *length)
+                } else {
+                    *length
+                };
+                if length != 0 {
+                    storage
+                        .put(key, worker::Date::now().as_millis() + length)
+                        .await?;
+                }
             }
-            return job_stopped();
+            return refusal;
         };
         let server =
             provider(&snapshot, request.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let live = current.saved_server(server).unwrap_or(server);
         let keys = Cooldown::new(server);
-        keys.record(&storage, &live.policy, request.failure, false)
-            .await?;
+        let failure = request.failure.or(request.refused);
+        let scope = if active {
+            LimitScope::Host
+        } else {
+            LimitScope::Account
+        };
+        keys.record(&storage, &live.policy, failure, scope).await?;
+        if !active {
+            return refusal;
+        }
         let now = worker::Date::now().as_millis();
         let cooling = keys.active(&storage, &live.policy, now).await?;
         let own = self.promised.get() != 0 || now < self.reserved.get();
@@ -1564,6 +1678,7 @@ impl ProviderConnections {
         let server = server.with_proxy(settings.outbound_proxy.as_ref());
         let server = server.as_ref();
         self.held.take();
+        self.refusals.set(self.refusals.get() + 1);
         let storage = self.state.storage();
         let keys = Cooldown::new(server);
         let now = worker::Date::now().as_millis();
@@ -1720,8 +1835,13 @@ impl ProviderConnections {
                                 ConnectError::Nntp(reason) => reason,
                                 _ => NntpError::Closed,
                             };
-                            keys.record(&storage, &server.policy, Some((&reason).into()), false)
-                                .await?;
+                            keys.record(
+                                &storage,
+                                &server.policy,
+                                Some((&reason).into()),
+                                LimitScope::Host,
+                            )
+                            .await?;
                             observability::deployed_failure(&self.env, 502, class);
                             failure(message, 502)
                         }
@@ -1756,7 +1876,17 @@ impl ProviderConnections {
     }
 }
 
+/// Which accounts of a provider a connection limit holds back.
+#[derive(Clone, Copy)]
+enum LimitScope {
+    /// The one that met it, when its job may have stopped or changed.
+    Account,
+    /// All of them.
+    Host,
+}
+
 struct Cooldown {
+    /// A refused login. It holds back only that password, so that a corrected one works at once.
     account: String,
     /// The connection limit of a job that stopped. Its account may have been replaced by one
     /// that has connections left, so this holds back only the account that met the limit.
@@ -1791,8 +1921,12 @@ impl Cooldown {
     fn new(server: &config::Server) -> Self {
         let endpoint = format!("{}:{}", server.host_key(), server.port);
         let account = crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()));
+        let login = Sha256::new_with_prefix(LOGIN_KEY.get())
+            .chain_update(&account)
+            .chain_update(&server.login.password)
+            .finalize();
         Self {
-            account: format!("account:{account}"),
+            account: format!("account:{}", crate::pipeline::hex_bytes(&login)),
             limit: format!("limit:{account}"),
             endpoint: format!("endpoint:{endpoint}"),
             manual: format!("manual:{endpoint}"),
@@ -1828,16 +1962,35 @@ impl Cooldown {
         &self,
         policy: &config::ProviderPolicy,
         failure: FailureKind,
-        stopped: bool,
+        scope: LimitScope,
     ) -> Option<(&str, u64)> {
         let backoff = u64::from(policy.outage_backoff_seconds) * 1000;
         match failure {
-            FailureKind::Limit if stopped => Some((&self.limit, 60_000)),
-            FailureKind::Limit => Some((RETRY_AFTER, 60_000)),
+            FailureKind::Limit => Some(match scope {
+                LimitScope::Account => (&self.limit, 60_000),
+                LimitScope::Host => (RETRY_AFTER, 60_000),
+            }),
             _ if policy.disable_penalties => None,
             FailureKind::Auth => Some((&self.account, 300_000)),
             FailureKind::Other => (backoff != 0).then_some((&self.endpoint, backoff)),
         }
+    }
+
+    /// How long the reported cooldown `key` lasts with the live policy. Its job's settings may be
+    /// gone, but an outage's key names the endpoint. Other keys, and an endpoint that is no
+    /// longer saved, keep the reported `length`.
+    fn live_length(current: &config::ArticleSettings, key: &str, length: u64) -> u64 {
+        current
+            .servers
+            .iter()
+            .find_map(|server| {
+                let keys = Self::new(server);
+                (keys.endpoint == key).then(|| {
+                    keys.penalty(&server.policy, FailureKind::Other, LimitScope::Account)
+                        .map_or(0, |(_, length)| length)
+                })
+            })
+            .unwrap_or(length)
     }
 
     async fn record(
@@ -1845,10 +1998,10 @@ impl Cooldown {
         storage: &worker::Storage,
         policy: &config::ProviderPolicy,
         failure: Option<FailureKind>,
-        stopped: bool,
+        scope: LimitScope,
     ) -> Result<()> {
         if let Some((key, length)) =
-            failure.and_then(|failure| self.penalty(policy, failure, stopped))
+            failure.and_then(|failure| self.penalty(policy, failure, scope))
         {
             storage
                 .put(key, worker::Date::now().as_millis() + length)
