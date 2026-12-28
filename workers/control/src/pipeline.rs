@@ -1756,6 +1756,9 @@ impl Pipeline {
             let mut volumes = Vec::new();
             let mut groups = BTreeSet::new();
             let mut unknown = 0usize;
+            let mut lost = BTreeMap::new();
+            let mut notes = Vec::new();
+            let mut unchecked_parity = BTreeSet::new();
             let mut retained = Vec::new();
             let mut checked = Vec::new();
             downloads = drop_copies(downloads);
@@ -1848,6 +1851,37 @@ impl Pipeline {
                     return Err(error("output filenames collide"));
                 }
             }
+            // An empty staging object cannot identify a file. Only an exact, unique NZB
+            // name and byte count can nominate a wholly missing member for reconstruction.
+            if files.values().any(|f| !f.complete && f.bytes == 0) {
+                let (index, _) = context.index().await?;
+                let mut posted = BTreeMap::new();
+                for entry in index.files() {
+                    if let Some(name) = subject_filename(&entry.subject) {
+                        posted.entry(name.to_ascii_lowercase())
+                            .and_modify(|candidate| *candidate = None)
+                            .or_insert(Some((name, entry.total_bytes())));
+                    }
+                }
+                files.retain(|name, file| {
+                    if file.complete || file.bytes != 0 || !file.loss().checksums.is_empty() {
+                        return true;
+                    }
+                    if parity_name(name).is_some() {
+                        unchecked_parity.insert(file.scope.clone());
+                        return true;
+                    }
+                    let lower = name.to_ascii_lowercase();
+                    let Some(&Some((exact, size))) = posted.get(&lower) else {
+                        return true;
+                    };
+                    if exact != name || size == 0 {
+                        return true;
+                    }
+                    lost.insert(lower, (name.clone(), size, 0usize));
+                    false
+                });
+            }
             if groups.len() > 1 {
                 // A damaged first packet can put a volume under a wrong set ID, so the Main packet
                 // decides. Volumes without one are lent to every set.
@@ -1916,6 +1950,17 @@ impl Pipeline {
                     )
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
+                if !lost.is_empty() {
+                    for member in set.files() {
+                        let Ok(name) = std::str::from_utf8(&member.name) else { continue };
+                        if let Some((posted, size, count)) = lost.get_mut(&name.to_ascii_lowercase()) {
+                            *count += 1;
+                            if posted != name || *size != member.length {
+                                return failed::unrepairable("download has missing or damaged files without usable recovery data", policy.retain_failed_output).map(|repair_failure| Verified::Unrepairable { repair_failure });
+                            }
+                        }
+                    }
+                }
                 sizes.extend(
                     set.files()
                         .iter()
@@ -1938,13 +1983,15 @@ impl Pipeline {
                     }
                     if gaps.is_empty() {
                         accounted.insert(staged.key().to_owned());
-                    } else if let [crc32] = checksums[..] {
+                    } else if checksums.len() == 1
+                        || (checksums.is_empty() && parity_name(&artifact.name).is_some())
+                    {
                         unproven.push(Damaged {
                             volume,
                             gaps,
                             exponent: recovery_volume(&artifact.name)
                                 .map_or(0, |slices| slices.start),
-                            crc32,
+                            crc32: checksums.first().copied(),
                         });
                     }
                 }
@@ -2111,7 +2158,12 @@ impl Pipeline {
                         .await
                         .map_err(|err| error(err.to_string()))?;
                     for (volume, _) in unproven.iter().zip(proven).filter(|(_, proven)| *proven) {
-                        accounted.insert(members[volume.volume].0.key().to_owned());
+                        let (staged, artifact, _) = members[volume.volume];
+                        if volume.crc32.is_some() {
+                            accounted.insert(staged.key().to_owned());
+                        } else {
+                            unchecked_parity.insert(artifact.scope.clone());
+                        }
                     }
                 }
                 if files.keys().any(|name| ListKind::of(name).is_some())
@@ -2134,10 +2186,19 @@ impl Pipeline {
                 }));
                 group += 1;
             }
-            // What no set accounts for as a volume is another file.
-            let mut unread = false;
+            // A loss without even a packet header can still be reported by its posted
+            // name. Never use this exception to publish unverified bytes.
+            let mut unread = !unchecked_parity.is_empty();
             for (staged, artifact, _) in volumes {
                 if !accounted.contains(staged.key()) {
+                    if !artifact.complete
+                        && parity_name(&artifact.name).is_some()
+                        && artifact.loss().checksums.is_empty()
+                        && artifact.loss().gaps.first().is_some_and(|gap| gap.0 == 0)
+                        && !held.contains(staged.key())
+                    {
+                        unchecked_parity.insert(artifact.scope.clone());
+                    }
                     unread |= !held.contains(staged.key());
                     sizes.insert(artifact.bytes);
                     strays.insert(artifact.scope.clone());
@@ -2163,9 +2224,36 @@ impl Pipeline {
             if deferred {
                 return Ok(Verified::NeedRecovery { blocks: 0, checked });
             }
+            for (name, size, count) in lost.into_values() {
+                if count != 1
+                    || !files
+                        .get(&name)
+                        .is_some_and(|f| f.scope == scope && f.complete && f.bytes == size)
+                {
+                    return failed::unrepairable(
+                        "download has missing or damaged files without usable recovery data",
+                        policy.retain_failed_output,
+                    )
+                    .map(|repair_failure| Verified::Unrepairable { repair_failure });
+                }
+                notes.push(format!(
+                    "{name} was rebuilt from PAR2. No part of the original arrived."
+                ));
+            }
             // A list can prove a download that PAR2 takes for a damaged copy of another file.
             let mut lists =
                 checks::Lists::read(context, &files, &retained, &origins, &described).await?;
+            files.retain(|_, file| {
+                if !file.complete
+                    && unchecked_parity.contains(&file.scope)
+                    && !covered.contains(&file.name)
+                    && origins.values().filter(|post| post.name.eq_ignore_ascii_case(&file.name)).count() == 1
+                {
+                    notes.push(format!("{} could not be checked.", file.name));
+                    return false;
+                }
+                true
+            });
             let mut lent = Vec::new();
             for (name, identical) in lenders {
                 if !identical {
@@ -2222,6 +2310,12 @@ impl Pipeline {
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
             lists.settle(context, &files, &dropped, &described).await?;
+            if !notes.is_empty() {
+                context
+                    .db
+                    .recovery_note(context.id, context.job.attempt, &notes.join(" "))
+                    .await?;
+            }
             for (name, file) in &mut files {
                 file.unproven = doubtful(name, file);
             }

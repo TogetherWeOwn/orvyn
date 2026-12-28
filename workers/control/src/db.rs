@@ -672,7 +672,10 @@ impl Db {
                     LIMIT 2
                 ) HAVING count(*) = 1) AS single_output_key,
                 (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
-                FROM (SELECT phase, state FROM job_audit WHERE job_id = jobs.id ORDER BY sequence DESC LIMIT 20)) AS history_stages
+                FROM (SELECT phase, iif(state LIKE 'notice:%', 'notice', state) AS state
+                      FROM job_audit WHERE job_id = jobs.id
+                      AND (state NOT LIKE 'notice:%' OR state = 'notice:' || jobs.attempt)
+                      ORDER BY job_audit.state LIKE 'notice:%' DESC, sequence DESC LIMIT 20)) AS history_stages
              FROM jobs WHERE finished IS NOT NULL AND state IN ('completed', 'failed') AND history_removed = 0
              AND hidden = json_extract(?1, '$.archive') AND {FILTER_JOBS}
              ORDER BY finished DESC, sequence DESC LIMIT ?2 OFFSET ?3")
@@ -825,9 +828,31 @@ impl Db {
         })
     }
 
+    /// Keep a verification note visible across later stage changes, scoped to this attempt.
+    pub async fn recovery_note(&self, id: &str, attempt: u32, note: &str) -> Result<()> {
+        self.sql(
+            "INSERT INTO job_audit(job_id, state, phase)
+             SELECT id, 'notice:' || attempt, ?3 FROM jobs WHERE id = ?1 AND attempt = ?2
+             AND NOT EXISTS (SELECT 1 FROM job_audit WHERE job_id = ?1
+                 AND state = 'notice:' || jobs.attempt AND phase = ?3)",
+            &[id.into(), attempt.into(), note.into()],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
     pub async fn audit(&self, id: &str) -> Result<Vec<Audit>> {
-        self.sql("SELECT state, phase, at FROM job_audit WHERE job_id = ? ORDER BY sequence DESC LIMIT 100", &[id.into()])?
-            .all().await?.results()
+        self.sql(
+            "SELECT iif(state LIKE 'notice:%', 'notice', state) AS state, phase, at
+            FROM job_audit WHERE job_id = ?1 AND (state NOT LIKE 'notice:%'
+                OR state = 'notice:' || (SELECT attempt FROM jobs WHERE id = ?1))
+            ORDER BY job_audit.state LIKE 'notice:%' DESC, sequence DESC LIMIT 100",
+            &[id.into()],
+        )?
+        .all()
+        .await?
+        .results()
     }
 
     /// Asks the queue to end this attempt and start a new one. An older version that takes over

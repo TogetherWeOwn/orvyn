@@ -31,7 +31,7 @@ pub struct Damaged {
     /// The exponent of its first slice, if no slice shows it.
     pub exponent: u32,
     /// The checksum that the poster gave for the whole file.
-    pub crc32: u32,
+    pub crc32: Option<u32>,
 }
 
 /// A packet that belongs at a place of a volume.
@@ -173,8 +173,8 @@ impl RepairPlan<'_> {
     /// slices, and in another packet, the one in an intact copy. A header, the length of a range
     /// and a gap prove nothing about other bytes.
     ///
-    /// Nothing that arrived shows what the lost bytes were. So these bytes, put back, must also give
-    /// the checksum that the poster gave for the whole file.
+    /// If supplied, the whole-file checksum must match after filling the gaps. Without
+    /// it, success describes the surviving bytes only, not the contents of the gaps.
     pub async fn accounts_for(
         &self,
         executor: &impl StripeExecutor,
@@ -335,6 +335,11 @@ async fn proves(
             .take(MAX_FILLINGS)
             .collect();
     }
+    // With no whole-file claim this only establishes agreement of the surviving
+    // bytes. The caller must report the missing data and omit this volume.
+    let Some(crc32) = volume.crc32 else {
+        return Ok(true);
+    };
     let artifact = set.volumes[volume.volume];
     let mut checksum = crc32fast::Hasher::new();
     for (offset, length) in stripe_ranges(artifact.bytes(), MAX_STRIPE_BYTES) {
@@ -346,7 +351,7 @@ async fn proves(
         };
         checksum.update(&part.read(store, cancel).await?);
     }
-    Ok(changes.contains(&(checksum.finalize() ^ volume.crc32)))
+    Ok(changes.contains(&(checksum.finalize() ^ crc32)))
 }
 
 fn length_of(set: &RecoverySet<'_>, packet: Packet) -> u64 {

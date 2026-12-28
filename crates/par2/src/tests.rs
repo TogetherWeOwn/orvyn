@@ -1940,7 +1940,7 @@ fn accounts_for_volume(
                 volume,
                 gaps: gaps.to_vec(),
                 exponent: 0,
-                crc32: if volume == 1 { crc32 } else { whole },
+                crc32: Some(if volume == 1 { crc32 } else { whole }),
             };
             let proven = plan
                 .accounts_for(
