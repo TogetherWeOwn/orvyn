@@ -26,16 +26,16 @@ A deploy migrates before the new version is live, so the previous release must k
 1. **Expand.** Add tables, nullable columns and indexes. Give each new `NOT NULL` column a non-null default so the previous release can still insert rows. Release the code that uses them.
 2. **Contract.** Once no live code mentions a column or table, drop or rename it in its own PR.
 
-The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) compares with `main` and only warns, because `main` can be ahead of production. The deploy runs the same check against production and stops.
+The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) compares with `main` and fails a pull request that breaks these rules. `main` can be ahead of production, so the deploy runs the same check against production.
 
-A merged migration that production does not have can still be changed or taken out in a pull request. The code and the later migrations then have to work without it, and the Worker smoke tests in CI show whether they do. A migration that production has stays as it is. Once a deploy has started with a migration, add a new one instead of editing it.
+A migration on `main` stays as it is: put a change in a new file. The one exception is a drop that a deploy refused. It can be taken out of its file, as long as every other statement stays, because the new code can need any of them.
 
 ### When the check stops a deploy
 
 Nothing has changed in production. The log names the reason:
 
-- **A migration drops or renames something that the code still uses.** Take that migration out, deploy code that no longer uses the name, then merge the drop again. Replace a rename: add the new name, move the code, then drop the old one.
-- **A pending `CREATE` creates nothing.** Production already has something with that name, so D1 would skip the statement. Choose another name, or take the statement out.
+- **A migration drops or renames something that the code still uses.** Take only the `DROP TABLE` or `DROP COLUMN` out of that file and keep the file. Deploy that, then merge the drop again under the next number. First check two things: the new code names the columns in each `INSERT` into that table, and no foreign key or trigger of a kept table stops what it writes. A column that is `NOT NULL` without a default can't stay, so the `Migrations` check refuses that.
+- **A pending `CREATE` creates nothing.** Production already has something with that name, so D1 would skip the statement. The `Migrations` check refuses an edit of that file, so this needs a reviewed change to the check.
 - **A Worker serves a version that no deploy marked, or a commit that is not on `main`.** Somebody uploaded it or changed a variable by hand. [Roll back](#recovering) to a version from a deploy, then start again. Articles stays above its [rollback floor](#lease-reports).
 - **A migration had more than one text on `main`.** D1 records only the name of a migration, and the serving code lacks this one because a deploy stopped halfway. Compare the production schema and data with each text (`git log -p -- FILE`). Then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`.
 - **Production has a migration that this commit lacks.** Put the file back as it was.

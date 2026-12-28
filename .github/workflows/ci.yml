@@ -148,17 +148,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Main can be ahead of production, so this only warns. The deploy asks production itself and stops.
-      - name: Warn about changed or rollback-unsafe migrations
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+
+      - name: Check migrations are rollback-safe
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           node --test .github/scripts/check-migrations.test.cjs
-          found=0
-          node .github/scripts/check-migrations.cjs "$BASE_SHA" > found.txt || found=$?
-          sed 's/^::error/::warning/' found.txt
-          # A crash exits with 1 too, but only a finished check ends with its verdict.
-          ((found == 0)) || [[ $found == 1 && $(tail -n 1 found.txt) == *" new migration file(s) checked." ]]
+          node .github/scripts/check-migrations.cjs "$BASE_SHA"
 
   build:
     name: Build and Typecheck

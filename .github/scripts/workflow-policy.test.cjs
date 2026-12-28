@@ -295,22 +295,10 @@ test("every job that checks out code does not keep the token unless it pushes", 
   }
 });
 
-test("ci.yml: a migration finding only warns, and a check that crashed fails", (t) => {
+test("ci.yml: a migration finding fails the job", () => {
   const step = steps(jobs(workflow("ci.yml"))["migrations"]).find((text) => text.includes("check-migrations.cjs"));
-  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(step)[1].replace(/^ {10}/gm, "");
-  const root = mkdtempSync(join(tmpdir(), "migration-warning-"));
-  t.after(() => rmSync(root, { recursive: true }));
-  writeFileSync(join(root, "node"), '#!/usr/bin/env bash\n[[ $1 == --test ]] && exit 0\nprintf "%s" "$SAID"\nexit "$FOUND"\n', { mode: 0o755 });
-  const run = (FOUND, SAID) => spawnSync("bash", ["-e", "-c", script], { cwd: root, encoding: "utf8", env: { PATH: `${root}:${process.env.PATH}`, BASE_SHA: "a", FOUND, SAID } });
-  const finding = "::error file=a.sql::drops a\n";
-  assert.equal(run("0", "1 new migration file(s) checked.\n").status, 0);
-  const warned = run("1", `${finding}1 new migration file(s) checked.\n`);
-  assert.equal(warned.status, 0);
-  assert.equal(warned.stdout, "::warning file=a.sql::drops a\n1 new migration file(s) checked.\n");
-  // Node also exits with 1 when the check crashes, before or after its first finding.
-  for (const [code, said] of [["1", ""], ["1", finding], ["2", ""], ["137", finding]]) {
-    assert.notEqual(run(code, said).status, 0, `a check that stopped with ${code} passes`);
-  }
+  assert.doesNotMatch(step, /^(?: {8})?["']?(?:if|continue-on-error|shell)["']?\s*:/m);
+  assert.match(step, /^ {8}run: \|\n {10}node --test \.github\/scripts\/check-migrations\.test\.cjs\n {10}node \.github\/scripts\/check-migrations\.cjs "\$BASE_SHA"\n*$/m);
 });
 
 test("ci.yml: Check needs every other job", () => {

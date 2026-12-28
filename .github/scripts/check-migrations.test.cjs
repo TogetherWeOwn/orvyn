@@ -132,3 +132,71 @@ test("migrations extend the base schema and keep the base code working", (t) => 
   assert.notEqual(failed.status, 0);
   assert.doesNotMatch(failed.stdout, /file\(s\) checked\.$/m);
 });
+
+// Checks an edit of a migration that is on the base already. `after` null removes the file.
+function edit(t, before, after, { column = "legacy TEXT", added = {} } = {}) {
+  const repo = mkdtempSync(join(tmpdir(), "edit-migration-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+  const git = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, env, encoding: "utf8" }).trim();
+  const folder = join(repo, "workers/control/migrations");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "0001_users.sql"), `CREATE TABLE users (id INTEGER, ${column}); CREATE TABLE old_users (id INTEGER);\n`);
+  writeFileSync(join(folder, "0002_change.sql"), before);
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  if (after === null) rmSync(join(folder, "0002_change.sql"));
+  else writeFileSync(join(folder, "0002_change.sql"), after);
+  for (const [name, sql] of Object.entries(added)) writeFileSync(join(folder, name), sql);
+  git("add", "-A");
+  git("commit", "-qm", "edit");
+  return spawnSync(process.execPath, [join(__dirname, "check-migrations.cjs"), base], { cwd: repo, env, encoding: "utf8" });
+}
+const ADD = "ALTER TABLE users ADD COLUMN reader_key TEXT;\n";
+const DROP = "ALTER TABLE users DROP COLUMN legacy;\n";
+const FILL = "UPDATE users SET reader_key = 'a;  b';\n";
+
+test("a refused drop can be postponed when everything else stays", (t) => {
+  for (const [before, after, options] of [
+    [ADD + FILL + DROP, ADD + FILL],
+    [DROP, "-- The drop comes later.\n"],
+    [ADD + 'ALTER TABLE main."users" DROP `legacy`;', ADD],
+    [ADD + "DROP TABLE IF EXISTS old_users;", ADD],
+    [ADD + DROP, ADD, { column: "legacy TEXT NOT NULL DEFAULT ''" }],
+    // The drop comes back under the next number, so the column does not stay.
+    [ADD + DROP, ADD, { column: "legacy TEXT NOT NULL", added: { "0003_drop.sql": DROP } }],
+  ]) {
+    const run = edit(t, before, after, options);
+    assert.equal(run.status, 0, `${before} -> ${after}\n${run.stdout}${run.stderr}`);
+    assert.match(run.stdout, /^::warning file=workers\/control\/migrations\/0002_change\.sql::A drop is postponed/m);
+  }
+});
+
+test("a postponed drop takes nothing else with it", (t) => {
+  for (const [before, after] of [
+    [ADD + DROP, ""],
+    [ADD + DROP, null],
+    [ADD + DROP, `${ADD}\n${DROP}`], // No drop is taken out.
+    [ADD + DROP, ADD.replace("TEXT", "INTEGER")],
+    [ADD + FILL + DROP, ADD],
+    [ADD + FILL + DROP, FILL + ADD],
+    [ADD + FILL + DROP, ADD + FILL.replace("a;  b", "a; b")],
+    [`${ADD}CREATE UNIQUE INDEX keys ON users (reader_key);\n${DROP}`, ADD],
+    [DROP, "UPDATE users SET id = 2;"],
+    [ADD + "DROP INDEX IF EXISTS keys;", ADD],
+    [ADD + "ALTER TABLE users RENAME COLUMN legacy TO modern;", ADD],
+    [ADD + "INSERT INTO users (reader_key) VALUES ('a; DROP TABLE old_users; b');", ADD + "INSERT INTO users (reader_key) VALUES ('a;  b');"],
+  ]) {
+    const run = edit(t, before, after);
+    assert.equal(run.status, 1, `${before} -> ${after}\n${run.stdout}${run.stderr}`);
+    assert.match(run.stdout, /Restore the migration/);
+  }
+});
+
+test("a drop of a required column without a default can't be postponed", (t) => {
+  const run = edit(t, ADD + DROP, ADD, { column: "legacy TEXT NOT NULL" });
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stdout, /"users\.legacy" is NOT NULL without a default/);
+});
