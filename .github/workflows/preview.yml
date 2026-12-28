@@ -1,6 +1,6 @@
 name: Deploy preview
 
-on: # zizmor: ignore[dangerous-triggers] build job has no secrets and gates on same-repo + preview label; deploy uses artifact + default branch
+on: # zizmor: ignore[dangerous-triggers] build job holds no credential and gates on same-repo + preview label; deploy uses artifact + default branch
   pull_request_target:
     types: [labeled, synchronize, reopened]
 
