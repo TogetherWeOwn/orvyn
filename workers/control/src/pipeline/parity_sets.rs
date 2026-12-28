@@ -14,11 +14,13 @@ type SetId = [u8; 16];
 /// Volumes that are read together.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Group {
+    /// The set of the first Main packet among the volumes that share a first header. Only such a set
+    /// may fail a download whose files are all there.
     Set(SetId),
     /// Volumes without a first header that share this key. Their first Main packet selects the set.
     Name(String),
-    /// A set that neither the first header of a volume nor `place` leads to. It is read last, and only
-    /// if a file that it describes did not arrive.
+    /// Any other set that `place` finds. It is read last, and only if a file that it describes did not
+    /// arrive.
     Further(SetId),
 }
 
@@ -79,11 +81,6 @@ pub(super) async fn place<A>(
             groups.insert(Group::Name(placed.key.clone()));
         } else {
             keys.insert(placed.key.clone());
-            let main = placed.framed.as_ref().and_then(|sets| sets.main);
-            groups.extend(
-                main.filter(|id| hex_bytes(id) == placed.key)
-                    .map(Group::Set),
-            );
         }
     }
     for key in keys {
