@@ -111,6 +111,8 @@ impl Pipeline {
             let mut lent = Vec::new();
             let mut mixed = Vec::new();
             let mut mains = BTreeSet::new();
+            let mut unled = BTreeSet::new();
+            let mut arrived = BTreeSet::new();
             let mut parity_count = 0;
             let manifest = context.read_manifest(source).await?;
             let any_parity = manifest
@@ -126,6 +128,7 @@ impl Pipeline {
             .await
             .map_err(storage_error)?;
             for artifact in manifest {
+                arrived.insert(artifact.name.to_lowercase());
                 if parity_name(&artifact.name).is_some() {
                     parity_count += 1;
                     if parity_count > MAX_EXTRACTED_PARITY_FILES {
@@ -160,7 +163,11 @@ impl Pipeline {
                         for &id in others.filter(|_| !framed.shown.is_empty()) {
                             mixed.push(((directory.clone(), id), volume.clone()));
                         }
-                        mains.extend(framed.main.map(|id| (directory.clone(), id)));
+                        if let Some(id) = framed.main {
+                            mains.insert((directory.clone(), id));
+                        } else {
+                            unled.extend(framed.shown.iter().map(|&id| (directory.clone(), id)));
+                        }
                         framed.shown
                     } else {
                         // A damaged header can name another real set. Only this volume's
@@ -204,7 +211,9 @@ impl Pipeline {
                     volumes.extend(volume);
                 }
             }
-            if sets.len() > MAX_EXTRACTED_PARITY_SETS {
+            if mains.len() > MAX_EXTRACTED_PARITY_SETS
+                || sets.len() - mains.len() > MAX_EXTRACTED_PARITY_FILES
+            {
                 return Err(error("too many PAR2 volumes in extracted output"));
             }
             let mut strays = vec![true; lent.len()];
@@ -229,8 +238,8 @@ impl Pipeline {
                 )
                 .map(|repair_failure| ExtractedVerification::Unrepairable { repair_failure })
             };
-            // A set that is not the first of any volume comes last, because it is of no use if the
-            // others describe all of its files.
+            // A set that is not the first of any volume is read last, and only if a file that it
+            // describes did not arrive.
             let (first, further): (Vec<_>, Vec<_>) =
                 sets.iter().partition(|(key, _)| mains.contains(*key));
             let ordered = first
@@ -238,6 +247,19 @@ impl Pipeline {
                 .map(|set| (false, set))
                 .chain(further.into_iter().map(|set| (true, set)));
             for (group, (further, ((directory, id), volumes))) in ordered.enumerate() {
+                let known = |file: &nzb_par2::File| {
+                    std::str::from_utf8(&file.name).is_ok_and(|name| {
+                        let path = if directory.is_empty() {
+                            name.to_lowercase()
+                        } else {
+                            format!("{directory}/{name}").to_lowercase()
+                        };
+                        // PAR2 files are not of the output, so none of them is missing.
+                        parity_name(name).is_some()
+                            || arrived.contains(&path)
+                            || covered.contains(&path)
+                    })
+                };
                 let own = volumes.len();
                 let volumes = volumes
                     .iter()
@@ -252,7 +274,27 @@ impl Pipeline {
                         .await
                     {
                         Ok(set) => set,
-                        Err(nzb_par2::Error::MissingIndex(_)) => return damaged(),
+                        Err(nzb_par2::Error::MissingIndex(_)) => {
+                            let files = RecoverySet::described(
+                                &context.store,
+                                *id,
+                                &volumes,
+                                &context.cancel,
+                            )
+                            .await
+                            .map_err(|err| error(err.to_string()))?;
+                            // Without a Main packet, a volume is of no use for the check.
+                            if further
+                                && !unled.contains(&(directory.clone(), *id))
+                                && files.iter().all(known)
+                            {
+                                continue;
+                            }
+                            return damaged();
+                        }
+                        Err(nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_)) if further => {
+                            continue;
+                        }
                         Err(err) => return Err(error(err.to_string())),
                     };
                 for index in 0..own {
@@ -279,25 +321,14 @@ impl Pipeline {
                     .iter()
                     .map(|file| (directory, file.name.clone(), file.length, file.md5))
                     .collect::<Vec<_>>();
-                let known = |file: &nzb_par2::File| {
-                    std::str::from_utf8(&file.name).is_ok_and(|name| {
-                        let path = if directory.is_empty() {
-                            name.to_lowercase()
-                        } else {
-                            format!("{directory}/{name}").to_lowercase()
-                        };
-                        covered.contains(&path)
-                    })
-                };
                 if described.iter().all(|file| checked.contains(file))
                     || further && set.files().iter().all(known)
                 {
                     continue;
                 }
-                checked.extend(described);
                 let mut inputs = BTreeMap::new();
                 let mut names = Vec::with_capacity(set.files().len());
-                for file in set.files() {
+                for (file, description) in set.files().iter().zip(&described) {
                     let leaf = std::str::from_utf8(&file.name)
                         .ok()
                         .filter(|name| safe_name(name) && parity_name(name).is_none())
@@ -307,7 +338,9 @@ impl Pipeline {
                     } else {
                         format!("{directory}/{leaf}")
                     };
-                    if !output::safe_path(&path) || !covered.insert(path.to_lowercase()) {
+                    if !output::safe_path(&path)
+                        || !covered.insert(path.to_lowercase()) && !checked.contains(description)
+                    {
                         return Err(error("conflicting extracted PAR2 output paths"));
                     }
                     let path = match paths.get(&path.to_lowercase()) {
@@ -328,6 +361,7 @@ impl Pipeline {
                     }
                     names.push(path);
                 }
+                checked.extend(described);
                 let verified = set
                     .verify_parallel(&executor, |name| inputs.get(name), &context.cancel)
                     .await

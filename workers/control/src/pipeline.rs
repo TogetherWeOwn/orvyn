@@ -1904,16 +1904,23 @@ impl Pipeline {
                         lost.extend(files);
                         continue;
                     }
+                    Err(nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_))
+                        if matches!(wanted, Group::Further(_)) =>
+                    {
+                        continue;
+                    }
                     Err(err @ nzb_par2::Error::Invalid("conflicting file descriptions")) => {
                         return failed::unrepairable(err, policy.retain_failed_output)
                             .map(|repair_failure| Verified::Unrepairable { repair_failure });
                     }
                     Err(err) => return Err(error(err.to_string())),
                 };
-                let known = |file: &nzb_par2::File| {
-                    std::str::from_utf8(&file.name).is_ok_and(|name| covered.contains(name))
+                let arrived = |file: &nzb_par2::File| {
+                    let name = std::str::from_utf8(&file.name).ok();
+                    name.is_some_and(|name| covered.contains(name))
+                        || is_present(&files, &origins, file, |artifact| artifact.complete)
                 };
-                if matches!(wanted, Group::Further(_)) && set.files().iter().all(known) {
+                if matches!(wanted, Group::Further(_)) && set.files().iter().all(arrived) {
                     continue;
                 }
                 if !claimed.claim(set.files()) {
@@ -2211,15 +2218,7 @@ impl Pipeline {
                         || !file.checked && sizes.contains(&file.bytes))
             };
             // A set that cannot be read can still name a file that never arrived.
-            let present = |file: &nzb_par2::File| {
-                std::str::from_utf8(&file.name).is_ok_and(|name| files.contains_key(name))
-                    || files.values().any(|artifact| {
-                        artifact.bytes == file.length
-                            && artifact
-                                .download(&origins)
-                                .is_some_and(|origin| origin.first_16k == Some(file.first_16k_md5))
-                    })
-            };
+            let present = |file: &nzb_par2::File| is_present(&files, &origins, file, |_| true);
             // What lent its blocks is not unpacked, so no archive checksum vouches for it. An archive
             // can have damage that unpacking does not find.
             let failed = unknown != 0
@@ -4225,6 +4224,25 @@ pub(crate) fn parity_name(name: &str) -> Option<String> {
         return stem.rsplit_once(".vol").map(|(base, _)| base.to_owned());
     }
     Some(stem.to_owned())
+}
+
+/// Whether a file that PAR2 describes is among the files that are accepted, by its name or by its
+/// length and first 16 KiB. PAR2 files are not published, so none of them is missing.
+fn is_present(
+    files: &BTreeMap<String, Artifact>,
+    origins: &Downloads,
+    file: &nzb_par2::File,
+    accept: impl Fn(&Artifact) -> bool,
+) -> bool {
+    std::str::from_utf8(&file.name)
+        .is_ok_and(|name| parity_name(name).is_some() || files.get(name).is_some_and(&accept))
+        || files.values().any(|artifact| {
+            artifact.bytes == file.length
+                && accept(artifact)
+                && artifact
+                    .download(origins)
+                    .is_some_and(|origin| origin.first_16k == Some(file.first_16k_md5))
+        })
 }
 
 /// Starts the key of volumes that share only a name: other files, or volumes that lost their first

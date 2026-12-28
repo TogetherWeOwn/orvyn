@@ -17,8 +17,8 @@ pub(super) enum Group {
     Set(SetId),
     /// Volumes without a first header that share this key. Their first Main packet selects the set.
     Name(String),
-    /// A set that is not the first of any volume. It comes last, because it is of no use if the others
-    /// describe all of its files.
+    /// A set that neither the first header of a volume nor `place` leads to. It is read last, and only
+    /// if a file that it describes did not arrive.
     Further(SetId),
 }
 
@@ -26,7 +26,7 @@ pub(super) struct Placed {
     /// From `parity_key`.
     key: String,
     framed: Option<VolumeSets>,
-    /// The set of a volume that is not framed: the first Main packet of those that share its key.
+    /// The set of the first Main packet among the volumes that share the key.
     main: Option<SetId>,
 }
 
@@ -72,16 +72,18 @@ pub(super) async fn place<A>(
         .filter_map(|(_, _, placed)| placed.framed.as_ref())
         .flat_map(|sets| sets.shown.iter().copied())
         .collect();
-    let mut groups: BTreeSet<_> = volumes
-        .iter()
-        .filter_map(|(_, _, placed)| placed.framed.as_ref()?.main.map(Group::Set))
-        .collect();
+    let mut groups = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for (_, _, placed) in volumes.iter() {
         if placed.headless() {
             groups.insert(Group::Name(placed.key.clone()));
-        } else if placed.framed.is_none() {
+        } else {
             keys.insert(placed.key.clone());
+            let main = placed.framed.as_ref().and_then(|sets| sets.main);
+            groups.extend(
+                main.filter(|id| hex_bytes(id) == placed.key)
+                    .map(Group::Set),
+            );
         }
     }
     for key in keys {

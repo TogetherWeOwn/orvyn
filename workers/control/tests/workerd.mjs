@@ -6193,6 +6193,27 @@ function damagedCopies(file, volume) {
     })];
 }
 
+// PAR2 files whose first set describes only `first`. The other sets are read for files that are missing.
+// Each row has the PAR2 file and the files beside it.
+function furtherSets(first, extra) {
+  const own = par2Index([first]);
+  const stale = (name) => [name, Buffer.from("what another version of the file held")];
+  const join = (...bodies) => Buffer.concat(bodies);
+  const recovery = (files) => par2Index(files, 4096, true);
+  const many = Array.from({ length: 30 }, (_, number) => par2Index([extra], 4 * (number + 1)));
+  return {
+    "overlap": [join(own, par2Index([first, extra])), [first, extra]],
+    "overlap, larger set first": [join(par2Index([first, extra]), own), [first, extra]],
+    "overlap, file missing": [join(own, recovery([first, extra])), [first]],
+    "other content of the first file": [join(own, par2Index([stale(first[0]), extra])), [first, extra]],
+    "other content of the second file": [join(own, par2Index([stale(extra[0])])), [first, extra]],
+    "file description only": [join(own, firstPacket(par2Index([extra]), "FileDesc")), [first, extra]],
+    "thirty sets": [join(own, ...many), [first, extra]],
+    "name with a folder": [join(own, par2Index([[`sub/${extra[0]}`, extra[1]]])), [first, [`sub/${extra[0]}`, extra[1]]]],
+    "PAR2 name": [join(own, par2Index([["old.par2", extra[1]]])), [first, extra]],
+  };
+}
+
 // The first header of a volume can name another set. Its other packets show what it describes.
 async function misplacedVolumeSmoke(bucket, published, mode) {
   const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
@@ -6260,6 +6281,16 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
     parts.set("<mixed-volume>", combined);
     await check(`slice ${order} in a volume of another set`, ["misplaced-a", "mixed-index", "mixed-volume", "misplaced-a-par2"],
       [["a.bin", sharedBytes], extra, combined]);
+  }
+  for (const [label, [body, posted]] of Object.entries(furtherSets(["a.bin", sharedBytes], extra))) {
+    if (label === "name with a folder") continue;
+    const volume = ["further.par2", body];
+    const articles = [...posted, volume].map((file, number) => {
+      parts.set(`<further-${number}>`, file);
+      return `further-${number}`;
+    });
+    const whole = [...posted, ...(label.endsWith("file missing") ? [extra] : []), volume];
+    await check(`further set, ${label}`, articles, whole);
   }
   // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
   const inner = ["inner.txt", Buffer.from("a file inside the container")];
@@ -7174,6 +7205,7 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const damaged = ["alpha.bin", fixture("alpha")];
   const index = ["set.par2", fixture("par2")];
   const recovery = ["set.vol1+3.par2", fixture("recovery")];
+  const changedFile = ([name, body]) => [name, changed(body, (copy) => { copy[0] ^= 1; })];
   const blank = ([name, body]) => [name, Buffer.alloc(body.length)];
   const other = [["a.bin", sharedBytes], ["a.par2", fixture("shared-a-par2")]];
   const shared = [alpha, [recovery[0], headless(recovery[1])], other[0], ["set.par2", other[1][1]]];
@@ -7200,6 +7232,13 @@ async function extractedParitySmoke(bucket, staging, settings) {
     ...damagedCopies(disc[1], par2Index([disc], 4096, true)).map(([damage, body, { framed }]) => [`copy ${damage}`,
       [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", body]],
       damage.startsWith("cut") && !framed && damage !== "cut in the header" || ["flipped magic", "flipped length"].includes(damage) ? "fails" : [disc]]),
+    ...Object.entries(furtherSets(other[0], extra)).map(([label, [body, posted]]) => [`further set, ${label}`,
+      [...posted, ["further.par2", body]], label.endsWith("file missing") ? [...posted, extra] : posted]),
+    ["further set, overlap, first file damaged", [changedFile(other[0]), extra, ["further.par2", Buffer.concat([
+      par2Index([other[0]], 4096, true), par2Index([other[0], extra], 4096, true)])]], [other[0], extra]],
+    ["further set, overlap, first file damaged and second missing", [changedFile(other[0]), ["further.par2", Buffer.concat([
+      par2Index([other[0]], 4096, true), par2Index([other[0], extra], 4096, true)])]], [other[0], extra]],
+    ["overlapping sets in two volumes", [other[0], extra, ["a.par2", small], ["b.par2", par2Index([other[0], extra])]], [other[0], extra]],
     ["two sets of one file in one volume", [other[0], ["a.par2", Buffer.concat([small, large])]], [other[0]]],
     ["two sets of one file in two volumes", [other[0], ["a.par2", small], ["b.par2", large]], [other[0]]],
     ["two sets that name different files the same", [other[0], ["a.par2", Buffer.concat([small, par2Index([["a.bin", note[1]]])])]], [other[0]]],
