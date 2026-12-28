@@ -60,7 +60,7 @@ mod stand_in;
 mod stored;
 mod volumes;
 
-use arrival::Arrivals;
+use arrival::{Arrivals, Skipped};
 use parity_sets::{Group, Placed};
 use staged_generation::StagedGeneration;
 use volumes::archive_volume;
@@ -1877,7 +1877,8 @@ impl Pipeline {
             let mut agreed = BTreeSet::new();
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
             let mut accounted = BTreeSet::new();
-            let mut lost = Vec::new();
+            // The files of the sets that are not used.
+            let mut skipped = Vec::new();
             let mut arrivals = Arrivals::default();
             // Sets that were not needed, because every file is there as they describe it.
             let mut settled = BTreeSet::new();
@@ -1914,7 +1915,7 @@ impl Pipeline {
                             RecoverySet::described(&context.store, id, &staged, &context.cancel)
                                 .await
                                 .map_err(|err| error(err.to_string()))?;
-                        lost.extend(files);
+                        skipped.extend(files.iter().map(|file| Skipped::new(file, None)));
                         continue;
                     }
                     Err(nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_))
@@ -1935,10 +1936,10 @@ impl Pipeline {
                     let mut whole = true;
                     let mut same_content = Vec::new();
                     for file in set.files() {
-                        let block_size = Some(set.block_size());
+                        let checksum = file.checksum(set.block_size());
                         let downloads = files.values().chain(&replaced);
                         let found = arrivals
-                            .find(context, &origins, (file, block_size), downloads)
+                            .find(context, &origins, (file, checksum.as_ref()), downloads)
                             .await?;
                         let same = arrivals.is_verified(file) || !found.is_empty();
                         same_content.push(found);
@@ -1964,6 +1965,12 @@ impl Pipeline {
                                 }
                             }
                         }
+                        let block_size = Some(set.block_size());
+                        skipped.extend(
+                            set.files()
+                                .iter()
+                                .map(|file| Skipped::new(file, block_size)),
+                        );
                         continue;
                     }
                 }
@@ -2252,18 +2259,12 @@ impl Pipeline {
                 &mut unknown,
             )
             .await?;
+            // A set that is not used can still name a file that never arrived.
+            let all_there = arrivals
+                .account(context, &origins, &skipped, &mut covered, &mut files)
+                .await?;
             let listed = std::mem::take(&mut lists.proven);
             let proven = |name: &str| covered.contains(name) || listed.contains(name);
-            // A set that cannot be read can still name a file that never arrived.
-            let mut absent = false;
-            for file in &lost {
-                absent |= !is_named(&files, file, |_| true)
-                    && !arrivals.is_verified(file)
-                    && arrivals
-                        .find(context, &origins, (file, None), files.values())
-                        .await?
-                        .is_empty();
-            }
             // A volume that no set accounts for may describe the files that no set covers. Its name
             // proves nothing, because two sets can share a base name. A file with the size of a
             // described file can be a damaged copy of it. Only the checksums of its articles show that
@@ -2278,7 +2279,7 @@ impl Pipeline {
             // can have damage that unpacking does not find.
             let failed = unknown != 0
                 || files.is_empty()
-                || absent
+                || !all_there
                 || files.len() > MAX_FILES
                 || files.iter().any(|(name, file)| {
                     !file.complete
@@ -4454,7 +4455,13 @@ fn name_proven(
         }
         return;
     }
-    let Some(artifact) = found.first() else {
+    // Another file can have the same content.
+    let is_free = |artifact: &&Artifact| {
+        !files
+            .iter()
+            .any(|(name, file)| file.is(artifact) && covered.contains(name))
+    };
+    let Some(artifact) = found.iter().find(is_free).or(found.first()) else {
         return;
     };
     // A set can have taken it for a damaged copy of another file.
