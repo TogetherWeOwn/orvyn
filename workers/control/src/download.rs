@@ -9,6 +9,7 @@ use std::{
 
 use futures_util::{
     future::{join_all, select, Either},
+    lock::{Mutex, MutexGuard},
     StreamExt,
 };
 #[cfg(feature = "articles-worker")]
@@ -36,7 +37,7 @@ mod provider_gate;
 
 use crate::{
     bounded, config,
-    db::{Db, ServerCounters},
+    db::{Db, PendingCounters, ServerCounters, ServerTotals},
     error,
     part_crc::PartCrc,
     pipeline::{DigestCheckpoint, DownloadHash, Phase},
@@ -68,56 +69,86 @@ const SETTLE_MS: u64 = 1_000;
 /// `SOCKETS_OPEN` while an object may have sockets.
 const LEDGER: &str = "leases";
 const SOCKETS_OPEN: u64 = 1 << 32;
+/// Storage key of the cooldown after a connection limit, which holds back every account.
+const RETRY_AFTER: &str = "retry_after";
 const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
 const STATS_FLUSH_MS: u64 = 15_000;
 
-#[derive(Default)]
-struct PendingStats {
-    servers: BTreeMap<(String, u16), crate::db::ServerTotals>,
-    since: u64,
-}
-
 thread_local! {
-    static PENDING_STATS: RefCell<PendingStats> = RefCell::new(PendingStats::default());
+    static UNSAVED_COUNTERS: RefCell<PendingCounters> = const { RefCell::new(PendingCounters::new()) };
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
     static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
+    /// The configuration key, read once. It keeps a stored digest from confirming a guessed password.
+    static LOGIN_KEY: Cell<[u8; 32]> = const { Cell::new([0; 32]) };
 }
 
-fn add_stats(server: &config::Server, counters: &ServerCounters) {
-    PENDING_STATS.with_borrow_mut(|pending| {
-        if pending.servers.is_empty() {
-            pending.since = worker::Date::now().as_millis();
-        }
-        pending
-            .servers
-            .entry((server.host_key(), server.port))
-            .or_default()
-            .add(counters);
-    });
+/// Server counters one step has not written yet. Lanes share an isolate, so each step keeps its
+/// own: no other lane can take them, and a checkpoint covers everything its step has read.
+pub(crate) struct StepCounters {
+    servers: RefCell<PendingCounters>,
+    since: Cell<u64>,
+    /// Held while counters are being written, so a checkpoint waits for a write that has them.
+    writing: Mutex<()>,
 }
 
-pub(crate) async fn flush_stats(db: &Db, force: bool) {
-    let now = worker::Date::now().as_millis();
-    let servers = PENDING_STATS.with_borrow_mut(|pending| {
-        if pending.servers.is_empty()
-            || (!force && now.saturating_sub(pending.since) < STATS_FLUSH_MS)
-        {
-            return BTreeMap::new();
+impl StepCounters {
+    /// Starts with what the last write of an earlier step could not save.
+    pub(crate) fn begin() -> Self {
+        Self {
+            servers: RefCell::new(UNSAVED_COUNTERS.take()),
+            since: Cell::new(worker::Date::now().as_millis()),
+            writing: Mutex::new(()),
         }
-        std::mem::take(&mut pending.servers)
-    });
-    if servers.is_empty() {
-        return;
     }
-    if db.add_server_stats(&servers).await.is_err() {
-        observability::note("server_counters_write_failed");
-        PENDING_STATS.with_borrow_mut(|pending| {
-            pending.since = now;
-            for (key, totals) in servers {
-                pending.servers.entry(key).or_default().merge(&totals);
-            }
-        });
+
+    fn add(&self, server: &config::Server, generation: u32, counters: &ServerCounters) {
+        let mut servers = self.servers.borrow_mut();
+        if servers.is_empty() {
+            self.since.set(worker::Date::now().as_millis());
+        }
+        let mut totals = ServerTotals::default();
+        totals.add(counters);
+        servers.add((server.host_key(), server.port, Some(generation)), &totals);
+    }
+
+    /// Puts back counters that could not be written.
+    pub(crate) fn restore(&self, unsaved: PendingCounters) {
+        self.since.set(worker::Date::now().as_millis());
+        self.servers.borrow_mut().append(unsaved);
+    }
+
+    async fn flush(&self, db: &Db) {
+        let servers = self.servers.take();
+        if db.add_server_stats(&servers).await.is_err() {
+            observability::note("server_counters_write_failed");
+            self.restore(servers);
+        }
+    }
+
+    async fn flush_due(&self, db: &Db) {
+        let age = worker::Date::now()
+            .as_millis()
+            .saturating_sub(self.since.get());
+        if self.servers.borrow().is_empty() || age < STATS_FLUSH_MS {
+            return;
+        }
+        if let Some(_writing) = self.writing.try_lock() {
+            self.flush(db).await;
+        }
+    }
+
+    pub(crate) async fn finish(self, db: &Db) {
+        self.flush(db).await;
+        UNSAVED_COUNTERS.with_borrow_mut(|unsaved| unsaved.append(self.servers.into_inner()));
+    }
+
+    /// Takes the counters to write together with a part checkpoint, once no other write has them.
+    /// A resumed step does not read a checkpointed part again, so its counters must not live only
+    /// in this isolate. Keep the guard until they are written or restored.
+    pub(crate) async fn checkpoint(&self) -> (MutexGuard<'_, ()>, PendingCounters) {
+        let writing = self.writing.lock().await;
+        (writing, self.servers.take())
     }
 }
 
@@ -197,6 +228,10 @@ struct LeaseRequest {
     holding: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<FailureKind>,
+    /// The storage key and length of the cooldown to start if the job has stopped, when the
+    /// original object can no longer read the settings the failure belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cooldown: Option<(String, u64)>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -401,19 +436,27 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         return Response::error("Unknown article route", 404);
     };
     let bytes = bounded(request.stream()?, MAX_METADATA).await?;
-    let batch = parse_batch(&bytes)?;
+    let mut batch = parse_batch(&bytes)?;
     let db = Db::new(env)?;
-    let settings =
-        config::ArticleSettings::snapshot(env, &db, &batch.job, batch.snapshot.as_deref()).await?;
+    let Some(settings) =
+        config::ArticleSettings::for_route(env, &db, &batch.job, &mut batch.snapshot).await?
+    else {
+        return job_stopped();
+    };
     let server = provider(&settings, batch.server)?;
     provider_batch(
         env,
         server,
         route,
-        std::str::from_utf8(&bytes).map_err(|_| error("invalid article batch"))?,
+        &serde_json::to_string(&batch)?,
         batch.shard,
     )
     .await
+}
+
+/// A lane takes this as an error it may try again, not as an article its provider lacks.
+fn job_stopped() -> Result<Response> {
+    Response::error("Job stopped or has new settings", 409)
 }
 
 async fn decode_batch(
@@ -634,6 +677,12 @@ pub struct ProviderConnections {
     saved: Cell<Option<u64>>,
     /// The sockets a lane object may have open, and until when it need not ask again.
     held: Cell<(u16, u64)>,
+    /// The account and endpoint whose cooldowns the original object checked for `held`, and
+    /// whether it ignored penalties.
+    held_for: RefCell<Option<(Cooldown, bool)>>,
+    /// How many requests for a lease got none, and how many commands came from the owner. What
+    /// the original object answered before the last of them does not count any more.
+    refusals: Cell<u32>,
     /// Until when the original object keeps a connection for its own reads, and until when it
     /// leaves the others to the lane objects because they have too few.
     reserved: Cell<u64>,
@@ -651,6 +700,7 @@ struct IdleSession {
 #[cfg(feature = "articles-worker")]
 impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
+        LOGIN_KEY.set(config::config_key(&env).unwrap_or_default());
         Self {
             state,
             connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
@@ -667,6 +717,8 @@ impl DurableObject for ProviderConnections {
             settled: Cell::new(0),
             saved: Cell::new(None),
             held: Cell::default(),
+            held_for: RefCell::default(),
+            refusals: Cell::default(),
             reserved: Cell::default(),
             short: Cell::default(),
             asking: futures_util::lock::Mutex::new(()),
@@ -740,13 +792,11 @@ impl ProviderConnections {
             (batch.shard, batch.shards) = (0, 0);
         }
         let db = Db::new(&self.env)?;
-        let (snapshot, current) = config::ArticleSettings::for_batch(
-            &self.env,
-            &db,
-            &batch.job,
-            batch.snapshot.as_deref(),
-        )
-        .await?;
+        let settings =
+            config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
+        let Some((snapshot, current)) = settings.await? else {
+            return job_stopped();
+        };
         let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let saved = current.saved_server(server);
@@ -828,14 +878,28 @@ impl ProviderConnections {
             (lanes != 0).then(|| (limit, InFlight::new(self.promised.clone(), lanes)))
         };
         let patience = now + CAPACITY_WAIT_MS;
+        let mut checked = (0, 0);
+        // Set when the batch waited for connections, in which time its job, the live settings,
+        // the quota and the cooldown can change.
         let mut waited = false;
         let (mut limit, mut promise) = loop {
             if batch.shard != 0 {
-                if let Err(status) = self.renew_lease(&batch, server, cap_connections).await {
-                    self.close_idle(server);
-                    return Response::error("Provider is busy", status);
+                let lease = self.renew_lease(
+                    &batch,
+                    server,
+                    live.policy.disable_penalties,
+                    cap_connections,
+                    &mut checked,
+                );
+                match lease.await {
+                    Ok(delayed) => waited |= delayed,
+                    Err(status) => {
+                        self.close_idle(server);
+                        return Response::error("Provider is busy", status);
+                    }
                 }
             } else if self.leases.borrow().total() != 0 {
+                waited = true;
                 self.reclaim(server).await?;
             }
             let picked = pick(cap_connections);
@@ -856,7 +920,12 @@ impl ProviderConnections {
         };
         let reservation = InFlight::new(self.in_flight.clone(), count);
         let fresh = if waited {
-            Some(config::ArticleSettings::current(&self.env, &db).await?)
+            let settings =
+                config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
+            let Some((_, fresh)) = settings.await? else {
+                return job_stopped();
+            };
+            Some(fresh)
         } else {
             None
         };
@@ -910,24 +979,42 @@ impl ProviderConnections {
         let lanes = promise.1;
         self.sockets_open.set(true);
         self.save().await?;
+        // Last, because every read above can take long enough for the job to change.
+        let settings =
+            config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
+        let settings = settings.await;
+        if !matches!(settings, Ok(Some(_))) {
+            // This batch opens no socket after all.
+            drop(promise);
+            self.forget_sockets().await?;
+            settings?;
+            return job_stopped();
+        }
         let charges = (0..lanes)
             .map(|_| Cell::new(crate::provider_usage::Transfer::default()))
             .collect::<Vec<_>>();
         let reused_peak = Cell::new(0);
+        // The batch's answer once the check after a dead kept connection failed or found the job
+        // stopped. The other lanes then ask the provider for nothing more, but a login already
+        // under way ends, because its refusal still has to start a cooldown.
+        let ended = RefCell::new(None::<Result<Response>>);
+        let halted = || ended.borrow().is_some();
         let fetch = async {
             futures_util::future::try_join_all(charges.iter().enumerate().map(|(lane, charged)| {
                 let ids = &batch.ids[count * lane / lanes..count * (lane + 1) / lanes];
                 let limit = &limit;
                 let reused_peak = &reused_peak;
+                let (db, batch, ended, halted) = (&db, &batch, &ended, &halted);
                 async move {
                     let client = self.take_idle(server, keep, limit.maximum());
                     let reused = client.is_some();
                     if reused {
                         reused_peak.set(reused_peak.get().max(limit.occupancy()));
                     }
-                    let first =
-                        read_articles(server, ids, batch.stat, limit, charged, client, keep)
-                            .await?;
+                    let first = read_articles(
+                        server, ids, batch.stat, limit, charged, client, keep, halted,
+                    )
+                    .await?;
                     if reused
                         && first.envelope.batch.errors.len() == ids.len()
                         && matches!(
@@ -935,7 +1022,33 @@ impl ProviderConnections {
                             Some(NntpError::Closed | NntpError::Io(_) | NntpError::Timeout)
                         )
                     {
-                        read_articles(server, ids, batch.stat, limit, charged, None, keep).await
+                        if !halted() {
+                            // The dead connection may have taken its whole timeout to fail.
+                            let mut expected = batch.snapshot.clone();
+                            let settings = config::ArticleSettings::for_batch(
+                                &self.env,
+                                db,
+                                &batch.job,
+                                &mut expected,
+                            )
+                            .await;
+                            let answer = match settings {
+                                Ok(Some(_)) if !halted() => {
+                                    return read_articles(
+                                        server, ids, batch.stat, limit, charged, None, keep, halted,
+                                    )
+                                    .await;
+                                }
+                                Ok(_) => job_stopped(),
+                                Err(err) => Err(err),
+                            };
+                            ended.borrow_mut().get_or_insert(answer);
+                        }
+                        // A dead kept connection is no failure of the provider.
+                        Ok(ReadBatch {
+                            failure: None,
+                            ..first
+                        })
                     } else {
                         Ok(first)
                     }
@@ -954,6 +1067,8 @@ impl ProviderConnections {
             transfer.tried += lane.tried;
             transfer.failed += lane.failed;
         }
+        // A failed write ends the batch only after a refused login has started its cooldown.
+        let mut usage = Ok(());
         if !batch.stat && transfer.tried != 0 {
             let host = server.host_key();
             let port = server.port;
@@ -962,7 +1077,7 @@ impl ProviderConnections {
                 crate::provider_usage::record(&transfer_db, &host, port, transfer).await
             };
             if live.policy.quota_bytes != 0 {
-                record.await?;
+                usage = record.await;
             } else {
                 self.state.wait_until(observability::capture(async move {
                     if record.await.is_err() {
@@ -972,6 +1087,7 @@ impl ProviderConnections {
             }
         }
         let Some(result) = result else {
+            usage?;
             return Response::error("Provider sessions were disconnected", 409);
         };
         let results = result?;
@@ -980,6 +1096,7 @@ impl ProviderConnections {
             .iter()
             .all(|lane| matches!(lane.failure, Some(NntpError::LocalConnectionLimit)))
         {
+            usage?;
             return Response::error("Provider is busy", 429);
         }
         if let Some(class) = results.iter().find_map(|lane| lane.cause) {
@@ -1008,17 +1125,46 @@ impl ProviderConnections {
             }
         }
         if batch.shard == 0 {
-            keys.record(&storage, &live.policy, failure.as_ref())
+            let failure = failure.as_ref().map(FailureKind::from);
+            keys.record(&storage, &live.policy, failure, LimitScope::Account)
                 .await?;
+            // Saved first, so that the account waits however this check ends.
+            if matches!(failure, Some(FailureKind::Limit)) && !halted() {
+                let settings = config::ArticleSettings::for_batch(
+                    &self.env,
+                    &db,
+                    &batch.job,
+                    &mut batch.snapshot,
+                );
+                match settings.await {
+                    Ok(Some(_)) => {
+                        keys.record(&storage, &live.policy, failure, LimitScope::Host)
+                            .await?;
+                    }
+                    Ok(None) => {
+                        ended.replace(Some(job_stopped()));
+                    }
+                    Err(_) => observability::note("provider_limit_scope_unknown"),
+                }
+            }
         } else if let Some(failure) = &failure {
             // The original object owns the cooldowns. It records the failure and the next
             // lease tells every object about it.
             let reply = self
-                .ask_lease(&batch, server, cap_connections, Some(failure.into()))
+                .ask_lease(
+                    &batch,
+                    server,
+                    cap_connections,
+                    Some((failure.into(), &live.policy)),
+                )
                 .await;
-            if !matches!(reply, Ok(_) | Err(429 | 503)) {
+            if !matches!(reply, Ok(_) | Err(409 | 429 | 503)) {
                 observability::note("provider_failure_report_lost");
             }
+        }
+        usage?;
+        if let Some(answer) = ended.into_inner() {
+            return answer;
         }
         if !idle.is_empty() {
             let mut scheduled = self.idle_alarm.lock().await;
@@ -1127,11 +1273,19 @@ impl ProviderConnections {
             return Response::empty();
         }
         drop(scheduled);
-        if !self.settling() && self.closed_to(0).await && self.holding() == 0 {
+        self.closed_to(0).await;
+        self.forget_sockets().await?;
+        Response::empty()
+    }
+
+    /// Clears `SOCKETS_OPEN`, unless this object has sockets, a running batch may open some, or
+    /// the provider may still count lost ones.
+    async fn forget_sockets(&self) -> Result<()> {
+        if !self.settling() && self.holding() == 0 {
             self.sockets_open.set(false);
             self.save().await?;
         }
-        Response::empty()
+        Ok(())
     }
 
     async fn load(&self) -> Result<()> {
@@ -1250,19 +1404,49 @@ impl ProviderConnections {
         })
     }
 
-    /// Asks the original object for this object's connections, unless it did so just now. The
-    /// error is the status to answer the batch with, which is 404 when the original object runs
-    /// a version without leases.
+    /// Asks the original object for this object's connections, unless it did so just now for the
+    /// same account, endpoint and `unpenalized` policy, and returns whether that took any time.
+    /// The batch's own last answer counts too, so that waiting batches of two accounts do not ask
+    /// in turns: `checked` holds the `refusals` it came after and until when it counts. The error
+    /// is the status to answer the batch with, which is 404 when the original object runs a
+    /// version without leases.
     async fn renew_lease(
         &self,
         batch: &Batch,
         server: &config::Server,
+        unpenalized: bool,
         cap: u8,
-    ) -> std::result::Result<(), u16> {
-        while self.held.get().1 <= worker::Date::now().as_millis() {
+        checked: &mut (u32, u64),
+    ) -> std::result::Result<bool, u16> {
+        let keys = Cooldown::new(server);
+        let mut waited = false;
+        loop {
+            // The answer that another batch waits for may do for this one too.
+            if self.asking.try_lock().is_none() {
+                drop(self.asking.lock().await);
+                waited = true;
+            }
+            let now = worker::Date::now().as_millis();
+            let same = self
+                .held_for
+                .borrow()
+                .as_ref()
+                .is_some_and(|(held, ignored)| {
+                    held.account == keys.account
+                        && held.endpoint == keys.endpoint
+                        && *ignored == unpenalized
+                });
+            let refusals = self.refusals.get();
+            let own = checked.0 == refusals && now < checked.1;
+            if (same || own) && now < self.held.get().1 {
+                return Ok(waited);
+            }
             self.ask_lease(batch, server, cap, None).await?;
+            self.held_for
+                .replace(Some((Cooldown::new(server), unpenalized)));
+            *checked = (refusals, worker::Date::now().as_millis() + shards::LEASE_MS);
+            waited = true;
         }
-        Ok(())
     }
 
     async fn ask_lease(
@@ -1270,13 +1454,21 @@ impl ProviderConnections {
         batch: &Batch,
         server: &config::Server,
         cap: u8,
-        failure: Option<FailureKind>,
+        failure: Option<(FailureKind, &config::ProviderPolicy)>,
     ) -> std::result::Result<(), u16> {
         // A later answer replaces the lease, so it must not overtake one still on its way.
         let _asking = self.asking.lock().await;
         // Until the answer is here this object opens no more sockets than it reports.
         let holding = self.holding() as u16;
         self.held.set((holding, 0));
+        // This counts as refused until the lease is here, however it fails.
+        let refusals = self.refusals.get();
+        self.refusals.set(refusals + 1);
+        let cooldown = failure.and_then(|(failure, policy)| {
+            let keys = Cooldown::new(server);
+            let (key, length) = keys.penalty(policy, failure, LimitScope::Account)?;
+            Some((key.to_owned(), length))
+        });
         let request = LeaseRequest {
             job: batch.job.clone(),
             server: batch.server,
@@ -1285,7 +1477,8 @@ impl ProviderConnections {
             shards: batch.shards,
             cap,
             holding,
-            failure,
+            failure: failure.map(|(failure, _)| failure),
+            cooldown,
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
         // A call that fails met an original object that was restarting.
@@ -1307,13 +1500,21 @@ impl ProviderConnections {
                 renew = 0;
             }
         }
+        if self.refusals.get() == refusals + 1 {
+            self.refusals.set(refusals);
+        } else {
+            // The original object may have answered before the owner's command.
+            renew = 0;
+        }
         self.held.set((granted, renew));
+        // `renew_lease` notes whom it asked for. The answer to a report is for no other batch.
+        self.held_for.take();
         Ok(())
     }
 
     /// The original object's side of a lease: record the reported failure, then grant the
     /// connections the cap leaves unless the provider is cooling down.
-    async fn lease(&self, request: LeaseRequest) -> Result<Response> {
+    async fn lease(&self, mut request: LeaseRequest) -> Result<Response> {
         if !(1..=shards::MAX_SHARDS).contains(&request.shard)
             || request.shards > shards::MAX_SHARDS
             || request.shard > request.shards
@@ -1321,20 +1522,23 @@ impl ProviderConnections {
             return Err(error("invalid provider lease"));
         }
         let db = Db::new(&self.env)?;
-        let (snapshot, current) = config::ArticleSettings::for_batch(
-            &self.env,
-            &db,
-            &request.job,
-            request.snapshot.as_deref(),
-        )
-        .await?;
+        let settings =
+            config::ArticleSettings::for_batch(&self.env, &db, &request.job, &mut request.snapshot);
+        let storage = self.state.storage();
+        let Some((snapshot, current)) = settings.await? else {
+            if let Some((key, length)) = &request.cooldown {
+                storage
+                    .put(key, worker::Date::now().as_millis() + length)
+                    .await?;
+            }
+            return job_stopped();
+        };
         let server =
             provider(&snapshot, request.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let live = current.saved_server(server).unwrap_or(server);
-        let storage = self.state.storage();
         let keys = Cooldown::new(server);
-        keys.record_kind(&storage, &live.policy, request.failure)
+        keys.record(&storage, &live.policy, request.failure, LimitScope::Host)
             .await?;
         let now = worker::Date::now().as_millis();
         let cooling = keys.active(&storage, &live.policy, now).await?;
@@ -1432,6 +1636,7 @@ impl ProviderConnections {
         let server = server.with_proxy(settings.outbound_proxy.as_ref());
         let server = server.as_ref();
         self.held.take();
+        self.refusals.set(self.refusals.get() + 1);
         let storage = self.state.storage();
         let keys = Cooldown::new(server);
         let now = worker::Date::now().as_millis();
@@ -1460,10 +1665,8 @@ impl ProviderConnections {
                 storage
                     .delete_multiple(vec![keys.manual, keys.endpoint, keys.account])
                     .await?;
-                let connection_limit_cooldown = storage
-                    .get::<u64>("retry_after")
-                    .await?
-                    .is_some_and(|until| now < until);
+                let limits = vec![RETRY_AFTER, keys.limit.as_str()];
+                let connection_limit_cooldown = Cooldown::any(&storage, limits, now).await?;
                 self.forward(server, raw).await;
                 Response::from_json(
                     &serde_json::json!({"status": true, "connection_limit_cooldown": connection_limit_cooldown}),
@@ -1590,7 +1793,13 @@ impl ProviderConnections {
                                 ConnectError::Nntp(reason) => reason,
                                 _ => NntpError::Closed,
                             };
-                            keys.record(&storage, &server.policy, Some(&reason)).await?;
+                            keys.record(
+                                &storage,
+                                &server.policy,
+                                Some((&reason).into()),
+                                LimitScope::Host,
+                            )
+                            .await?;
                             observability::deployed_failure(&self.env, 502, class);
                             failure(message, 502)
                         }
@@ -1625,8 +1834,21 @@ impl ProviderConnections {
     }
 }
 
+/// Which accounts of a provider a connection limit holds back.
+#[derive(Clone, Copy)]
+enum LimitScope {
+    /// The one that met it, when its job may have stopped or changed.
+    Account,
+    /// All of them.
+    Host,
+}
+
 struct Cooldown {
+    /// A refused login. It holds back only that password, so that a corrected one works at once.
     account: String,
+    /// The connection limit of a job that stopped. Its account may have been replaced by one
+    /// that has connections left, so this holds back only the account that met the limit.
+    limit: String,
     endpoint: String,
     manual: String,
 }
@@ -1656,11 +1878,14 @@ impl provider_gate::Reads for StoredReads<'_> {
 impl Cooldown {
     fn new(server: &config::Server) -> Self {
         let endpoint = format!("{}:{}", server.host_key(), server.port);
+        let account = crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()));
+        let login = Sha256::new_with_prefix(LOGIN_KEY.get())
+            .chain_update(&account)
+            .chain_update(&server.login.password)
+            .finalize();
         Self {
-            account: format!(
-                "account:{}",
-                crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()))
-            ),
+            account: format!("account:{}", crate::pipeline::hex_bytes(&login)),
+            limit: format!("limit:{account}"),
             endpoint: format!("endpoint:{endpoint}"),
             manual: format!("manual:{endpoint}"),
         }
@@ -1672,10 +1897,14 @@ impl Cooldown {
         policy: &config::ProviderPolicy,
         now: u64,
     ) -> Result<bool> {
-        let mut keys = vec!["retry_after", self.manual.as_str()];
+        let mut keys = vec![RETRY_AFTER, &self.limit, &self.manual];
         if !policy.disable_penalties {
             keys.extend([self.account.as_str(), self.endpoint.as_str()]);
         }
+        Self::any(storage, keys, now).await
+    }
+
+    async fn any(storage: &worker::Storage, keys: Vec<&str>, now: u64) -> Result<bool> {
         let values = storage.get_multiple(keys.clone()).await?;
         for key in keys {
             let value = values.get(&key.into());
@@ -1686,37 +1915,38 @@ impl Cooldown {
         Ok(false)
     }
 
+    /// The storage key and length of the cooldown that a failure starts.
+    fn penalty(
+        &self,
+        policy: &config::ProviderPolicy,
+        failure: FailureKind,
+        scope: LimitScope,
+    ) -> Option<(&str, u64)> {
+        let backoff = u64::from(policy.outage_backoff_seconds) * 1000;
+        match failure {
+            FailureKind::Limit => Some(match scope {
+                LimitScope::Account => (&self.limit, 60_000),
+                LimitScope::Host => (RETRY_AFTER, 60_000),
+            }),
+            _ if policy.disable_penalties => None,
+            FailureKind::Auth => Some((&self.account, 300_000)),
+            FailureKind::Other => (backoff != 0).then_some((&self.endpoint, backoff)),
+        }
+    }
+
     async fn record(
         &self,
         storage: &worker::Storage,
         policy: &config::ProviderPolicy,
-        failure: Option<&NntpError>,
-    ) -> Result<()> {
-        self.record_kind(storage, policy, failure.map(FailureKind::from))
-            .await
-    }
-
-    async fn record_kind(
-        &self,
-        storage: &worker::Storage,
-        policy: &config::ProviderPolicy,
         failure: Option<FailureKind>,
+        scope: LimitScope,
     ) -> Result<()> {
-        let now = worker::Date::now().as_millis();
-        match failure {
-            Some(FailureKind::Limit) => storage.put("retry_after", now + 60_000).await?,
-            Some(FailureKind::Auth) if !policy.disable_penalties => {
-                storage.put(&self.account, now + 300_000).await?
-            }
-            Some(_) if !policy.disable_penalties && policy.outage_backoff_seconds != 0 => {
-                storage
-                    .put(
-                        &self.endpoint,
-                        now + u64::from(policy.outage_backoff_seconds) * 1000,
-                    )
-                    .await?
-            }
-            _ => {}
+        if let Some((key, length)) =
+            failure.and_then(|failure| self.penalty(policy, failure, scope))
+        {
+            storage
+                .put(key, worker::Date::now().as_millis() + length)
+                .await?;
         }
         Ok(())
     }
@@ -1737,6 +1967,11 @@ impl Drop for InFlight {
     }
 }
 
+/// Reads `ids`, and asks for no more of them once the batch is `halted`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the connection, its limits and the batch's state are independent"
+)]
 async fn read_articles(
     server: &config::Server,
     ids: &[String],
@@ -1745,6 +1980,7 @@ async fn read_articles(
     charged: &Cell<crate::provider_usage::Transfer>,
     client: Option<Client>,
     keep: bool,
+    halted: &dyn Fn() -> bool,
 ) -> Result<ReadBatch> {
     let origin = server.origin().map_err(|e| error(e.to_string()))?;
     let route = server.route().map_err(|e| error(e.to_string()))?;
@@ -1778,6 +2014,9 @@ async fn read_articles(
             let mut requests = Vec::with_capacity(capacity);
             let mut replies = Vec::with_capacity(capacity);
             for (chunk, ids) in ids.chunks(depth).enumerate() {
+                if halted() {
+                    break;
+                }
                 let start = chunk * depth;
                 requests.clear();
                 requests.extend(ids.iter().map(|id| {
@@ -2030,7 +2269,9 @@ struct BatchResult {
     blocked: bool,
     unavailable: bool,
     untested: bool,
-    quota: bool,
+    /// The provider's live settings kept it from reading: its quota is used up, it is switched
+    /// off, or it does not keep articles this old.
+    refused: bool,
 }
 
 struct LaneProvider {
@@ -2054,6 +2295,8 @@ impl LaneProvider {
             }
             _ => {
                 let live = source.db.live_controls().await?;
+                let mut generations = source.generations.borrow_mut();
+                generations.observe(source.servers, &live);
                 config::decode_cached(source.env, "live", live.sealed)?
             }
         };
@@ -2077,7 +2320,7 @@ impl LaneProvider {
                 blocked: true,
                 unavailable: false,
                 untested: false,
-                quota: false,
+                refused: false,
             });
         }
         let client = self
@@ -2087,6 +2330,7 @@ impl LaneProvider {
             .map(|(_, client)| client);
         let charged = Cell::new(crate::provider_usage::Transfer::default());
         let ids = ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let generation = source.counter_generation(index).await;
         let ReadBatch {
             envelope,
             output,
@@ -2101,7 +2345,8 @@ impl LaneProvider {
                 &self.connections,
                 &charged,
                 client,
-                true
+                true,
+                &|| false,
             )),
         )
         .await
@@ -2134,7 +2379,7 @@ impl LaneProvider {
                 Reply::Missing
             })
             .collect();
-        add_stats(server, &counters);
+        source.counters.add(server, generation, &counters);
         let bytes = u64::from(envelope.batch.wire_bytes);
         if let Some(ms) = envelope.batch.wire_ms {
             crate::meter::wire(bytes, u64::from(ms));
@@ -2145,7 +2390,7 @@ impl LaneProvider {
             blocked: envelope.batch.blocked,
             unavailable: envelope.batch.unavailable,
             untested: envelope.batch.blocked && envelope.batch.unavailable,
-            quota: false,
+            refused: false,
         })
     }
 }
@@ -2182,7 +2427,12 @@ async fn fetch_batch(
         "articles"
     };
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
-    let mut result = loop {
+    let (mut result, generation) = loop {
+        let generation = if batch.stat {
+            0
+        } else {
+            source.counter_generation(server).await
+        };
         crate::meter::service_call();
         let result = if source.providers {
             provider_batch(source.env, target, route, &body, batch.shard).await
@@ -2202,7 +2452,7 @@ async fn fetch_batch(
             429 => {}
             // Halfway through a deploy or a revert the provider object can be older than this lane.
             404 if source.share > 1 && !waited => {}
-            _ => break result,
+            _ => break (result, generation),
         }
         source
             .wait(1_000)
@@ -2216,7 +2466,7 @@ async fn fetch_batch(
             blocked: true,
             unavailable: false,
             untested: false,
-            quota: false,
+            refused: true,
         });
     }
     if matches!(result.status_code(), 409 | 423 | 503) {
@@ -2226,7 +2476,7 @@ async fn fetch_batch(
             blocked: result.status_code() != 409,
             unavailable: result.status_code() == 503,
             untested: result.status_code() != 409,
-            quota: result.status_code() == 423,
+            refused: result.status_code() == 423,
         });
     }
     if result.status_code() != 200 {
@@ -2241,13 +2491,13 @@ async fn fetch_batch(
         let (envelope, bodies, counters) =
             decode_batch(source.env, &mut payload, ids.len(), batch.stat).await?;
         if !batch.stat {
-            add_stats(&source.servers[server], &counters);
+            source.counters.add(target, generation, &counters);
         }
         (envelope, bodies.into_iter())
     } else {
         let mut envelope = payload.header::<Envelope<ArticleMeta>>().await?;
         if let Some(counters) = envelope.counters.take() {
-            add_stats(&source.servers[server], &counters);
+            source.counters.add(target, generation, &counters);
         }
         (envelope, Vec::new().into_iter())
     };
@@ -2286,7 +2536,7 @@ async fn fetch_batch(
         blocked: envelope.blocked,
         unavailable: envelope.unavailable,
         untested: envelope.blocked && envelope.unavailable,
-        quota: false,
+        refused: false,
     })
 }
 
@@ -2309,7 +2559,7 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
         batch.blocked |= part.blocked;
         batch.unavailable |= part.unavailable;
         batch.untested |= part.untested;
-        batch.quota |= part.quota;
+        batch.refused |= part.refused;
     }
     batch
 }
@@ -2366,7 +2616,7 @@ async fn retry_part(
         batch.blocked = retry.blocked;
         batch.unavailable = retry.unavailable;
         batch.untested = retry.untested;
-        batch.quota = retry.quota;
+        batch.refused = retry.refused;
         for (position, reply) in positions.into_iter().zip(retry.replies) {
             batch.replies[position] = reply;
         }
@@ -2382,7 +2632,36 @@ struct DownloadControls {
     settings: Rc<config::Settings>,
 }
 
+/// The counter reset generation of each server, as of `read_at`.
+#[derive(Default)]
+struct CounterGenerations {
+    read_at: u64,
+    servers: [u32; config::MAX_SERVERS],
+}
+
+impl CounterGenerations {
+    fn observe(&mut self, servers: &[config::Server], live: &crate::db::LiveControls) {
+        if live.read_at < self.read_at {
+            return;
+        }
+        for (generation, server) in self.servers.iter_mut().zip(servers) {
+            let name = format!("{}:{}", server.host_key(), server.port);
+            *generation = live
+                .counter_resets
+                .lines()
+                .filter_map(|line| line.rsplit_once('='))
+                .find(|(reset, _)| *reset == name)
+                .and_then(|(_, generation)| generation.parse().ok())
+                .unwrap_or(0);
+        }
+        self.read_at = live.read_at;
+    }
+}
+
 struct ArticleSource<'a> {
+    counters: &'a StepCounters,
+    generations: RefCell<CounterGenerations>,
+    reading_generations: Mutex<()>,
     service: Fetcher,
     env: &'a Env,
     db: &'a Db,
@@ -2424,6 +2703,25 @@ fn shared_limit(limit: u32, share: u32) -> u32 {
 }
 
 impl ArticleSource<'_> {
+    /// The generation to count a batch in, checked right before the batch is sent. It is read again
+    /// once a control refresh (five seconds) has passed since the last successful read started. That
+    /// is a refresh interval, not a bound on its age: after a reset, a slow answer or repeated errors
+    /// can leave batches uncounted until a fresh read succeeds. Batches that wait together share one
+    /// read.
+    async fn counter_generation(&self, server: usize) -> u32 {
+        let _reading = self.reading_generations.lock().await;
+        let age = worker::Date::now()
+            .as_millis()
+            .saturating_sub(self.generations.borrow().read_at);
+        if age >= self.control_refresh_ms() {
+            match self.db.live_controls().await {
+                Ok(live) => self.generations.borrow_mut().observe(self.servers, &live),
+                Err(_) => observability::note("counter_generation_read_failed"),
+            }
+        }
+        self.generations.borrow().servers[server]
+    }
+
     fn control_refresh_ms(&self) -> u64 {
         let interval = Duration::from_millis(CONTROL_REFRESH_MS);
         crate::runtime::poll_interval(self.env, interval).as_millis() as u64
@@ -2439,6 +2737,7 @@ impl ArticleSource<'_> {
                 .await
                 .map_err(|_| download_error("could not read the bandwidth limit"))?,
         };
+        self.generations.get_mut().observe(self.servers, &live);
         let settings = config::decode_cached(self.env, "live", live.sealed)
             .map_err(|_| download_error("could not read the bandwidth limit"))?;
         let bandwidth = settings.bandwidth(live.speed_limit, now);
@@ -2513,29 +2812,29 @@ impl ArticleSource<'_> {
     ) -> nzb_storage::Result<VecDeque<Option<Fetched>>> {
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
         let mut remaining = articles.len();
-        let mut rechecked_open_quota = false;
+        let mut rechecked = false;
         loop {
-            let (errors, quota) = self
+            let (errors, refused) = self
                 .fetch_waves(segments, progress, &mut articles, &mut remaining)
                 .await?;
-            if remaining == 0
-                || !articles
-                    .iter()
-                    .zip(errors)
-                    .any(|(article, failed)| article.is_none() && failed)
+            if refused && remaining != 0 {
+                let state = self.refresh_controls().await?;
+                if state.quota_reached || !state.available.contains(&true) {
+                    self.controls().await?;
+                    rechecked = false;
+                    continue;
+                }
+                if !rechecked {
+                    rechecked = true;
+                    continue;
+                }
+            }
+            if !articles
+                .iter()
+                .zip(errors)
+                .any(|(article, failed)| article.is_none() && failed)
             {
                 return Ok(articles.into());
-            }
-            if quota {
-                if self.refresh_controls().await?.quota_reached {
-                    self.controls().await?;
-                    rechecked_open_quota = false;
-                    continue;
-                }
-                if !rechecked_open_quota {
-                    rechecked_open_quota = true;
-                    continue;
-                }
             }
             return Err(download_error(
                 "provider errors prevented confirming whether some articles are missing",
@@ -2551,7 +2850,7 @@ impl ArticleSource<'_> {
         remaining: &mut usize,
     ) -> nzb_storage::Result<(Vec<bool>, bool)> {
         let mut errors = vec![false; segments.len()];
-        let mut quota = false;
+        let mut refused = false;
         let mut tiers: Vec<_> = self.servers.iter().enumerate().collect();
         tiers.sort_by_key(|(_, server)| server.tier);
         let mut attempted = vec![0u8; segments.len()];
@@ -2561,7 +2860,7 @@ impl ArticleSource<'_> {
                 break;
             }
             if self.policy.parallel_peers && peers.len() > 1 {
-                let (peer_quota, received) = self
+                let (peer_refused, received) = self
                     .fetch_peers(
                         peers,
                         segments,
@@ -2572,7 +2871,7 @@ impl ArticleSource<'_> {
                         &mut blocked_peers,
                     )
                     .await?;
-                quota |= peer_quota;
+                refused |= peer_refused;
                 *remaining -= received;
             }
             for &(index, server) in peers {
@@ -2611,7 +2910,7 @@ impl ArticleSource<'_> {
                     if self.cancel.is_cancelled() {
                         return Err(StorageError::Cancelled);
                     }
-                    quota |= response.quota;
+                    refused |= response.refused;
                     for (&position, reply) in wave.iter().zip(response.replies) {
                         match reply {
                             Reply::Received(article) => {
@@ -2645,7 +2944,7 @@ impl ArticleSource<'_> {
                 }
             }
         }
-        Ok((errors, quota))
+        Ok((errors, refused))
     }
 
     #[allow(
@@ -2662,7 +2961,7 @@ impl ArticleSource<'_> {
         attempted: &mut [u8],
         blocked: &mut [bool; config::MAX_SERVERS],
     ) -> nzb_storage::Result<(bool, usize)> {
-        let mut quota = false;
+        let mut refused = false;
         let mut received = 0;
         let pending: Vec<_> = articles
             .iter()
@@ -2709,7 +3008,7 @@ impl ArticleSource<'_> {
             let mut untested = 0u8;
             for (((index, server), positions), response) in groups.into_iter().zip(responses) {
                 required_failed |= response.unavailable && server.policy.required;
-                quota |= response.quota;
+                refused |= response.refused;
                 bytes[index] += response.bytes;
                 blocked[index] |= response.blocked;
                 if response.untested {
@@ -2753,7 +3052,7 @@ impl ArticleSource<'_> {
                 return Err(download_error("a required provider is unavailable"));
             }
         }
-        Ok((quota, received))
+        Ok((refused, received))
     }
 
     async fn throttle(
@@ -2777,7 +3076,7 @@ impl ArticleSource<'_> {
                 remaining.div_ceil(u64::from(limit))
             };
             let delay = global_delay.max(deadline.saturating_sub(now));
-            flush_stats(self.db, false).await;
+            self.counters.flush_due(self.db).await;
             if wire_bytes != 0 && rate_sample_due(self.id, now) {
                 let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay)
                     * u64::from(self.share);
@@ -2888,7 +3187,7 @@ impl FileStream<'_> {
         let mut body = Vec::with_capacity(PART_SIZE);
         let mut crc = PartCrc::new(tracked && !self.cursor.partial);
         let appended = self.append(&mut body, &mut crc, more_parts).await;
-        flush_stats(self.source.db, appended.is_err()).await;
+        self.source.counters.flush_due(self.source.db).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
         Ok((body, done, crc))
     }
@@ -3152,6 +3451,9 @@ impl<'a> ArticleSource<'a> {
             stat,
             cancel: &context.cancel,
             controls: None,
+            counters: &context.counters,
+            generations: RefCell::default(),
+            reading_generations: Mutex::new(()),
             next_peer: 0,
             snapshot: context.snapshot_digest(),
             local: None,

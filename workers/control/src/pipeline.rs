@@ -32,8 +32,9 @@ use worker::{Delay, Env, Result, WorkerVersionMetadata};
 
 use crate::{
     config,
+    coordinator::Command,
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
-    download, error,
+    download, error, hold,
     runtime::{step, step_with_timeout, step_with_timeout_and_attempt, WorkflowStep},
     staging,
 };
@@ -545,6 +546,7 @@ pub struct Phase<'a> {
     snapshot: Option<String>,
     live: std::cell::RefCell<Option<LiveControls>>,
     alive_until: Rc<Cell<u64>>,
+    pub(crate) counters: download::StepCounters,
 }
 
 thread_local! {
@@ -727,20 +729,52 @@ impl Pipeline {
         name: &str,
         action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
+        self.phase_with_hold(name, true, action).await
+    }
+
+    async fn phase_with_hold<T>(
+        &self,
+        name: &str,
+        can_hold: bool,
+        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let deadline = crate::meter::deadline();
         let meter = Rc::new(crate::meter::Meter::default());
-        let result = crate::meter::scope(meter.clone(), self.metered_phase(name, action)).await;
+        let result =
+            crate::meter::scope(meter.clone(), self.metered_phase(name, can_hold, action)).await;
         crate::receipts::record_step(&self.env, &self.id, name, &meter, deadline, result.is_err())
             .await;
         result
     }
 
-    async fn metered_phase<T>(
+    async fn wait_for_post_processing(
         &self,
+        db: &Db,
+        job: &crate::db::Job,
+        can_hold: bool,
+    ) -> Result<bool> {
+        if can_hold && !hold::standing(&self.env, db, &self.id).await?.goes_on {
+            crate::meter::refuse();
+            return Ok(false);
+        }
+        if job.phase != "Waiting for post-processing" {
+            db.progress(&self.id, "Waiting for post-processing", job.done_bytes)
+                .await?;
+        }
+        Delay::from(crate::runtime::poll_interval(
+            &self.env,
+            Duration::from_secs(10),
+        ))
+        .await;
+        Ok(true)
+    }
+
+    async fn start_phase(
+        &self,
+        db: &Db,
         name: &str,
-        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
-    ) -> Result<Option<T>> {
-        let db = Db::new(&self.env)?;
+        can_hold: bool,
+    ) -> Result<Option<ClaimedPhase>> {
         let post_processing = matches!(
             name,
             "Verifying and repairing"
@@ -750,7 +784,6 @@ impl Pipeline {
                 | "Retaining failed repair files"
         );
         let records_phase = name != "Publishing";
-        crate::download::flush_stats(&db, false).await;
         let claimed = loop {
             let claimed = db
                 .claim_phase(&self.id, records_phase.then_some(name), post_processing)
@@ -766,35 +799,43 @@ impl Pipeline {
             if !post_processing || !claimed.post_processing_paused {
                 break claimed;
             }
-            if active.phase != "Waiting for post-processing" {
-                db.progress(&self.id, "Waiting for post-processing", active.done_bytes)
-                    .await?;
+            if !self.wait_for_post_processing(db, active, can_hold).await? {
+                return Ok(None);
             }
-            Delay::from(crate::runtime::poll_interval(
-                &self.env,
-                Duration::from_secs(10),
-            ))
-            .await;
         };
-        let ClaimedPhase {
-            job: active,
-            snapshot,
-            live,
-            ..
-        } = claimed;
+        let active = &claimed.job;
         crate::meter::started(active.attempt);
         if post_processing {
             use crate::notifications::{events, Kind};
-            if events::from_job(&self.env, &db, &active, Kind::Processing)
+            if events::from_job(&self.env, db, active, Kind::Processing)
                 .await
                 .is_err()
             {
                 nzb_core::observability::note("post_processing_event_write_failed");
             }
         }
-        if name == "Publishing" && !db.begin_publication(&self.id).await? {
+        if name == "Publishing" && !db.begin_publication(&self.env, &self.id).await? {
             return Ok(None);
         }
+        Ok(Some(claimed))
+    }
+
+    async fn metered_phase<T>(
+        &self,
+        name: &str,
+        can_hold: bool,
+        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let db = Db::new(&self.env)?;
+        let Some(ClaimedPhase {
+            job: active,
+            snapshot,
+            live,
+            ..
+        }) = self.start_phase(&db, name, can_hold).await?
+        else {
+            return Ok(None);
+        };
         let context = Phase {
             db: &db,
             id: &self.id,
@@ -807,13 +848,14 @@ impl Pipeline {
             snapshot,
             live: std::cell::RefCell::new(Some(live)),
             alive_until: Rc::default(),
+            counters: download::StepCounters::begin(),
         };
         let (result, cancelled) = match select(pin!(action(&context)), pin!(context.watch())).await
         {
             Either::Left((result, _)) => (result, context.cancel.is_cancelled()),
             Either::Right(((), action)) => (action.await, true),
         };
-        crate::download::flush_stats(&db, true).await;
+        context.counters.finish(&db).await;
         if cancelled {
             Ok(None)
         } else {
@@ -1286,15 +1328,21 @@ impl Pipeline {
                 };
                 checkpoint.checksum = checkpoint.checksum(source)?;
                 let journal = serde_json::to_string(&checkpoint)?;
-                context
+                let total = last.then_some(prior + receipt.cursor.received);
+                let (_writing, counters) = context.counters.checkpoint().await;
+                let saved = context
                     .db
-                    .file_progress(
-                        &self.id,
-                        &progress,
-                        last.then_some(prior + receipt.cursor.received),
-                        &journal,
+                    .file_progress(&self.id, &progress, total, &journal, &counters)
+                    .await;
+                if saved.is_err()
+                    && !matches!(
+                        context.db.has_checkpoint(&self.id, file_id, &journal).await,
+                        Ok(true)
                     )
-                    .await
+                {
+                    context.counters.restore(counters);
+                }
+                saved
             };
             if last {
                 commit.await?;
@@ -1536,6 +1584,7 @@ impl Pipeline {
             let mut verified_groups = BTreeSet::new();
             let mut checked = Vec::new();
             let mut original_names = Vec::new();
+            let downloads = drop_copies(downloads);
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
                 &context.journal(),
@@ -1577,6 +1626,7 @@ impl Pipeline {
                 .flatten()
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
+            let late = volumes::late_volumes(&mut downloads.iter().map(|file| file.name.as_str()));
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
                     continue;
@@ -1596,7 +1646,10 @@ impl Pipeline {
                         }
                         continue;
                     }
-                    if !recognized_filename(&artifact.name) {
+                    let lower = artifact.name.to_ascii_lowercase();
+                    if parity_name(&lower).is_none()
+                        && volumes::volume_among(&lower, &late).is_none()
+                    {
                         if let Some(extension) = signature_extension(&prefix) {
                             let name = format!(
                                 "{}.{extension}",
@@ -1611,8 +1664,9 @@ impl Pipeline {
                     unknown += 1;
                     artifact.name = format!("unknown-{}", artifact.scope);
                 }
+                // Also when one of them is incomplete: what it lost can be the only difference.
                 if files.insert(artifact.name.clone(), artifact).is_some() {
-                    return Err(error("duplicate downloaded filename"));
+                    return Err(error("output filenames collide"));
                 }
             }
             let scope = format!("{}-repair", self.id);
@@ -1651,7 +1705,7 @@ impl Pipeline {
                         std::str::from_utf8(&file.name).is_ok_and(|name| files.contains_key(name))
                     })
                     .collect();
-                let taken = match_parity_names(
+                let mut taken = match_parity_names(
                     context,
                     &scopes,
                     &first_16k,
@@ -1732,6 +1786,15 @@ impl Pipeline {
                     }
                 }
                 if !missing.is_empty() {
+                    // Two names that are not UTF-8 can read the same, so a whole download with the
+                    // name of a repaired file can be another file. It stays as well.
+                    taken.extend(missing.iter().filter_map(|&(position, _)| {
+                        let name = std::str::from_utf8(&set.files()[position].name).ok()?;
+                        let mut old = files.get(name)?.clone();
+                        old.name.clone_from(&old.scope);
+                        (present[position] && old.complete && name.contains('\u{fffd}'))
+                            .then(|| (name.to_owned(), old))
+                    }));
                     let plan = match verified.repair_plan(&context.store, &context.cancel).await {
                         Ok(plan) => plan,
                         Err(nzb_par2::Error::InsufficientRecovery { missing, available })
@@ -2242,7 +2305,7 @@ impl PipelineRunner {
         &self,
         id: String,
         env: Env,
-        workflow: WorkflowStep,
+        engine: crate::runtime::EngineStep,
     ) -> std::result::Result<JsValue, JsValue> {
         use nzb_core::observability::{self, split_failure, Observation};
         let context = Observation::job("control", &id, "download pipeline");
@@ -2251,9 +2314,10 @@ impl PipelineRunner {
             env: env.clone(),
             id: id.clone(),
         };
+        let workflow = WorkflowStep::new(engine, hold::Gate::new(&env, &id));
         let outcome = observability::scope(Some(context.clone()), async {
             let outcome = run(pipeline, &workflow).await;
-            settle(&env, id.clone()).await;
+            announce(&env, Command::Settle { id: id.clone() }).await;
             outcome
         })
         .await
@@ -2299,13 +2363,14 @@ impl PipelineRunner {
     }
 }
 
-async fn settle(env: &Env, id: String) {
-    let notify = crate::coordinator::command(env, crate::coordinator::Command::Settle { id });
+/// Tells the queue about a change of this run, but does not wait long for it.
+pub(crate) async fn announce(env: &Env, change: Command) {
+    let notify = crate::coordinator::command(env, change);
     if !matches!(
         select(pin!(notify), Delay::from(Duration::from_secs(2))).await,
         Either::Left((Ok(_), _))
     ) {
-        worker::console_warn!("Could not announce the pipeline exit");
+        worker::console_warn!("Could not announce a change of the pipeline");
     }
 }
 
@@ -2393,6 +2458,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         None
     };
     let ready = Rc::new(direct::Ready::new(sizes.len()));
+    if let Some(gate) = workflow.gate() {
+        // Unpacking must not wait in its step for a file that the pause holds back.
+        let ready = ready.clone();
+        gate.before_wait(move || ready.interrupt());
+    }
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
         primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
@@ -2545,7 +2615,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             .await;
             let unchanged = match &verified {
                 Ok(Some(verified)) => plan
-                    .ready_archive(&ready)
+                    .ready_archive(&ready, direct::Wait::AfterStep)
                     .await
                     .is_some_and(|archive| verified_preserves(verified, &archive)),
                 _ => false,
@@ -2625,7 +2695,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         .await
         .unwrap_or(rar5::Overlap::Abandoned);
         match extracted {
-            rar5::Overlap::Finished => (plan.ready_archive(&ready).await, true, None),
+            rar5::Overlap::Finished => (
+                plan.ready_archive(&ready, direct::Wait::AfterStep).await,
+                true,
+                None,
+            ),
             rar5::Overlap::Abandoned => (None, true, None),
             rar5::Overlap::Unsupported => (
                 None,
@@ -2655,20 +2729,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
 
     let (files, verify_only, covered, retained) = if pp == 0 {
+        let files = drop_copies(std::mem::take(&mut state.artifacts));
         let mut names = BTreeSet::new();
-        if state.artifacts.iter().any(|file| {
+        if files.iter().any(|file| {
             !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
         }) {
             return Err(error(
                 "download has missing or damaged files or invalid filenames",
             ));
         }
-        (
-            std::mem::take(&mut state.artifacts),
-            false,
-            BTreeSet::new(),
-            Vec::new(),
-        )
+        (files, false, BTreeSet::new(), Vec::new())
     } else {
         let mut round = 0;
         let mut checked = Rc::new(Vec::new());
@@ -2997,15 +3067,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             stream_destination = static_names;
         }
     }
-    if early_incomplete
+    let withdraw = early_incomplete
         || !published.is_empty()
             && !(stream_destination
                 && published.iter().all(|early| {
                     archives
                         .iter()
                         .any(|archive| same_archive(archive, &early.archive))
-                }))
-    {
+                }));
+    if withdraw {
         if withdraw_early(&pipeline, workflow).await?.is_none() {
             return Ok(cancelled);
         }
@@ -3053,6 +3123,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             output = Some(path);
             completed.push(scope);
         }
+        // Withdrawal clears the entire destination, including any extraction cached before it.
+        let suffix = if withdraw { " after withdrawal" } else { "" };
         for (position, archive) in archives.into_iter().enumerate() {
             if (first_checked && position == 0)
                 || published
@@ -3064,7 +3136,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let scope = format!("{}-destination{position}", pipeline.id);
             let Some(path) = step_with_timeout(
                 workflow,
-                &format!("extract to destination {position}"),
+                &format!("extract to destination {position}{suffix}"),
                 "7 days",
                 {
                     let (pipeline, completed, scope) =
@@ -4001,6 +4073,21 @@ impl Archive {
         }
         landed
     }
+}
+
+/// Drops each whole download that repeats the name and the bytes of an earlier one. An NZB lists
+/// a file twice when it was posted twice.
+///
+/// The ETag is made from the MD5 of the staged bytes. A CRC-32 is not enough: gzip ends with the one
+/// of its data, so different gzip files that store data of the same size uncompressed share theirs.
+fn drop_copies(mut downloads: Vec<Artifact>) -> Vec<Artifact> {
+    let mut seen = BTreeSet::new();
+    downloads.retain(|file| {
+        file.crcs
+            .as_ref()
+            .is_none_or(|staged| seen.insert((file.name.clone(), file.bytes, staged.etag.clone())))
+    });
+    downloads
 }
 
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {

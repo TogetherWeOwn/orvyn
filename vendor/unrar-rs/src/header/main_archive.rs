@@ -102,6 +102,7 @@ pub fn parse(raw: &RawHeader) -> RarResult<MainArchiveHeader> {
 
     let volume_number = if archive_flags & flags::VOLUME_NUMBER != 0 {
         let (vn, n) = vint::read_vint(&body[pos..])?;
+        crate::limits::checked_volume_number(vn)?;
         pos += n;
         let _ = pos;
         Some(vn)
