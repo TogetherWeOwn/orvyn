@@ -534,6 +534,14 @@ impl Artifact {
         download.map_or(&self.name, |download| &download.name)
     }
 
+    /// Whether it has the length and the first 16 KiB of a file that PAR2 describes.
+    fn is_described(&self, downloads: &Downloads, file: &nzb_par2::File) -> bool {
+        self.bytes == file.length
+            && self
+                .download(downloads)
+                .is_some_and(|origin| origin.first_16k == Some(file.first_16k_md5))
+    }
+
     /// Whether both are the same staged object.
     fn is(&self, other: &Self) -> bool {
         (&self.scope, &self.key) == (&other.scope, &other.key)
@@ -1868,6 +1876,9 @@ impl Pipeline {
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
             let mut accounted = BTreeSet::new();
             let mut lost = Vec::new();
+            let mut known = BTreeSet::new();
+            // Sets that were not needed, because every file is there as they describe it.
+            let mut settled = BTreeSet::new();
             for wanted in &groups {
                 let members: Vec<_> = volumes
                     .iter()
@@ -1920,9 +1931,23 @@ impl Pipeline {
                     name.is_some_and(|name| covered.contains(name))
                         || is_present(&files, &origins, file, |artifact| artifact.complete)
                 };
-                if matches!(wanted, Group::Further(_)) && set.files().iter().all(arrived) {
-                    continue;
+                if let Group::Further(id) = wanted {
+                    if set.files().iter().all(arrived) {
+                        let matches = |file: &nzb_par2::File| {
+                            known.contains(&(file.length, file.md5))
+                                || files.values().any(|artifact| {
+                                    artifact.complete
+                                        && artifact.checked
+                                        && artifact.is_described(&origins, file)
+                                })
+                        };
+                        if set.files().iter().all(matches) {
+                            settled.insert(*id);
+                        }
+                        continue;
+                    }
                 }
+                known.extend(set.files().iter().map(|file| (file.length, file.md5)));
                 if !claimed.claim(set.files()) {
                     return failed::unrepairable(
                         "PAR2 names two different files the same",
@@ -2150,8 +2175,9 @@ impl Pipeline {
             }
             // What no set accounts for as a volume is another file.
             let mut unread = false;
-            for (staged, artifact, _) in volumes {
-                if !accounted.contains(staged.key()) {
+            for (staged, artifact, placed) in volumes {
+                let settled = artifact.loss().gaps.is_empty() && placed.only_of(&settled);
+                if !settled && !accounted.contains(staged.key()) {
                     unread |= !held.contains(staged.key());
                     sizes.insert(artifact.bytes);
                     strays.insert(artifact.scope.clone());
@@ -4236,13 +4262,9 @@ fn is_present(
 ) -> bool {
     std::str::from_utf8(&file.name)
         .is_ok_and(|name| parity_name(name).is_some() || files.get(name).is_some_and(&accept))
-        || files.values().any(|artifact| {
-            artifact.bytes == file.length
-                && accept(artifact)
-                && artifact
-                    .download(origins)
-                    .is_some_and(|origin| origin.first_16k == Some(file.first_16k_md5))
-        })
+        || files
+            .values()
+            .any(|artifact| accept(artifact) && artifact.is_described(origins, file))
 }
 
 /// Starts the key of volumes that share only a name: other files, or volumes that lost their first

@@ -45,6 +45,13 @@ impl Placed {
         self.key.starts_with(HEADLESS)
     }
 
+    /// Whether the volume is intact and has packets of no set but these.
+    pub(super) fn only_of(&self, known: &BTreeSet<SetId>) -> bool {
+        self.framed
+            .as_ref()
+            .is_some_and(|sets| !sets.named.is_empty() && sets.named.is_subset(known))
+    }
+
     /// Whether the volume can hold packets of this group. One that shows no set is lent to all.
     pub(super) fn serves(&self, group: &Group) -> bool {
         match (group, &self.framed) {

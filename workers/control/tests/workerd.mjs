@@ -6300,7 +6300,8 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
     index.copy(volume[1], 32, 32, 48);
     const posted = [volume, ["a.bin", sharedBytes], extra, ["a.par2", index]];
     posted.forEach((file, number) => parts.set(`<misnamed-${number}>`, file));
-    await check(`wrong set ID first, all files present, ${label} index`, posted.map((_, number) => `misnamed-${number}`), posted);
+    await check(`wrong set ID first, all files present, ${label} index`, posted.map((_, number) => `misnamed-${number}`),
+      label === "old" ? posted : posted.slice(0, 3));
   }
   // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
   for (const [holds, recovery] of [["an index", false], ["an index and recovery", true]]) {
