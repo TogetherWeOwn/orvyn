@@ -84,7 +84,9 @@ for config in "${configs[@]}"; do
   if [[ $config == "$control" ]]; then
     extra=(--secrets-file "$secrets")
   fi
-  "${wrangler[@]}" deploy --config "$config" "${env_args[@]}" --keep-vars "${extra[@]}" --tag "$sha" --message "$message"
+  # The next deploy asks Cloudflare for both marks (scripts/shared-check live-base). A changed secret keeps only the variable.
+  "${wrangler[@]}" deploy --config "$config" "${env_args[@]}" --keep-vars "${extra[@]}" \
+    --var "RELEASE_SHA:$sha" --tag "$sha" --message "$message"
   version=$("${wrangler[@]}" deployments status --config "$config" "${env_args[@]}" --json |
     jq -er '.versions[] | select(.percentage == 100) | .version_id')
   "${wrangler[@]}" versions view "$version" --config "$config" "${env_args[@]}" --json |

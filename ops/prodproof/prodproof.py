@@ -77,6 +77,8 @@ def verdict(receipt):
         words.append(f"step={failure['step']}")
         if verdict_class := receipt.get("triage"):
             words.append(f"class={verdict_class['class']}")
+            if "run recover" in verdict_class.get("action", ""):
+                words.append("next=recover")
         reason = re.sub(r"\s+", " ", failure["reason"])[:160]
         words.append(json.dumps(reason))
     if receipt.get("path"):
@@ -87,7 +89,7 @@ def verdict(receipt):
 def finish(receipt, path, operator):
     receipt["finished"] = stamp()
     if not receipt["ok"]:
-        receipt["triage"] = triage.classify(receipt["failure"], clef_config(operator) if operator else None)
+        receipt["triage"] = triage.advise(receipt, clef_config(operator) if operator else None)
     receipt["path"] = str(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(receipt, indent=2, default=str) + "\n")
@@ -108,6 +110,12 @@ def default_out(args, label):
     return root / f"{args.target}-{label}-{stamp()}"
 
 
+def failed(error, step):
+    if isinstance(error, proof.ProofFailure):
+        return {"step": error.step, "reason": error.reason}
+    return {"step": step, "reason": deployment.redact(f"{type(error).__name__}: {error}")}
+
+
 def cmd_preflight(args):
     operator, plan, client, tgt = context(args)
     run = proof.Run(client, tgt, plan, operator, args.sha, [], args.out or default_out(args, "preflight"))
@@ -117,10 +125,7 @@ def cmd_preflight(args):
         run.preflight()
         receipt["proof"] = {"steps": run.receipt["steps"]}
     except Exception as error:  # noqa: BLE001
-        receipt["ok"] = False
-        step, reason = (error.step, error.reason) if isinstance(error, proof.ProofFailure) else (
-            "preflight", deployment.redact(f"{type(error).__name__}: {error}"))
-        receipt["failure"] = {"step": step, "reason": reason}
+        receipt.update(ok=False, failure=failed(error, "preflight"))
     return finish(receipt, run.directory / "receipt.json", operator)
 
 
@@ -146,12 +151,19 @@ def cmd_run(args):
 
 def cmd_watch(args):
     operator, plan, client, tgt = context(args)
+    out = Path(args.out or default_out(args, "watch"))
     receipt = {"schema": SCHEMA, "command": "watch", "target": args.target, "sha": args.sha, "started": stamp()}
+    try:
+        # Every probe carries the operator's credentials, so prove first that the host is ours.
+        proof.Run(client, tgt, plan, operator, args.sha, [], out).identity("watch")
+    except Exception as error:  # noqa: BLE001
+        receipt.update(ok=False, failure=failed(error, "watch"))
+        return finish(receipt, out / "receipt.json", operator)
     receipt["watch"] = watch_api.watch(client, tgt, args.minutes, args.interval)
     receipt["ok"] = receipt["watch"]["ok"]
     if not receipt["ok"]:
         receipt["failure"] = receipt["watch"]["failure"]
-    return finish(receipt, Path(args.out or default_out(args, "watch")) / "receipt.json", operator)
+    return finish(receipt, out / "receipt.json", operator)
 
 
 def cmd_recover(args):
@@ -194,8 +206,7 @@ def cmd_fixture(args):
 
 def cmd_triage(args):
     receipt = json.loads(Path(args.receipt).read_text())
-    failure = receipt.get("failure") or (receipt.get("proof") or {}).get("failure")
-    if not failure:
+    if not (receipt.get("failure") or (receipt.get("proof") or {}).get("failure")):
         print("PASS prodproof triage nothing-to-triage")
         return 0
     operator = None
@@ -203,7 +214,7 @@ def cmd_triage(args):
         operator = deployment.operator(args.config)
     except (OSError, ValueError):
         pass
-    result = triage.classify(failure, clef_config(operator) if operator else None)
+    result = triage.advise(receipt, clef_config(operator) if operator else None)
     print(f"FAIL prodproof triage class={result['class']} by={result['by']} action={json.dumps(result['action'])}")
     return 1
 

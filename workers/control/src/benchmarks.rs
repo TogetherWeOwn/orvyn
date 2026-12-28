@@ -41,7 +41,7 @@ pub async fn live(env: &Env, db: &Db) -> Result<Response> {
     let (downloads, rate) = download?;
     let gb = downloads.decoded_bytes / GB;
     let complete_measurement = downloads.completed_jobs == downloads.measured_jobs && gb > 0.0;
-    let per_gb = |number: f64| complete_measurement.then(|| number / gb);
+    let per_gb = |number: f64| complete_measurement.then_some(number / gb);
     let estimated_cost = match (&usage.workers, &usage.durable_objects, &usage.r2) {
         (Some(workers), Some(objects), Some(r2))
             if downloads.completed_jobs == downloads.measured_jobs
@@ -180,7 +180,7 @@ async fn run_local(env: &Env, db: &Db) -> Result<serde_json::Value> {
         "decoded_bytes": BENCHMARK_BYTES,
         "sha256": crate::pipeline::hex_bytes(&expected),
         "elapsed_ms": elapsed_ms,
-        "throughput_mb_s": (elapsed_ms > 0.0).then(|| BENCHMARK_BYTES as f64 / elapsed_ms / 1000.0),
+        "throughput_mb_s": (elapsed_ms > 0.0).then_some(BENCHMARK_BYTES as f64 / elapsed_ms / 1000.0),
         "r2_class_a_ops": 3,
         "r2_class_b_ops": 1,
         "r2_usd_per_gb": (3.0 * R2_CLASS_A_RATE + R2_CLASS_B_RATE) / (BENCHMARK_BYTES as f64 / GB),

@@ -36,9 +36,9 @@ For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the
 
 ## Deploys
 
-The default Wrangler targets are the production services, and every merge to `main` deploys them ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
+The default Wrangler targets are the production services, and a maintainer deploys them from `main` ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
 
-To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Then use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commands check the live Articles version again, except when there is none and `first` is `yes`.
+To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Take a commit of `main`, because the next normal deploy [stops](./03_release.md#when-the-check-stops-a-deploy) when a Worker serves any other one. Then use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commands check the live Articles version again, except when there is none and `first` is `yes`.
 
 Set three values at the top of the commands:
 
@@ -46,7 +46,7 @@ Set three values at the top of the commands:
 - `env` stays empty for production. For a staging copy, set it to `staging` and use the staging names.
 - `first` stays `no`. Set it to `yes` only when you know that the account does not have all of these Workers yet.
 
-Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else merges to `main`, deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles as [03 · Release](./03_release.md#lease-reports) says. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
+Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles as [03 · Release](./03_release.md#lease-reports) says. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
 
 Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit.
 
@@ -90,7 +90,8 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
   put() {
     config=$1 message=$2
     shift 2
-    wrangler deploy "$@" -c "$config" ${env:+"--env=$env"} --tag "$commit" --message "$message" &&
+    wrangler deploy "$@" -c "$config" ${env:+"--env=$env"} \
+      --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
       version=$(live "$config") &&
       wrangler versions view "$version" -c "$config" ${env:+"--env=$env"} --json |
         jq -e --arg tag "$commit" --arg message "$message" \
@@ -137,6 +138,7 @@ For a failed or partial deployment, use the run summary and Cloudflare's Deploym
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
 - Before rolling back to a build that predates migration 0010, record any timed pause and let URL grabs and the jobs they created finish. If work must be recovered after rollback, use the verified pre-deploy D1 bookmark or re-submit any affected source URLs. Reset a lingering manual pause after rollback when it came from a timer.
+- Before rolling back to a build without `workers/control/src/hold.rs`, stop new submissions and pause requests. Clear manual and timed queue pauses, disable bandwidth pause windows and resume post-processing. Resume or cancel paused jobs and let active runs finish or cancel them. Confirm both `SELECT count(*) FROM jobs WHERE running = 1` and `SELECT count(*) FROM staging_uploads WHERE object_key LIKE '%-held'` return 0 before rollback. A running step can still enter a hold after the pause request. Older coordinators cannot send the `resume` event that releases a held Workflow.
 - Before rolling back to a build that predates migration 0030, let deferred cleanups finish if you can: wait until `SELECT count(*) FROM jobs WHERE cleanup = 1 AND quota_charged_at IS NOT NULL` returns 0. The older build ignores a deferred download's quota charge until that job's cleanup finishes, so it can start another download at the quota. It then charges the job at that time, even if you reset the quota or a new period began after the first charge. It never counts a download that you deleted from the queue while its cleanup was deferred.
 - Before rolling back to a release that accepts only hour-based bandwidth windows, restore a pre-upgrade settings copy or remove the minute-based windows while the new Worker is active. Keep the additive D1 migration in place.
 
@@ -184,7 +186,9 @@ To verify commit neutrality, deploy the same dashboard sources under two differe
 
 ### Release proof harness
 
-`ops/prodproof/prodproof.py` runs the staging and production acceptance proof without manual steps; its docstring lists the commands and exit codes. It needs Python 3.11+, `par2`, `7z`, `lego`, `sudo -n iptables`, and an operator config outside the repository (`$PRODPROOF_CONFIG`, default `~/.config/prodproof/config.json`) holding references to secret files, the fixture origin address, the firewall chain, and per-target lock files.
+`ops/prodproof/prodproof.py` runs the staging and production acceptance proof without manual steps; its docstring lists the commands and exit codes. It needs Python 3.11+, `par2`, `7z`, `lego`, passwordless `sudo` for its firewall rules, and an operator config outside the repository (`$PRODPROOF_CONFIG`, default `~/.config/prodproof/config.json`) holding references to secret files, the fixture origin address, the firewall chain, and per-target lock files.
+
+Limit the passwordless `sudo` to `ops/prodproof/firewall_helper.py`, whose docstring has the installation steps. Install a root-owned copy with a root-owned policy, set `origin.firewall_helper` in the operator config to its path, and then remove `iptables` and `flock` from sudoers. The helper only opens the ports in its policy, only with an expiry about six hours away at most, and only deletes proof rules. Without that setting the harness still calls `iptables` directly.
 
 ```sh
 python3 ops/prodproof/prodproof.py preflight --target staging --sha "$SHA"
@@ -199,6 +203,10 @@ python3 ops/prodproof/prodproof.py compare before/receipt.json after/receipt.jso
 `<label>.<zone>` and every name under it are reserved for prodproof: no other ACME client may request certificates for them, because a run removes the challenge TXT records its own request leaves at `_acme-challenge.<label>.<zone>`. The shared wildcard certificate is reused because the CA limits new certificates per registered domain each week.
 
 The grouped fetch proof can set `PROVIDER_LANE_SOCKET=1`, `PROVIDER_SHARD_ZONE=<label>.<zone>` and `DOWNLOAD_LANES=4` on Control. Run it only within the acceptance harness's exclusive proof window, with the temporary proof host as the only enabled provider, and keep the fixture provider and the lane count fixed while it runs.
+
+`queue_control.dispatch_tag` makes the proof window exclusive. It is `NULL` by default. While it holds a tag, only jobs named `<tag>-…` start, and every other job waits, including Force jobs. The harness sets it after it pauses the queue and before it changes providers. The harness clears the tag only after it verifies the restored settings. It resumes the queue only if it paused the queue. Otherwise, it wakes the coordinator for held Force jobs without changing the queue pause.
+
+The tag never expires. Resuming the queue does not clear it. If a run dies or reports a dispatch window cleanup failure, run `recover` for that run. If `preflight` finds an open window, it identifies the run by its tag, even when jobs are waiting.
 
 With `--transport socks5`, the relay port is open to any source and the per-run relay password travels before TLS, so an on-path observer can reuse it during the run; that reaches only the fixture origin, which needs its own NNTP login. Sustained scanning can fill the relay's session slots, and the receipt counts the rejected connections.
 

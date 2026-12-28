@@ -71,6 +71,17 @@ test("a deploy records with Articles, and with no other Worker, which lease repo
   for (const [config, message] of Object.entries(messages)) if (config !== articles) assert.equal(message, run);
 });
 
+test("a deploy marks every Worker with its commit, as a variable and as the tag", (t) => {
+  const { status, stderr, changes } = deploy(t, { live: {}, versions: {} });
+  assert.equal(status, 0, stderr);
+  const uploads = changes.filter(([command]) => command === "deploy");
+  assert.equal(uploads.length, 4);
+  for (const args of uploads) {
+    assert.equal(args[args.indexOf("--var") + 1], `RELEASE_SHA:${sha}`);
+    assert.equal(args[args.indexOf("--tag") + 1], sha);
+  }
+});
+
 const id = "live-articles";
 const known = { "workers/tag": "a".repeat(40), "workers/message": "lease-reports=1 https://example.com/run" };
 const running = (annotations, versions = [{ version_id: id, percentage: 100 }]) =>

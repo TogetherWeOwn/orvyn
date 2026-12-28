@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
+import { par2Index } from "./par2-index.mjs";
 import { migrate } from "./migrations.mjs";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
@@ -13,17 +14,28 @@ import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
+if (process.argv[3] === "paused") {
+  // These cases start Workers of their own.
+  const { assertPausedDownloads } = await import("./paused-download.mjs");
+  await assertPausedDownloads();
+  process.exit();
+}
+
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lanes", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "dispatch-window", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
+  const { assertCorrectedPassword } = await import("./corrected-password.mjs");
+  await assertCorrectedPassword(process.argv[2]);
   await import("./warnings-batch.mjs");
   const { assertStoppedLogin } = await import("./stopped-login.mjs");
   await assertStoppedLogin(process.argv[2]);
   const { assertArticleBatches } = await import("./article-batches.mjs");
   await assertArticleBatches(process.argv[2]);
+  const { assertLaneAccount } = await import("./lane-account.mjs");
+  await assertLaneAccount(process.argv[2]);
   const { assertSocketMarker } = await import("./socket-marker.mjs");
   await assertSocketMarker(process.argv[2]);
   const { assertStoppedPolicy } = await import("./stopped-policy.mjs");
@@ -266,39 +278,6 @@ function storedZip(files) {
   return Buffer.concat([...local, ...directory, end]);
 }
 
-function par2Index(files, blockSize = 4096, recovery = false) {
-  const md5 = (...parts) => createHash("md5").update(Buffer.concat(parts)).digest();
-  const u32 = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
-  const u64 = (value) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };
-  const sum = Buffer.alloc(blockSize);
-  const described = files.map(([name, body]) => {
-    const head = md5(body.subarray(0, 16 * 1024));
-    const label = Buffer.from(name);
-    const id = md5(head, u64(body.length), label);
-    const slices = [];
-    for (let at = 0; at < body.length; at += blockSize) {
-      const slice = Buffer.alloc(blockSize);
-      body.copy(slice, 0, at, Math.min(at + blockSize, body.length));
-      slices.push(md5(slice), u32(crc32(slice)));
-      slice.forEach((byte, position) => { sum[position] ^= byte; });
-    }
-    const padding = Buffer.alloc((4 - (label.length % 4)) % 4);
-    return { id, description: Buffer.concat([id, md5(body), head, u64(body.length), label, padding]),
-      checksums: Buffer.concat([id, ...slices]) };
-  });
-  const main = Buffer.concat([u64(blockSize), u32(files.length),
-    ...described.map(({ id }) => id).sort(Buffer.compare)]);
-  const set = md5(main);
-  const packet = (type, body) => {
-    const tail = Buffer.concat([set, Buffer.from(type, "latin1"), body]);
-    return Buffer.concat([Buffer.from("PAR2\0PKT", "latin1"), u64(64 + body.length), md5(tail), tail]);
-  };
-  // The recovery slice with exponent 0 is the XOR of all source slices.
-  const repair = recovery ? [packet("PAR 2.0\0RecvSlic", Buffer.concat([u32(0), sum]))] : [];
-  return Buffer.concat([...repair, packet("PAR 2.0\0Main\0\0\0\0", main), ...described.flatMap(({ description, checksums }) =>
-    [packet("PAR 2.0\0FileDesc", description), packet("PAR 2.0\0IFSC\0\0\0\0", checksums)])]);
-}
-
 function storedTar(name, data, type = 48, end = true) {
   const header = Buffer.alloc(512);
   header.write(name);
@@ -389,6 +368,7 @@ const sampleIndex = (numbers) => `<?xml version="1.0" encoding="utf-8"?>\n<nzb x
   + numbers.map((number) => `<segment bytes="${parts.get(`<sample-${number}>`)[1].length}" number="${number}">sample-${number}</segment>`).join("")
   + `</segments></file></nzb>\n`;
 const articleGates = new Map();
+let counterWrites;
 const sampleFailure = { fault: undefined, log: [], hooks: [] };
 
 const subjects = new Map([
@@ -458,6 +438,8 @@ let activePeerBatches = 0;
 let peakPeerBatches = 0;
 let quotaRaceCharged;
 let quotaRaceOpen = false;
+let switchedOff;
+let serverOnAgain = false;
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
@@ -549,6 +531,15 @@ async function articles(request) {
     await quotaRaceCharged;
     return new Response("Provider transfer quota is reached", { status: 423 });
   }
+  if (!serverOnAgain && ids.includes("<switched-off-17>")) {
+    // The lane read the settings before this, so it still asks. The provider object refuses it.
+    switchedOff ??= api("/api/settings").then((settings) => {
+      settings.servers[server].enabled = false;
+      return api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+    });
+    await switchedOff;
+    return new Response(null, { status: 204 });
+  }
   if (server === 1 && ids.some((id) => id.startsWith("<quota-wave-"))) {
     return new Response("Provider transfer quota is reached", { status: 423 });
   }
@@ -594,7 +585,10 @@ async function articles(request) {
     return new Response(body, { headers: { "x-raw-articles": "1" } });
   }
   for (const id of ids) calls.push([id, server]);
-  for (const id of ids) await articleGates.get(id)?.();
+  for (const id of ids) {
+    const refused = await articleGates.get(id)?.();
+    if (refused) return refused;
+  }
   if (ids.some((id) => id.startsWith("<sample-"))) {
     const fault = sampleFailure.fault?.(ids, server);
     for (const id of ids) sampleFailure.log.push({ article: id, server, outcome: fault ?? (parts.has(id) ? "ok" : "missing") });
@@ -894,6 +888,22 @@ async function outbound(request) {
     trips.set(object, (trips.get(object) ?? 0) + 1);
     stageTrips.set(job, trips);
     return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "counter-writes.example.net") {
+    const reply = await counterWrites?.(await request.json());
+    return new Response(null, { status: reply === "ask again" ? 202 : reply ? 500 : 204 });
+  }
+  if (url.hostname === "nntp-articles.example.net") {
+    const id = await request.text();
+    calls.push([id, 0]);
+    const refused = await articleGates.get(id)?.();
+    if (refused) return refused;
+    const [name, data] = parts.get(id);
+    return new Response(Buffer.concat([
+      Buffer.from(`222 body\r\n=ybegin line=${data.length} size=${data.length} name=${name}\r\n`),
+      data.map((byte) => byte + 42),
+      Buffer.from(`\r\n=yend size=${data.length} crc32=${crc32(data).toString(16).padStart(8, "0")}\r\n.\r\n`),
+    ]));
   }
   if (url.hostname === "nested-proof.example.net") {
     const job = url.pathname.slice(1);
@@ -1207,6 +1217,7 @@ import { sampleResumeFixture, sampleResumeName } from "./tests/sample-resume-fix
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
+import { heldCounterWrites } from "./tests/counter-writes-fixture.mjs";
 const stageJournal = (db) => {
   const inner = new WeakMap();
   const staged = new WeakMap();
@@ -1435,6 +1446,10 @@ const countStagedHeads = (bucket, counting = () => true) => new Proxy(bucket, {
 });
 class CountingDownloadLane extends Lane {
   constructor(ctx, env) {
+    if (${shard === "lane-stats"}) {
+      super(ctx, heldCounterWrites(env));
+      return;
+    }
     super(ctx, new Proxy(env, {
       get: (target, property) => {
         if (property === "STAGING") return countStagedHeads(target.STAGING);
@@ -1492,6 +1507,10 @@ export class DownloadPipeline extends Pipeline {
     const { PipelineRunner } = await import("./archive-build/index.js");
     const { DB, STAGING } = this.env;
     const jobName = await DB.prepare("SELECT name FROM jobs WHERE id = ?").bind(event.payload).first("name");
+    if (${shard === "lane-stats"}) {
+      return new PipelineRunner().run(event.payload, heldCounterWrites(this.env),
+        fast(step, (name, callback, context) => callback(context)));
+    }
     const journalMode = /^Publication journal (paired|journal|write|inline|cancel)(?: |$)/.exec(jobName)?.[1];
     if (journalMode) {
       const fixture = publicationJournalFixture(this.env, event.payload, journalMode, (proof) =>
@@ -1673,7 +1692,8 @@ export class DownloadPipeline extends Pipeline {
           });
         }
       }
-      if (name.startsWith("publish verified archive ")) return trace(name, callback);
+      if (name.startsWith("publish verified archive ") ||
+          (jobName === "Composed archive" && name.startsWith("check paths and extract to destination "))) return trace(name, callback);
       if (name === "PAR2 verification and repair" && dataKeys.size) {
         measuring = true;
         reads = 0;
@@ -1766,7 +1786,7 @@ export class DownloadPipeline extends Pipeline {
               return Promise.reject(new Error("temporary nested NZB range failure"));
             }
           }
-          if (options?.range) activeReads?.push(key);
+          if (options?.range) activeReads?.push({ key, offset: options.range.offset, length: options.range.length });
           if (measuring && dataKeys.has(key) && options?.range?.length !== 16384) reads += 1;
           return bucket.get(key, options);
         };
@@ -1808,11 +1828,21 @@ const controlModules = [
     contents: await read(root, "tests/sfv-manifest-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/extracted-scopes-fixture.mjs", root)),
     contents: await read(root, "tests/extracted-scopes-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/counter-writes-fixture.mjs", root)),
+    contents: await read(root, "tests/counter-writes-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/nntp-socket-fixture.mjs", root)),
+    contents: await read(root, "tests/nntp-socket-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
   ...await modules(root, "archive-build/index.js", "archive-build"),
 ];
+if (shard === "lane-stats") {
+  const archive = controlModules.find(({ path }) => path.endsWith("/archive-build/index.js"));
+  const contents = archive.contents.toString().replace('"cloudflare:sockets"', '"../tests/nntp-socket-fixture.mjs"');
+  assert.notEqual(contents, archive.contents.toString());
+  archive.contents = contents;
+}
 const syntheticSecret = `fixture-private-${randomBytes(16).toString("hex")}`;
 const webhookPathCanary = randomBytes(16).toString("hex");
 const webhookQueryCanary = randomBytes(16).toString("hex");
@@ -1874,6 +1904,9 @@ const miniflareOptions = convertV4MiniflareOptions({
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         BYOB_READS: shard === "raw" ? process.env.NZB_RAW_BYOB ?? "1" : "1",
         ...(shard === "step-stats" ? { DOWNLOAD_LANES: "1" } : {}),
+        ...(shard === "lane-stats" ? {
+          DOWNLOAD_LANES: "4", PROVIDER_LANE_SOCKET: "1", PROVIDER_SHARD_ZONE: "proof.example.net",
+        } : {}),
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
         ...composeBindings,
       },
@@ -2362,6 +2395,41 @@ async function assertBulkJobCommands(db) {
       db.prepare(`DELETE FROM jobs WHERE ${select}`).bind(fixtureIds),
       db.prepare("UPDATE queue_control SET paused = 0 WHERE id = 1"),
     ]);
+  }
+}
+
+async function assertDispatchWindow(db) {
+  const settings = await api("/api/settings");
+  const save = (completed_path) => api("/api/settings", {
+    method: "PUT", body: JSON.stringify({ ...settings, completed_path }),
+  });
+  const setTag = (tag) => db.prepare("UPDATE queue_control SET dispatch_tag = ? WHERE id = 1").bind(tag).run();
+  for (const id of ["window-other", "window-tagged"]) parts.set(`<${id}>`, [`${id}.txt`, empty]);
+  assert.equal(await db.prepare("SELECT dispatch_tag FROM queue_control WHERE id = 1").first("dispatch_tag"), null);
+  await api("/api?mode=pause");
+  try {
+    await setTag("proof-0123abcd");
+    await save("/media/fixture-window");
+    const foreign = await add("proof-0123abcdef-other", ["window-other"], 2, "", { pp: "0" });
+    const tagged = await add("proof-0123abcd-tagged", ["window-tagged"], 2, "", { pp: "0" });
+    const ours = await finished(tagged);
+    assert.equal(ours.status, "Completed", ours.fail_message);
+    assert.ok(ours.storage.startsWith("/media/fixture-window/"), ours.storage);
+    assert.deepEqual(await db.prepare(`SELECT state, running, started, started_at_ms, snapshot
+      FROM jobs WHERE id = ?`).bind(foreign).first(),
+    { state: "queued", running: 0, started: 0, started_at_ms: null, snapshot: null });
+
+    await save("/media/after-window");
+    await setTag(null);
+    await api("/api?mode=resume");
+    const released = await finished(foreign);
+    assert.equal(released.status, "Completed", released.fail_message);
+    assert.ok(released.storage.startsWith("/media/after-window/"), released.storage);
+    console.log("Force jobs outside a dispatch window waited and ran after it");
+  } finally {
+    await setTag(null);
+    await save(settings.completed_path);
+    await api("/api?mode=resume");
   }
 }
 
@@ -3458,11 +3526,19 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     }
   }
   assert.equal((await request("/es-jobs.json")).status, 404, "binding source paths are not public routes");
-  const staleScript = await request("/app.0000000000000000.js");
-  assert.equal(staleScript.status, 200);
-  assert.equal(staleScript.headers.get("cache-control"), "no-store");
-  assert.equal(staleScript.headers.get("etag"), null);
-  assert.equal(await staleScript.text(), await (await request(scriptPath)).text());
+  for (const base of ["", "/fixture/downloads"]) {
+    for (const path of ["/app.0000000000000000.js", "/settings.0000000000000000.js", "/app.0000000000000000.css"]) {
+      const missing = await request(`${base}${path}`);
+      assert.equal(missing.status, 404, `${base}${path} belongs to another build`);
+      assert.equal(missing.headers.get("cache-control"), "no-store");
+      assert.equal(missing.headers.get("etag"), null);
+    }
+  }
+  const staleCatalog = await request("/translations/es.0000000000000000.json");
+  assert.equal(staleCatalog.status, 200);
+  assert.equal(staleCatalog.headers.get("cache-control"), "no-store");
+  assert.equal(staleCatalog.headers.get("etag"), null);
+  assert.equal(await staleCatalog.text(), await (await request(catalogPath)).text());
   assert.equal((await request("/app.not-a-hash.js")).status, 404);
   const legacyScript = await request("/app.js");
   assert.equal(legacyScript.headers.get("cache-control"), "no-cache");
@@ -5584,6 +5660,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const listedFinishes = (await api("/api/receipts?limit=200")).receipts.map(({ finished_ms }) => finished_ms);
   assert.deepEqual(listedFinishes, listedFinishes.toSorted((a, b) => b - a));
 
+  await assertDispatchWindow(db);
   console.log("Bandwidth schedules, feeds, inbox and notifications passed");
   return settings;
 }
@@ -5945,10 +6022,17 @@ async function damagedStartSmoke(bucket, published) {
   const otherZeros = Buffer.from(film).fill(0, 4_200, 4_300);
   const inside = ["inside.txt", Buffer.from(Array.from({ length: 18_000 }, (_, i) => (i * 13 + 3) % 239))];
   const zip = ["inside.zip", storedZip([inside])];
+  const splitRar = await Promise.all(Array.from({ length: 7 }, (_, i) => read(fixture, `unpack/fixtures/split-${i}.rar`)));
+  const rarSet = (...extensions) => splitRar.map((volume, i) => post(volume, { name: `old.${extensions[i]}` }));
+  const rarOutput = ["old/payload.txt", Buffer.from("archive output archive output archive output\n".repeat(5))];
+  const sidecar = Buffer.from("independent sidecar");
   // Another file with the size and the first 16 KiB of the film. All bytes after that differ.
   const tail = Buffer.from(film.map((byte, offset) => offset < 16_384 ? byte : byte ^ 0xff));
   const lostTail = { sizes: [16_384, 1_808, 1_808], lost: 1 };
   const scrambled = "0f3c5a7e9b1d2f4068a7c9e1b3d5f702";
+  // PAR2 has the name in Latin-1. The article service reports the yEnc name of the same file like this.
+  const latin = Buffer.from("Bl\u00fcte.bin", "latin1");
+  const latinName = "Bl\ufffdte.bin";
   // Files that end with PAR2 packets, but are not PAR2 volumes. The archive carries its own set.
   // In `lostMain` only the packet that lists the files of that set is lost.
   const backup = Buffer.concat([lone, index[1]]);
@@ -5959,6 +6043,35 @@ async function damagedStartSmoke(bucket, published) {
   const lostMain = { name: "bundle.7z", sizes: [mainAt, 92, bundle.length - mainAt - 92], lost: 1 };
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
+
+  // gzip ends with the checksum of its data, so these different files have one size and one CRC-32.
+  const dumps = [65, 66].map((byte) => gzipSync(Buffer.alloc(20_000, byte), { level: 0 }));
+  assert.deepEqual([dumps[0].length, crc32(dumps[0])], [dumps[1].length, crc32(dumps[1])]);
+  const lostMiddle = { sizes: [4_096, 4_096, dumps[1].length - 8_192], lost: 1, whole: dumps[1] };
+  const large = Buffer.alloc(16 * 1024 ** 2 + 9_000, film);
+  const largeSizes = Array.from({ length: 17 }, (_, i) => Math.min(1024 ** 2, large.length - i * 1024 ** 2));
+
+  // Nothing proves that an incomplete file is the whole one with its name, so no copy of it is dropped.
+  const dump = (which, options) => post(dumps[which], { ...options, name: "backup.gz" });
+  const dumpIndex = () => post(par2Index([["backup.gz", dumps[0]]]), { name: "backup.par2" });
+  const cutFilm = () => post(film, { ...lostTail, name: "film.bin", whole: film });
+  const named = (body) => post(body, { name: "film.bin" });
+  for (const [title, files, pp] of [
+    ["Two files with one name", [named(film), named(tail)], "1"],
+    ...["0", "1", "3"].flatMap((pp) => [[`Two dumps with one name ${pp}`, [dump(0), dump(1)], pp],
+      [`Two dumps with one name in reverse ${pp}`, [dump(1), dump(0)], pp]]),
+    ["Incomplete dump and another whole one", [dump(1, lostMiddle), dump(0), dumpIndex()], "1"],
+    ["Whole dump and another incomplete one", [dump(0), dump(1, lostMiddle), dumpIndex()], "1"],
+    ["Incomplete film before the whole one", [cutFilm(), named(film), ...parity()], "1"],
+    ["Whole film before the incomplete one", [named(film), cutFilm(), ...parity()], "1"],
+    ["Incomplete film and another whole one", [cutFilm(), named(other), ...parity()], "1"],
+  ]) {
+    const id = await addIndex(title, `<nzb><head></head>${files.join("")}</nzb>`, 0, { pp });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed", `${title}: a job that would lose a file must fail`);
+    assert.match(result.fail_message, /^(output filenames collide|download has missing or damaged files|Insufficient PAR2 recovery)/, title);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}/` })).objects, []);
+  }
 
   for (const [name, files, expected, pp] of [
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
@@ -5976,6 +6089,14 @@ async function damagedStartSmoke(bucket, published) {
     ["scrambled video", [post(changed(video[1], 18_000), { name: scrambled }), post(par2Index([video], 4_096, true), { name: "show.par2" })],
       [video, [scrambled, changed(video[1], 18_000)]]],
     ["name in another case", [post(changed(film, 18_000), { name: "Film.BIN" }), ...parity()], repaired],
+    ["name that is not UTF-8", [post(film, { name: latinName }), post(par2Index([[latin, film]]), { name: "latin.par2" })], [[latinName, film]]],
+    ["scrambled name for one that is not UTF-8", [post(film, { name: scrambled }), post(par2Index([[latin, film]]), { name: "latin.par2" })],
+      [[latinName, film]]],
+    ["lost article of a name that is not UTF-8", [post(note[1], { name: latinName, sizes: [2_000, 4_000], lost: 1 }),
+      post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]]]],
+    // PAR2 describes a file that is not in the NZB. This one only has a name that reads the same.
+    ["other file with a name that is not UTF-8", [post(tail.subarray(0, 6_000), { name: latinName }),
+      post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]], ["job-d0", tail.subarray(0, 6_000)]]],
     ["look-alike without a name", [post(tail, { name: "" }), ...parity()], [...repaired, ["unknown-job-d0", tail]]],
     // The name of the note and a path cannot be used, so the position in the NZB is the name.
     ["look-alikes without a usable name", [post(tail, { name: "Note.BIN" }), ...parity(), post(note[1]),
@@ -5989,6 +6110,10 @@ async function damagedStartSmoke(bucket, published) {
     ...[["damaged archive", 9_000], ["archive with a damaged end", 17_000]].map(([name, offset]) => [name,
       [post(changed(zip[1], offset), { name: scrambled }), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
       [["inside/inside.txt", inside[1]], [scrambled, changed(zip[1], offset)]], "3"]),
+    ["RAR volumes after r99", rarSet("rar", "r98", "r99", "s00", "s01", "s02", "s03"), [rarOutput], "3"],
+    // The set ends at `.r99`. These names look like volumes far behind it, but the files are no part of it.
+    ...["old.x64", "old.s+1"].map((name) => [`RAR set up to r99 and ${name}`,
+      [...rarSet("rar", "r94", "r95", "r96", "r97", "r98", "r99"), post(sidecar, { name })], [rarOutput, [name, sidecar]], "3"]),
     ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
     ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
@@ -5997,6 +6122,12 @@ async function damagedStartSmoke(bucket, published) {
     // Its first packet names the set, so the slices that arrived count.
     ["scrambled volume with a lost end", [post(changed(film, 18_000), { name: copy }), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], [...repaired, [copy, changed(film, 18_000)]]],
+    ["file listed twice", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" }), post(lone, { name: "lone.bin" })],
+      [...repaired, ["lone.bin", lone]]],
+    ["file listed twice without processing", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" })], repaired, "0"],
+    ["file of two parts listed twice", [1, 2].map(() => post(large, { name: "large.bin", sizes: largeSizes })), [["large.bin", large]]],
+    ["archive and PAR2 listed twice", [post(zip[1], { name: zip[0] }), post(zip[1], { name: zip[0] }),
+      ...[1, 2].map(() => post(par2Index([zip]), { name: "zip.par2" }))], [["inside/inside.txt", inside[1]]], "3"],
     // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
     ["scrambled volume with a lost start", [post(film), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], null],
@@ -6246,6 +6377,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const composeStart = composeCalls.length;
   const par2Before = par2Requests.length;
   const retryDeleteStart = composeProbeDeletes.length;
+  const composedReadStart = earlyReads.length;
   composeProbeDeleteFailures = 1;
   const composed = await addIndex("Composed archive", spannedIndex(), 0, { pp: "3" });
   const composedResult = await finished(composed);
@@ -6256,6 +6388,15 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(await (await bucket.get(composedRoot.replace(/spanned\.bin$/, "after.txt"))).text(), empty.toString());
   const composedCalls = composeCalls.slice(composeStart);
   assert.ok(composedCalls.includes("head"), "staged volumes are matched before copying");
+  // The receipt covers the resumed volume's slices after the first. Past the partial first slice,
+  // only the part spanning both volumes is read, to upload it.
+  const memberOffset = 30 + "spanned.bin".length;
+  const memberReads = earlyReads.slice(composedReadStart).flatMap(({ reads }) => reads)
+    .filter(({ key, offset, length }) => key === `_staging/${composed}-d0/file` && offset + length >= partBytes)
+    .map(({ offset, length }) => [offset, length]);
+  const spanning = 2 * partBytes + memberOffset;
+  assert.deepEqual(memberReads, [[memberOffset, partBytes - memberOffset], [spanning, spannedVolumes[0][1].length - spanning]],
+    "slices checksummed in the resumed receipt are not read again");
   assert.equal(composedCalls.filter((call) => call === "copy").length, 2, "parts inside one volume are copied by R2");
   assert.equal(composedCalls.filter((call) => call === "upload").length, 2);
   assert.ok(!par2Requests.slice(par2Before).includes("/publish"));
@@ -6293,6 +6434,10 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(refusedResult.status, "Completed", refusedResult.fail_message);
   assert.ok(composeCalls.slice(refusedStart).includes("create"), "composition is tried first");
   assert.ok(!composeCalls.slice(refusedStart).includes("copy"));
+  for (const probed of [staging, bucket]) {
+    assert.deepEqual((await probed.list({ prefix: "_staging/compose-probe/" })).objects.map(({ key }) => key), [],
+      "a refused composition leaves no probe");
+  }
   assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
   assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
@@ -6424,7 +6569,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
   const indexKeys = [`_staging/${early}-d0/file`, `_staging/${early}-d1/file`];
-  const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.filter((key) => indexKeys.includes(key)));
+  const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.map(({ key }) => key).filter((key) => indexKeys.includes(key)));
   assert.deepEqual(indexReads, [indexKeys, []], "both indexes are read once across both early-publication steps");
   const baselineIndexGets = 6;
   const indexGets = indexReads.flat().length;
@@ -6449,7 +6594,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const earlyDamagedResult = await finished(damaged);
   assert.equal(earlyDamagedResult.status, "Failed");
   assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
-  assert.ok(!earlyReads.some(({ reads }) => reads.includes(`_staging/${damaged}-d2/file`)),
+  assert.ok(!earlyReads.some(({ reads }) => reads.some(({ key }) => key === `_staging/${damaged}-d2/file`)),
     "the damaged archive is never published early");
   assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
@@ -7468,6 +7613,25 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   await arr("reset_quota", { value: 1 }, { method: "POST" });
   assert.equal((await finished(runningQuota)).status, "Completed");
   assert.equal(calls.filter(([id]) => id === "<quota-running-1>").length, 1);
+  const switchedOffSegments = Array.from({ length: 24 }, (_, position) => {
+    const id = `switched-off-${position + 1}`;
+    parts.set(`<${id}>`, ["switched-off.txt", Buffer.from("abc"), position * 3, 72]);
+    return `<segment bytes="3" number="${position + 1}">${id}</segment>`;
+  }).join("");
+  const switchedOffJob = (await api("/api?mode=addfile&name=Server%20off%20during%20download.nzb&pp=0", {
+    method: "POST", body: `<nzb><file poster="fixture" date="1" subject='"switched-off.txt" yEnc'><groups><group>alt.test</group></groups><segments>${switchedOffSegments}</segments></file></nzb>`,
+  })).nzo_ids[0];
+  await until(() => switchedOff);
+  await switchedOff;
+  await setTimeout(200);
+  assert.equal(await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(switchedOffJob).first("state"), "active",
+    "a download waits while its only server is switched off");
+  assert.equal(calls.filter(([id]) => id === "<switched-off-17>").length, 0);
+  serverOnAgain = true;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(transferSettings) });
+  const switchedOn = await finished(switchedOffJob);
+  assert.equal(switchedOn.status, "Completed", switchedOn.fail_message);
+  assert.equal(calls.filter(([id]) => id === "<switched-off-1>").length, 1);
   backupProvider.enabled = true;
   backupProvider.tier = 3;
   transferSettings.download.parallel_peers = false;
@@ -7504,12 +7668,335 @@ async function stepStatsSmoke(db) {
   const id = await add("Step stats", files, 0, "", { pp: "0" });
   const result = await finished(id);
   assert.equal(result.status, "Completed", result.fail_message);
-  assert.deepEqual((await db.prepare("SELECT host FROM fixture_stats_writes").all()).results,
-    [{ host: "news.example.net" }]);
+  const writes = (await db.prepare("SELECT host FROM fixture_stats_writes").all()).results;
+  assert.ok(writes.length <= files.length, `counters are written at most once per file checkpoint: ${writes.length}`);
   assert.deepEqual(await db.prepare("SELECT bytes, articles_ok, articles_missing, errors FROM server_stats").all()
     .then(({ results }) => results), [{ bytes: 16_120, articles_ok: 16, articles_missing: 0, errors: 0 }]);
   await db.batch(["fixture_stats_insert", "fixture_stats_update"].map((name) => db.prepare(`DROP TRIGGER ${name}`)));
-  process.stdout.write("Grouped step counters written once\n");
+  process.stdout.write("Grouped step counters written with their checkpoints\n");
+  await stepStatsResetSmoke(db);
+  await stepStatsRetrySmoke(db);
+  await stepStatsEvictionSmoke(db);
+}
+
+const stepStatsTotals = (sizes) => ({
+  bytes: sizes.reduce((sum, size) => sum + size, 0), articles_ok: sizes.length, articles_missing: 0, errors: 0,
+});
+const readStepStats = (db) => db.prepare("SELECT bytes, articles_ok, articles_missing, errors FROM server_stats").first();
+function gateStepStats(name, held) {
+  const sizes = Array.from({ length: 16 }, (_, position) => 2_000 + position);
+  const files = sizes.map((size, position) => {
+    const article = `step-stats-${name}-${position}`;
+    parts.set(`<${article}>`, [`${name}-${String(position).padStart(2, "0")}.bin`, Buffer.alloc(size, 0x61 + position)]);
+    return article;
+  });
+  const gates = held.map((position) => {
+    const gate = { position, reached: Promise.withResolvers(), release: Promise.withResolvers() };
+    articleGates.set(`<${files[position]}>`, () => {
+      gate.reached.resolve();
+      return gate.release.promise;
+    });
+    return gate;
+  });
+  return { sizes, files, gates };
+}
+
+async function stepStatsResetSmoke(db) {
+  const { sizes, files, gates } = gateStepStats("reset", [4, 10]);
+  const { host, port } = await db.prepare("SELECT host, port FROM server_stats").first();
+  const id = await add("Step stats reset", files, 0, "", { pp: "0" });
+  const zero = stepStatsTotals([]);
+  let since = 0;
+  for (const { position, reached, release } of gates) {
+    await reached.promise;
+    await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    assert.deepEqual(await readStepStats(db), zero);
+    release.resolve();
+    since = position + 1;
+  }
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  assert.deepEqual(await readStepStats(db), stepStatsTotals(sizes.slice(since)),
+    "batches sent before a reset stay out of the counters and later ones count");
+  process.stdout.write("Batches in flight during a counter reset stay out of the counters\n");
+}
+
+const reached = (point, name) => Promise.race([
+  point.promise,
+  setTimeout(30_000, undefined, { ref: false }).then(() => { throw new Error(`The fixture never reached ${name}`); }),
+]);
+
+// The first try of an article is held across a reset for longer than a control refresh, then refused.
+// The retry is sent after the reset, so it counts.
+async function resetDuringRetry(article, refusal) {
+  const held = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let tries = 0;
+  articleGates.set(`<${article}>`, async () => {
+    tries += 1;
+    if (tries > 1) return undefined;
+    held.resolve();
+    await release.promise;
+    return refusal();
+  });
+  const id = await add(`Counters ${article}`, [article], 0, "", { pp: "0" });
+  await reached(held, "held");
+  const { servers } = await api("/api/settings");
+  for (const { host, port } of servers) {
+    await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+  }
+  await setTimeout(5_000 / pollDivisor + 100);
+  release.resolve();
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  assert.equal(tries, 2, "the article is read once more after the refusal");
+}
+
+async function stepStatsRetrySmoke(db) {
+  for (const status of [429, 502]) {
+    const article = `step-stats-retry-${status}`;
+    parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(3_000, 0x61)]);
+    await resetDuringRetry(article, () => new Response("fixture refusal", { status }));
+    assert.deepEqual(await readStepStats(db), stepStatsTotals([3_000]), `a retry after a ${status} counts in the new generation`);
+  }
+  process.stdout.write("Retries sent after a counter reset are counted\n");
+}
+
+async function laneStatsSmoke(db) {
+  const settings = await fixtureSettings();
+  await laneOwnershipSmoke(db, "failed");
+  await laneOwnershipSmoke(db, "interrupted");
+  await delayedClaimSmoke(db);
+  await counterFlushSmoke(db);
+  db = await checkpointResultSmoke(db);
+
+  settings.servers = [{ ...inputConfig.servers[1], host: "abcdef01.proof.example.net", connections: 4 }];
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await db.prepare("DELETE FROM server_stats").run();
+  const article = "nntp-retry";
+  parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(3_000, 0x61)]);
+  await resetDuringRetry(article, () => new Response("500 try again\r\n"));
+  const { articles_ok, errors } = await readStepStats(db) ?? {};
+  assert.deepEqual({ articles_ok, errors }, { articles_ok: 1, errors: 0 }, "a lane's own retry counts in the new generation");
+  process.stdout.write("Lane socket retries sent after a counter reset are counted\n");
+}
+
+const fileCheckpoint = (db, id, file) => db.prepare(`SELECT download_checkpoint FROM job_file_progress
+  WHERE job_id = ? AND file_id = ? AND download_checkpoint IS NOT NULL`).bind(id, file).first();
+function deferredWrite() {
+  return { reached: Promise.withResolvers(), release: Promise.withResolvers() };
+}
+
+// Lane 0 writes its counters while lane 1 has read its article but not checkpointed it.
+async function laneOwnershipSmoke(db, outcome) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const sizes = [4_000, 5_000];
+  const files = sizes.map((size, lane) => {
+    const article = `step-stats-lane-${outcome}-${lane}`;
+    parts.set(`<${article}>`, [`${outcome}-${lane}.bin`, Buffer.alloc(size, 0x61 + lane)]);
+    return article;
+  });
+  const lane0 = Promise.withResolvers();
+  articleGates.set(`<${files[0]}>`, () => lane0.promise);
+  const upload = deferredWrite();
+  const write = deferredWrite();
+  counterWrites = async (event) => {
+    if (event.kind === "put" && event.key.endsWith("-d1/file")) {
+      upload.reached.resolve();
+      await upload.release.promise;
+    }
+    if (event.kind === "write" && event.file === 0 && event.counters) {
+      write.reached.resolve(event.counters);
+      return write.release.promise;
+    }
+    return false;
+  };
+  const id = await add(`Counter lanes ${outcome}`, files, 0, "", { pp: "0" });
+  await reached(upload.reached, "upload.reached");
+  lane0.resolve();
+  const written = await reached(write.reached, "write.reached");
+  upload.release.resolve();
+  await until(() => fileCheckpoint(db, id, 1));
+  assert.deepEqual(await readStepStats(db), stepStatsTotals([sizes[1]]),
+    "a lane's checkpoint includes its counters while another lane's write is pending");
+  assert.deepEqual(written.map(([, , bytes]) => bytes), [sizes[0]], "a lane writes only its own counters");
+  if (outcome === "interrupted") {
+    const lanes = await mf.getDurableObjectNamespace("LANES", "control");
+    await assert.rejects(lanes.get(lanes.idFromName(`${id}-f0`)).fetch("https://lane.internal/fixture-abort"), /fixture lane abort/);
+  }
+  counterWrites = undefined;
+  write.release.resolve(true);
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  // A failed checkpoint keeps its counters and the step reads the article again. An aborted lane keeps nothing.
+  assert.deepEqual(await readStepStats(db),
+    stepStatsTotals(outcome === "failed" ? [sizes[0], ...sizes] : sizes));
+  process.stdout.write(`Lane counters stay with their checkpoint when another lane's write is ${outcome}\n`);
+}
+
+async function delayedClaimSmoke(db) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const article = "step-stats-delayed-claim";
+  parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(3_000, 0x61)]);
+  const { servers } = await api("/api/settings");
+  const sent = () => calls.some(([id]) => id === `<${article}>`);
+  let delayed = 0;
+  counterWrites = async (event) => {
+    if (event.kind !== "claim" || event.phase !== "Downloading" || sent()) return false;
+    for (const { host, port } of servers) {
+      await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    }
+    await setTimeout(5_000 / pollDivisor + 100);
+    delayed += 1;
+    return false;
+  };
+  const id = await add("Counters after a delayed claim", [article], 0, "", { pp: "0" });
+  const result = await finished(id);
+  counterWrites = undefined;
+  assert.equal(result.status, "Completed", result.fail_message);
+  assert.ok(delayed > 0, "the claim that seeds the download is delayed");
+  assert.deepEqual(await readStepStats(db), stepStatsTotals([3_000]),
+    "a batch sent after a delayed claim counts in the new generation");
+  process.stdout.write("Batches sent after a delayed phase claim are counted\n");
+}
+
+// What a checkpoint write did, by what happens before its step hears about it. The provider's own
+// call log says how often the article was sent.
+async function checkpointResultSmoke(db) {
+  const seen = {};
+  for (const outcome of ["committed", "refused", "lost"]) {
+    for (const then of ["retry", "restart", "reset"]) {
+      const article = `step-stats-checkpoint-${outcome}-${then}`;
+      parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(4_000, 0x61)]);
+      let counts;
+      [db, counts] = await checkpointResult(db, outcome, then, index([article]), article);
+      seen[`${outcome}, ${then}`] = counts;
+    }
+  }
+  const data = Buffer.alloc(20 * 1024 * 1024 + 13, 0x61);
+  const segments = Array.from({ length: Math.ceil(data.length / segmentBytes) }, (_, i) => {
+    const body = data.subarray(i * segmentBytes, (i + 1) * segmentBytes);
+    parts.set(`<step-stats-checkpoint-parts-${i}>`, ["parts.bin", body, i * segmentBytes, data.length]);
+    return `<segment bytes="${body.length}" number="${i + 1}">step-stats-checkpoint-parts-${i}</segment>`;
+  });
+  const [, { sent, counted }] = await checkpointResult(db, "lost", "retry",
+    `<nzb><file poster="fixture" date="1" subject='"parts.bin" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`,
+    "step-stats-checkpoint-parts");
+  seen["lost, retry, first of three parts"] = { extra: counted - sent };
+  process.stdout.write(`Checkpoint results: ${JSON.stringify(seen)}\n`);
+  const once = { sent: 1, counted: 1, writes: 1 };
+  assert.deepEqual(seen, {
+    "committed, retry": once,
+    "committed, restart": once,
+    "committed, reset": { ...once, counted: 0 },
+    // The refused step reads the article again. A restart forgets the first read, a reset leaves it out.
+    "refused, retry": { sent: 2, counted: 2, writes: 3 },
+    "refused, restart": { sent: 2, counted: 1, writes: 2 },
+    "refused, reset": { sent: 2, counted: 1, writes: 3 },
+    "lost, retry": once,
+    "lost, restart": once,
+    "lost, reset": { ...once, counted: 0 },
+    "lost, retry, first of three parts": { extra: 0 },
+  });
+  process.stdout.write("A checkpoint that commits without its result being heard is counted once\n");
+  return db;
+}
+
+async function checkpointResult(db, outcome, then, nzb, article) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const held = deferredWrite();
+  let writes = 0;
+  counterWrites = async (event) => {
+    if (event.kind !== "write" || !event.counters) return false;
+    if (!event.committed) {
+      writes += 1;
+      if (writes > 1) return false;
+      if (outcome !== "refused") return "ask again";
+    }
+    held.reached.resolve();
+    await held.release.promise;
+    return outcome !== "committed";
+  };
+  const id = await addIndex(article, nzb, 0, { pp: "0" });
+  await reached(held.reached, "the checkpoint write");
+  assert.equal(await fileCheckpoint(db, id, 0) !== null, outcome !== "refused", `${article} is in the database unless refused`);
+  if (then === "restart") {
+    await mf.setOptions(miniflareOptions);
+    db = await mf.getD1Database("DB", "control");
+    // A local restart leaves the workflow where it was. Starting it over resumes from the checkpoints.
+    await (await (await mf.getBindings("control")).PIPELINE.get(id)).restart();
+  }
+  if (then === "reset") {
+    const { servers } = await api("/api/settings");
+    for (const { host, port } of servers) {
+      await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    }
+  }
+  held.release.resolve();
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  counterWrites = undefined;
+  const sent = calls.filter(([name]) => name.startsWith(`<${article}`)).length;
+  return [db, { sent, counted: (await readStepStats(db))?.articles_ok ?? 0, writes }];
+}
+
+// The 15 second write takes the counters of a part whose checkpoint is still being uploaded.
+async function counterFlushSmoke(db) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const data = Buffer.alloc(20 * 1024 * 1024 + 13, 0x61);
+  const segments = Array.from({ length: Math.ceil(data.length / segmentBytes) }, (_, i) => {
+    const body = data.subarray(i * segmentBytes, (i + 1) * segmentBytes);
+    parts.set(`<step-stats-flush-${i}>`, ["flush.bin", body, i * segmentBytes, data.length]);
+    return `<segment bytes="${body.length}" number="${i + 1}">step-stats-flush-${i}</segment>`;
+  });
+  const last = Promise.withResolvers();
+  articleGates.set(`<step-stats-flush-${segments.length - 1}>`, () => last.promise);
+  const tail = deferredWrite();
+  const flush = deferredWrite();
+  counterWrites = async (event) => {
+    if (event.kind === "put" && event.key.endsWith("/tail-1")) {
+      tail.reached.resolve();
+      await tail.release.promise;
+    }
+    if (event.kind === "write" && event.file === undefined) {
+      flush.reached.resolve();
+      return flush.release.promise;
+    }
+    return false;
+  };
+  const id = await addIndex("Counter flush", `<nzb><file poster="fixture" date="1" subject='"flush.bin" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`, 0, { pp: "0" });
+  await reached(tail.reached, "tail.reached");
+  await setTimeout(15_500);
+  last.resolve();
+  await reached(flush.reached, "flush.reached");
+  tail.release.resolve();
+  await setTimeout(1_000);
+  assert.equal(await fileCheckpoint(db, id, 0), null, "a checkpoint waits for the write that has its counters");
+  counterWrites = undefined;
+  flush.release.resolve(true);
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  const { bytes, articles_ok } = await readStepStats(db);
+  assert.deepEqual({ bytes, articles_ok }, { bytes: data.length, articles_ok: segments.length },
+    "counters of a failed timed write land with the checkpoint");
+  process.stdout.write("A checkpoint waits for a timed counter write and keeps its counters when it fails\n");
+}
+
+// Restarts workerd in the middle of a step, which drops everything the isolates held in memory.
+async function stepStatsEvictionSmoke(db) {
+  const { sizes, files, gates: [gate] } = gateStepStats("evicted", [6]);
+  await db.prepare("DELETE FROM server_stats").run();
+  const id = await add("Step stats evicted", files, 0, "", { pp: "0" });
+  await gate.reached.promise;
+  await mf.setOptions(miniflareOptions);
+  gate.release.resolve();
+  const restarted = await mf.getD1Database("DB", "control");
+  const { results } = await restarted.prepare(`SELECT download_checkpoint FROM job_file_progress
+    WHERE job_id = ? AND download_checkpoint IS NOT NULL`).bind(id).all();
+  assert.equal(results.length, gate.position, "every file before the held one has its checkpoint");
+  assert.deepEqual(await readStepStats(restarted), stepStatsTotals(sizes.slice(0, gate.position)),
+    "the counters of checkpointed files survive the loss of the isolate");
+  process.stdout.write("Checkpointed counters survive an isolate eviction\n");
 }
 
 async function laneSmoke(db, bucket) {
@@ -7602,6 +8089,10 @@ try {
   if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);
   if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
   if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
+  if (shard === "dispatch-window") {
+    await fixtureSettings();
+    await assertDispatchWindow(db);
+  }
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "signatures") await signatureSmoke(bucket, await fixtureSettings());
@@ -7617,6 +8108,7 @@ try {
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
+  if (shard === "lane-stats") await laneStatsSmoke(db);
   if (shard === "lanes") await laneSmoke(db, bucket);
   if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),

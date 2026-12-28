@@ -9,6 +9,7 @@ use std::{
 
 use futures_util::{
     future::{join_all, select, Either},
+    lock::{Mutex, MutexGuard},
     StreamExt,
 };
 #[cfg(feature = "articles-worker")]
@@ -36,7 +37,7 @@ mod provider_gate;
 
 use crate::{
     bounded, config,
-    db::{Db, ServerCounters},
+    db::{Db, PendingCounters, ServerCounters, ServerTotals},
     error,
     part_crc::PartCrc,
     pipeline::{DigestCheckpoint, DownloadHash, Phase},
@@ -74,52 +75,80 @@ const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
 const STATS_FLUSH_MS: u64 = 15_000;
 
-#[derive(Default)]
-struct PendingStats {
-    servers: BTreeMap<(String, u16), crate::db::ServerTotals>,
-    since: u64,
-}
-
 thread_local! {
-    static PENDING_STATS: RefCell<PendingStats> = RefCell::new(PendingStats::default());
+    static UNSAVED_COUNTERS: RefCell<PendingCounters> = const { RefCell::new(PendingCounters::new()) };
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
     static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
+    /// The configuration key, read once. It keeps a stored digest from confirming a guessed password.
+    static LOGIN_KEY: Cell<[u8; 32]> = const { Cell::new([0; 32]) };
 }
 
-fn add_stats(server: &config::Server, counters: &ServerCounters) {
-    PENDING_STATS.with_borrow_mut(|pending| {
-        if pending.servers.is_empty() {
-            pending.since = worker::Date::now().as_millis();
-        }
-        pending
-            .servers
-            .entry((server.host_key(), server.port))
-            .or_default()
-            .add(counters);
-    });
+/// Server counters one step has not written yet. Lanes share an isolate, so each step keeps its
+/// own: no other lane can take them, and a checkpoint covers everything its step has read.
+pub(crate) struct StepCounters {
+    servers: RefCell<PendingCounters>,
+    since: Cell<u64>,
+    /// Held while counters are being written, so a checkpoint waits for a write that has them.
+    writing: Mutex<()>,
 }
 
-pub(crate) async fn flush_stats(db: &Db, force: bool) {
-    let now = worker::Date::now().as_millis();
-    let servers = PENDING_STATS.with_borrow_mut(|pending| {
-        if pending.servers.is_empty()
-            || (!force && now.saturating_sub(pending.since) < STATS_FLUSH_MS)
-        {
-            return BTreeMap::new();
+impl StepCounters {
+    /// Starts with what the last write of an earlier step could not save.
+    pub(crate) fn begin() -> Self {
+        Self {
+            servers: RefCell::new(UNSAVED_COUNTERS.take()),
+            since: Cell::new(worker::Date::now().as_millis()),
+            writing: Mutex::new(()),
         }
-        std::mem::take(&mut pending.servers)
-    });
-    if servers.is_empty() {
-        return;
     }
-    if db.add_server_stats(&servers).await.is_err() {
-        observability::note("server_counters_write_failed");
-        PENDING_STATS.with_borrow_mut(|pending| {
-            pending.since = now;
-            for (key, totals) in servers {
-                pending.servers.entry(key).or_default().merge(&totals);
-            }
-        });
+
+    fn add(&self, server: &config::Server, generation: u32, counters: &ServerCounters) {
+        let mut servers = self.servers.borrow_mut();
+        if servers.is_empty() {
+            self.since.set(worker::Date::now().as_millis());
+        }
+        let mut totals = ServerTotals::default();
+        totals.add(counters);
+        servers.add((server.host_key(), server.port, Some(generation)), &totals);
+    }
+
+    /// Puts back counters that could not be written.
+    pub(crate) fn restore(&self, unsaved: PendingCounters) {
+        self.since.set(worker::Date::now().as_millis());
+        self.servers.borrow_mut().append(unsaved);
+    }
+
+    async fn flush(&self, db: &Db) {
+        let servers = self.servers.take();
+        if db.add_server_stats(&servers).await.is_err() {
+            observability::note("server_counters_write_failed");
+            self.restore(servers);
+        }
+    }
+
+    async fn flush_due(&self, db: &Db) {
+        let age = worker::Date::now()
+            .as_millis()
+            .saturating_sub(self.since.get());
+        if self.servers.borrow().is_empty() || age < STATS_FLUSH_MS {
+            return;
+        }
+        if let Some(_writing) = self.writing.try_lock() {
+            self.flush(db).await;
+        }
+    }
+
+    pub(crate) async fn finish(self, db: &Db) {
+        self.flush(db).await;
+        UNSAVED_COUNTERS.with_borrow_mut(|unsaved| unsaved.append(self.servers.into_inner()));
+    }
+
+    /// Takes the counters to write together with a part checkpoint, once no other write has them.
+    /// A resumed step does not read a checkpointed part again, so its counters must not live only
+    /// in this isolate. Keep the guard until they are written or restored.
+    pub(crate) async fn checkpoint(&self) -> (MutexGuard<'_, ()>, PendingCounters) {
+        let writing = self.writing.lock().await;
+        (writing, self.servers.take())
     }
 }
 
@@ -656,6 +685,12 @@ pub struct ProviderConnections {
     saved: Cell<Option<u64>>,
     /// The sockets a lane object may have open, and until when it need not ask again.
     held: Cell<(u16, u64)>,
+    /// The account and endpoint whose cooldowns the original object checked for `held`, and
+    /// whether it ignored penalties.
+    held_for: RefCell<Option<(Cooldown, bool)>>,
+    /// How many requests for a lease got none, and how many commands came from the owner. What
+    /// the original object answered before the last of them does not count any more.
+    refusals: Cell<u32>,
     /// Until when the original object keeps a connection for its own reads, and until when it
     /// leaves the others to the lane objects because they have too few.
     reserved: Cell<u64>,
@@ -673,6 +708,7 @@ struct IdleSession {
 #[cfg(feature = "articles-worker")]
 impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
+        LOGIN_KEY.set(config::config_key(&env).unwrap_or_default());
         Self {
             state,
             connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
@@ -689,6 +725,8 @@ impl DurableObject for ProviderConnections {
             settled: Cell::new(0),
             saved: Cell::new(None),
             held: Cell::default(),
+            held_for: RefCell::default(),
+            refusals: Cell::default(),
             reserved: Cell::default(),
             short: Cell::default(),
             asking: futures_util::lock::Mutex::new(()),
@@ -848,13 +886,21 @@ impl ProviderConnections {
             (lanes != 0).then(|| (limit, InFlight::new(self.promised.clone(), lanes)))
         };
         let patience = now + CAPACITY_WAIT_MS;
+        let mut checked = (0, 0);
         // Set when the batch waited for connections, in which time its job, the live settings,
         // the quota and the cooldown can change.
         let mut waited = false;
         let (mut limit, mut promise) = loop {
             if batch.shard != 0 {
-                match self.renew_lease(&batch, server, cap_connections).await {
-                    Ok(asked) => waited |= asked,
+                let lease = self.renew_lease(
+                    &batch,
+                    server,
+                    live.policy.disable_penalties,
+                    cap_connections,
+                    &mut checked,
+                );
+                match lease.await {
+                    Ok(delayed) => waited |= delayed,
                     Err(status) => {
                         self.close_idle(server);
                         return Response::error("Provider is busy", status);
@@ -1366,21 +1412,49 @@ impl ProviderConnections {
         })
     }
 
-    /// Asks the original object for this object's connections, unless it did so just now, and
-    /// returns whether it asked. The error is the status to answer the batch with, which is 404
-    /// when the original object runs a version without leases.
+    /// Asks the original object for this object's connections, unless it did so just now for the
+    /// same account, endpoint and `unpenalized` policy, and returns whether that took any time.
+    /// The batch's own last answer counts too, so that waiting batches of two accounts do not ask
+    /// in turns: `checked` holds the `refusals` it came after and until when it counts. The error
+    /// is the status to answer the batch with, which is 404 when the original object runs a
+    /// version without leases.
     async fn renew_lease(
         &self,
         batch: &Batch,
         server: &config::Server,
+        unpenalized: bool,
         cap: u8,
+        checked: &mut (u32, u64),
     ) -> std::result::Result<bool, u16> {
-        let mut asked = false;
-        while self.held.get().1 <= worker::Date::now().as_millis() {
+        let keys = Cooldown::new(server);
+        let mut waited = false;
+        loop {
+            // The answer that another batch waits for may do for this one too.
+            if self.asking.try_lock().is_none() {
+                drop(self.asking.lock().await);
+                waited = true;
+            }
+            let now = worker::Date::now().as_millis();
+            let same = self
+                .held_for
+                .borrow()
+                .as_ref()
+                .is_some_and(|(held, ignored)| {
+                    held.account == keys.account
+                        && held.endpoint == keys.endpoint
+                        && *ignored == unpenalized
+                });
+            let refusals = self.refusals.get();
+            let own = checked.0 == refusals && now < checked.1;
+            if (same || own) && now < self.held.get().1 {
+                return Ok(waited);
+            }
             self.ask_lease(batch, server, cap, None).await?;
-            asked = true;
+            self.held_for
+                .replace(Some((Cooldown::new(server), unpenalized)));
+            *checked = (refusals, worker::Date::now().as_millis() + shards::LEASE_MS);
+            waited = true;
         }
-        Ok(asked)
     }
 
     async fn ask_lease(
@@ -1395,6 +1469,9 @@ impl ProviderConnections {
         // Until the answer is here this object opens no more sockets than it reports.
         let holding = self.holding() as u16;
         self.held.set((holding, 0));
+        // This counts as refused until the lease is here, however it fails.
+        let refusals = self.refusals.get();
+        self.refusals.set(refusals + 1);
         let cooldown = failure.and_then(|(failure, policy)| {
             let keys = Cooldown::new(server);
             let (key, length) = keys.penalty(policy, failure, LimitScope::Account)?;
@@ -1436,7 +1513,15 @@ impl ProviderConnections {
                 renew = 0;
             }
         }
+        if self.refusals.get() == refusals + 1 {
+            self.refusals.set(refusals);
+        } else {
+            // The original object may have answered before the owner's command.
+            renew = 0;
+        }
         self.held.set((granted, renew));
+        // `renew_lease` notes whom it asked for. The answer to a report is for no other batch.
+        self.held_for.take();
         Ok(())
     }
 
@@ -1593,6 +1678,7 @@ impl ProviderConnections {
         let server = server.with_proxy(settings.outbound_proxy.as_ref());
         let server = server.as_ref();
         self.held.take();
+        self.refusals.set(self.refusals.get() + 1);
         let storage = self.state.storage();
         let keys = Cooldown::new(server);
         let now = worker::Date::now().as_millis();
@@ -1694,7 +1780,7 @@ impl ProviderConnections {
                                                 let bytes = body.len();
                                                 Some(serde_json::json!({
                                                     "bytes": bytes, "elapsed_ms": elapsed_ms,
-                                                    "mb_s": (elapsed_ms != 0).then(|| bytes as f64 / elapsed_ms as f64 / 1000.0),
+                                                    "mb_s": (elapsed_ms != 0).then_some(bytes as f64 / elapsed_ms as f64 / 1000.0),
                                                 }))
                                             }
                                             Some(Err(NntpError::Unavailable(_))) => {
@@ -1800,6 +1886,7 @@ enum LimitScope {
 }
 
 struct Cooldown {
+    /// A refused login. It holds back only that password, so that a corrected one works at once.
     account: String,
     /// The connection limit of a job that stopped. Its account may have been replaced by one
     /// that has connections left, so this holds back only the account that met the limit.
@@ -1834,8 +1921,12 @@ impl Cooldown {
     fn new(server: &config::Server) -> Self {
         let endpoint = format!("{}:{}", server.host_key(), server.port);
         let account = crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()));
+        let login = Sha256::new_with_prefix(LOGIN_KEY.get())
+            .chain_update(&account)
+            .chain_update(&server.login.password)
+            .finalize();
         Self {
-            account: format!("account:{account}"),
+            account: format!("account:{}", crate::pipeline::hex_bytes(&login)),
             limit: format!("limit:{account}"),
             endpoint: format!("endpoint:{endpoint}"),
             manual: format!("manual:{endpoint}"),
@@ -2237,7 +2328,9 @@ struct BatchResult {
     blocked: bool,
     unavailable: bool,
     untested: bool,
-    quota: bool,
+    /// The provider's live settings kept it from reading: its quota is used up, it is switched
+    /// off, or it does not keep articles this old.
+    refused: bool,
 }
 
 struct LaneProvider {
@@ -2261,6 +2354,8 @@ impl LaneProvider {
             }
             _ => {
                 let live = source.db.live_controls().await?;
+                let mut generations = source.generations.borrow_mut();
+                generations.observe(source.servers, &live);
                 config::decode_cached(source.env, "live", live.sealed)?
             }
         };
@@ -2284,7 +2379,7 @@ impl LaneProvider {
                 blocked: true,
                 unavailable: false,
                 untested: false,
-                quota: false,
+                refused: false,
             });
         }
         let client = self
@@ -2294,6 +2389,7 @@ impl LaneProvider {
             .map(|(_, client)| client);
         let charged = Cell::new(crate::provider_usage::Transfer::default());
         let ids = ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let generation = source.counter_generation(index).await;
         let ReadBatch {
             envelope,
             output,
@@ -2342,7 +2438,7 @@ impl LaneProvider {
                 Reply::Missing
             })
             .collect();
-        add_stats(server, &counters);
+        source.counters.add(server, generation, &counters);
         let bytes = u64::from(envelope.batch.wire_bytes);
         if let Some(ms) = envelope.batch.wire_ms {
             crate::meter::wire(bytes, u64::from(ms));
@@ -2353,7 +2449,7 @@ impl LaneProvider {
             blocked: envelope.batch.blocked,
             unavailable: envelope.batch.unavailable,
             untested: envelope.batch.blocked && envelope.batch.unavailable,
-            quota: false,
+            refused: false,
         })
     }
 }
@@ -2390,7 +2486,12 @@ async fn fetch_batch(
         "articles"
     };
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
-    let mut result = loop {
+    let (mut result, generation) = loop {
+        let generation = if batch.stat {
+            0
+        } else {
+            source.counter_generation(server).await
+        };
         crate::meter::service_call();
         let result = if source.providers {
             provider_batch(source.env, target, route, &body, batch.shard).await
@@ -2410,7 +2511,7 @@ async fn fetch_batch(
             429 => {}
             // Halfway through a deploy or a revert the provider object can be older than this lane.
             404 if source.share > 1 && !waited => {}
-            _ => break result,
+            _ => break (result, generation),
         }
         source
             .wait(1_000)
@@ -2424,7 +2525,7 @@ async fn fetch_batch(
             blocked: true,
             unavailable: false,
             untested: false,
-            quota: false,
+            refused: true,
         });
     }
     if matches!(result.status_code(), 409 | 423 | 503) {
@@ -2434,7 +2535,7 @@ async fn fetch_batch(
             blocked: result.status_code() != 409,
             unavailable: result.status_code() == 503,
             untested: result.status_code() != 409,
-            quota: result.status_code() == 423,
+            refused: result.status_code() == 423,
         });
     }
     if result.status_code() != 200 {
@@ -2449,13 +2550,13 @@ async fn fetch_batch(
         let (envelope, bodies, counters) =
             decode_batch(source.env, &mut payload, ids.len(), batch.stat).await?;
         if !batch.stat {
-            add_stats(&source.servers[server], &counters);
+            source.counters.add(target, generation, &counters);
         }
         (envelope, bodies.into_iter())
     } else {
         let mut envelope = payload.header::<Envelope<ArticleMeta>>().await?;
         if let Some(counters) = envelope.counters.take() {
-            add_stats(&source.servers[server], &counters);
+            source.counters.add(target, generation, &counters);
         }
         (envelope, Vec::new().into_iter())
     };
@@ -2494,7 +2595,7 @@ async fn fetch_batch(
         blocked: envelope.blocked,
         unavailable: envelope.unavailable,
         untested: envelope.blocked && envelope.unavailable,
-        quota: false,
+        refused: false,
     })
 }
 
@@ -2517,7 +2618,7 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
         batch.blocked |= part.blocked;
         batch.unavailable |= part.unavailable;
         batch.untested |= part.untested;
-        batch.quota |= part.quota;
+        batch.refused |= part.refused;
     }
     batch
 }
@@ -2574,7 +2675,7 @@ async fn retry_part(
         batch.blocked = retry.blocked;
         batch.unavailable = retry.unavailable;
         batch.untested = retry.untested;
-        batch.quota = retry.quota;
+        batch.refused = retry.refused;
         for (position, reply) in positions.into_iter().zip(retry.replies) {
             batch.replies[position] = reply;
         }
@@ -2590,7 +2691,36 @@ struct DownloadControls {
     settings: Rc<config::Settings>,
 }
 
+/// The counter reset generation of each server, as of `read_at`.
+#[derive(Default)]
+struct CounterGenerations {
+    read_at: u64,
+    servers: [u32; config::MAX_SERVERS],
+}
+
+impl CounterGenerations {
+    fn observe(&mut self, servers: &[config::Server], live: &crate::db::LiveControls) {
+        if live.read_at < self.read_at {
+            return;
+        }
+        for (generation, server) in self.servers.iter_mut().zip(servers) {
+            let name = format!("{}:{}", server.host_key(), server.port);
+            *generation = live
+                .counter_resets
+                .lines()
+                .filter_map(|line| line.rsplit_once('='))
+                .find(|(reset, _)| *reset == name)
+                .and_then(|(_, generation)| generation.parse().ok())
+                .unwrap_or(0);
+        }
+        self.read_at = live.read_at;
+    }
+}
+
 struct ArticleSource<'a> {
+    counters: &'a StepCounters,
+    generations: RefCell<CounterGenerations>,
+    reading_generations: Mutex<()>,
     service: Fetcher,
     env: &'a Env,
     db: &'a Db,
@@ -2632,6 +2762,25 @@ fn shared_limit(limit: u32, share: u32) -> u32 {
 }
 
 impl ArticleSource<'_> {
+    /// The generation to count a batch in, checked right before the batch is sent. It is read again
+    /// once a control refresh (five seconds) has passed since the last successful read started. That
+    /// is a refresh interval, not a bound on its age: after a reset, a slow answer or repeated errors
+    /// can leave batches uncounted until a fresh read succeeds. Batches that wait together share one
+    /// read.
+    async fn counter_generation(&self, server: usize) -> u32 {
+        let _reading = self.reading_generations.lock().await;
+        let age = worker::Date::now()
+            .as_millis()
+            .saturating_sub(self.generations.borrow().read_at);
+        if age >= self.control_refresh_ms() {
+            match self.db.live_controls().await {
+                Ok(live) => self.generations.borrow_mut().observe(self.servers, &live),
+                Err(_) => observability::note("counter_generation_read_failed"),
+            }
+        }
+        self.generations.borrow().servers[server]
+    }
+
     fn control_refresh_ms(&self) -> u64 {
         let interval = Duration::from_millis(CONTROL_REFRESH_MS);
         crate::runtime::poll_interval(self.env, interval).as_millis() as u64
@@ -2647,6 +2796,7 @@ impl ArticleSource<'_> {
                 .await
                 .map_err(|_| download_error("could not read the bandwidth limit"))?,
         };
+        self.generations.get_mut().observe(self.servers, &live);
         let settings = config::decode_cached(self.env, "live", live.sealed)
             .map_err(|_| download_error("could not read the bandwidth limit"))?;
         let bandwidth = settings.bandwidth(live.speed_limit, now);
@@ -2721,29 +2871,29 @@ impl ArticleSource<'_> {
     ) -> nzb_storage::Result<VecDeque<Option<Fetched>>> {
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
         let mut remaining = articles.len();
-        let mut rechecked_open_quota = false;
+        let mut rechecked = false;
         loop {
-            let (errors, quota) = self
+            let (errors, refused) = self
                 .fetch_waves(segments, progress, &mut articles, &mut remaining)
                 .await?;
-            if remaining == 0
-                || !articles
-                    .iter()
-                    .zip(errors)
-                    .any(|(article, failed)| article.is_none() && failed)
+            if refused && remaining != 0 {
+                let state = self.refresh_controls().await?;
+                if state.quota_reached || !state.available.contains(&true) {
+                    self.controls().await?;
+                    rechecked = false;
+                    continue;
+                }
+                if !rechecked {
+                    rechecked = true;
+                    continue;
+                }
+            }
+            if !articles
+                .iter()
+                .zip(errors)
+                .any(|(article, failed)| article.is_none() && failed)
             {
                 return Ok(articles.into());
-            }
-            if quota {
-                if self.refresh_controls().await?.quota_reached {
-                    self.controls().await?;
-                    rechecked_open_quota = false;
-                    continue;
-                }
-                if !rechecked_open_quota {
-                    rechecked_open_quota = true;
-                    continue;
-                }
             }
             return Err(download_error(
                 "provider errors prevented confirming whether some articles are missing",
@@ -2759,7 +2909,7 @@ impl ArticleSource<'_> {
         remaining: &mut usize,
     ) -> nzb_storage::Result<(Vec<bool>, bool)> {
         let mut errors = vec![false; segments.len()];
-        let mut quota = false;
+        let mut refused = false;
         let mut tiers: Vec<_> = self.servers.iter().enumerate().collect();
         tiers.sort_by_key(|(_, server)| server.tier);
         let mut attempted = vec![0u8; segments.len()];
@@ -2769,7 +2919,7 @@ impl ArticleSource<'_> {
                 break;
             }
             if self.policy.parallel_peers && peers.len() > 1 {
-                let (peer_quota, received) = self
+                let (peer_refused, received) = self
                     .fetch_peers(
                         peers,
                         segments,
@@ -2780,7 +2930,7 @@ impl ArticleSource<'_> {
                         &mut blocked_peers,
                     )
                     .await?;
-                quota |= peer_quota;
+                refused |= peer_refused;
                 *remaining -= received;
             }
             for &(index, server) in peers {
@@ -2819,7 +2969,7 @@ impl ArticleSource<'_> {
                     if self.cancel.is_cancelled() {
                         return Err(StorageError::Cancelled);
                     }
-                    quota |= response.quota;
+                    refused |= response.refused;
                     for (&position, reply) in wave.iter().zip(response.replies) {
                         match reply {
                             Reply::Received(article) => {
@@ -2853,7 +3003,7 @@ impl ArticleSource<'_> {
                 }
             }
         }
-        Ok((errors, quota))
+        Ok((errors, refused))
     }
 
     #[allow(
@@ -2870,7 +3020,7 @@ impl ArticleSource<'_> {
         attempted: &mut [u8],
         blocked: &mut [bool; config::MAX_SERVERS],
     ) -> nzb_storage::Result<(bool, usize)> {
-        let mut quota = false;
+        let mut refused = false;
         let mut received = 0;
         let pending: Vec<_> = articles
             .iter()
@@ -2917,7 +3067,7 @@ impl ArticleSource<'_> {
             let mut untested = 0u8;
             for (((index, server), positions), response) in groups.into_iter().zip(responses) {
                 required_failed |= response.unavailable && server.policy.required;
-                quota |= response.quota;
+                refused |= response.refused;
                 bytes[index] += response.bytes;
                 blocked[index] |= response.blocked;
                 if response.untested {
@@ -2961,7 +3111,7 @@ impl ArticleSource<'_> {
                 return Err(download_error("a required provider is unavailable"));
             }
         }
-        Ok((quota, received))
+        Ok((refused, received))
     }
 
     async fn throttle(
@@ -2985,7 +3135,7 @@ impl ArticleSource<'_> {
                 remaining.div_ceil(u64::from(limit))
             };
             let delay = global_delay.max(deadline.saturating_sub(now));
-            flush_stats(self.db, false).await;
+            self.counters.flush_due(self.db).await;
             if wire_bytes != 0 && rate_sample_due(self.id, now) {
                 let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay)
                     * u64::from(self.share);
@@ -3096,7 +3246,7 @@ impl FileStream<'_> {
         let mut body = Vec::with_capacity(PART_SIZE);
         let mut crc = PartCrc::new(tracked && !self.cursor.partial);
         let appended = self.append(&mut body, &mut crc, more_parts).await;
-        flush_stats(self.source.db, appended.is_err()).await;
+        self.source.counters.flush_due(self.source.db).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
         Ok((body, done, crc))
     }
@@ -3360,6 +3510,9 @@ impl<'a> ArticleSource<'a> {
             stat,
             cancel: &context.cancel,
             controls: None,
+            counters: &context.counters,
+            generations: RefCell::default(),
+            reading_generations: Mutex::new(()),
             next_peer: 0,
             snapshot: context.snapshot_digest(),
             local: None,

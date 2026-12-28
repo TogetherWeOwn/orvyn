@@ -122,4 +122,46 @@ test("migrations extend the base schema and keep the base code working", (t) => 
     assert.ok(run.stdout.includes(`file=workers/control/migrations/${file}::`), run.stdout);
   }
   assert.match(run.stdout, /drops column "legacy_note"/);
+
+  // A search that Git could not do says nothing about the live code.
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  mkdirSync(join(repo, "bin"));
+  writeFileSync(join(repo, "bin/git"), `#!/bin/sh\n[ "$1" = grep ] && exit 128\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  env.PATH = `${join(repo, "bin")}:${env.PATH}`;
+  const failed = checkHead();
+  assert.notEqual(failed.status, 0);
+  assert.doesNotMatch(failed.stdout, /file\(s\) checked\.$/m);
+});
+
+// A kept column can refuse the new code's inserts in more ways than a check can list, so not even a refused drop comes out.
+test("a migration on main can't be edited or removed", (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "edit-migration-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+  const git = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, env, encoding: "utf8" }).trim();
+  const file = "workers/control/migrations/0002_change.sql";
+  const add = "ALTER TABLE users ADD COLUMN reader_key TEXT;\n";
+  const before = `${add}ALTER TABLE users DROP COLUMN legacy;\n`;
+  mkdirSync(dirname(join(repo, file)), { recursive: true });
+  writeFileSync(join(repo, file), before);
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  for (const [after, status] of [
+    [`-- Only a comment.\n${before}`, 0],
+    [add, 1],
+    ["-- The drop comes later.\n", 1],
+    ["", 1],
+    [null, 1],
+    [before.replace("TEXT", "INTEGER"), 1],
+  ]) {
+    if (after === null) rmSync(join(repo, file));
+    else writeFileSync(join(repo, file), after);
+    git("add", "-A");
+    git("commit", "-qm", "edit");
+    const run = spawnSync(process.execPath, [join(__dirname, "check-migrations.cjs"), base], { cwd: repo, env, encoding: "utf8" });
+    assert.equal(run.status, status, `${after}\n${run.stdout}${run.stderr}`);
+    if (status) assert.match(run.stdout, /^::error file=workers\/control\/migrations\/0002_change\.sql::.*Restore the applied migration/m);
+  }
 });
