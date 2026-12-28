@@ -696,9 +696,6 @@ class FakeS3:
         data = self.objects[(bucket, key)]
         return len(data), hashlib.sha256(data).hexdigest()
 
-    def delete(self, bucket, key):
-        self.objects.pop((bucket, key), None)
-
 
 class FakeWorld:
 
@@ -736,9 +733,13 @@ class FakeWorld:
     def serving(self, script):
         return [("v1", 100, "a" * 40)]
 
-    def r2_grant(self, buckets, label):
+    def r2_grant(self, buckets, label, seconds):
         from contextlib import nullcontext
         return nullcontext(self.s3)
+
+    def delete_object(self, bucket, key):
+        self.calls.append(("delete object", key))
+        self.s3.objects.pop((bucket, key), None)
 
     def sql(self, database, query, *params):
         if "AS output_prefix" in query:
@@ -824,7 +825,7 @@ class FakeWorld:
             self.calls.append(("del_files", params.get("del_files")))
             if params.get("del_files"):
                 for key in list(self.s3.list(self.plan.completed_bucket, job["output"][len("/complete/"):])):
-                    self.s3.delete(self.plan.completed_bucket, key)
+                    self.s3.objects.pop((self.plan.completed_bucket, key))
         return {}
 
     def submit(self, name, nzb, priority=0, proof_fixture=None):
@@ -1015,7 +1016,7 @@ class ReadbackTest(unittest.TestCase):
         self.assertTrue(all(result["ok"] for result in results))
 
     def test_reports_missing_and_unexpected_objects_before_streaming(self):
-        self.s3.delete(self.bucket, "second/b.bin")
+        self.s3.objects.pop((self.bucket, "second/b.bin"))
         self.s3.objects[self.bucket, "second/stray.bin"] = b"unexpected"
         with patch.object(self.run, "guard"), patch.object(self.s3, "sha256") as checksum:
             with self.assertRaisesRegex(proof.ProofFailure, r"missing \['second/b.bin'\], unexpected \['second/stray.bin'\]"):
@@ -1157,7 +1158,7 @@ class RunTest(unittest.TestCase):
                 crashed.configure(FakeLease(None, None, None).open({}, 1))
                 world.config["servers"].append({"host": "new", "port": 563, "enabled": True})
                 state = __import__("json").loads((Path(tmp) / "run" / "state.json").read_text())
-                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                world.r2_grant = lambda buckets, label, seconds: __import__("contextlib").nullcontext(world.s3)
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run",
                                     state=state).recover()
             finally:
@@ -1202,6 +1203,28 @@ class RecoveryJournalTest(unittest.TestCase):
               patch.object(prodproof.target_api, "Target", return_value=world), redirect_stdout(output)):
             status = prodproof.main(["recover", str(crashed.directory.parent)])
         return status, output.getvalue()
+
+    def test_large_recovery_audits_every_key_before_expiry(self):
+        members = {f"{i}.bin": b"x" for i in range(4000)}
+        with patch.object(fixtures, "_members", return_value=members):
+            run, world = self.crashed_run()
+        keys = [key for _, key in world.s3.objects if not key.startswith("_")]
+        world.journaled[run.jobs["zip"]] = keys
+        checked = []
+
+        def uploads(bucket, prefix):
+            # Two sequential 250 ms listings per scope.
+            if len(checked) * 0.5 >= world.r2_grant.call_args.args[2]:
+                raise cloud.HttpError("GET", "uploads", 403)
+            checked.append(prefix)
+            return []
+
+        world.s3.uploads = uploads
+        with patch.object(origin, "Lease", return_value=Mock(state={}, retire=list)):
+            status, output = self.recover("cli", run, world)
+        self.assertEqual(status, 0, output)
+        self.assertTrue(set(keys).issubset(checked))
+        self.assertEqual(world.s3.objects, {})
 
     def test_recovers_legacy_journal_twice(self):
         for entry in ("cli", "locked"):
@@ -1357,7 +1380,7 @@ class SafetyTest(unittest.TestCase):
     def test_r2_grant_is_revoked_after_a_lost_create_and_verified_gone(self):
         cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
         cf.account, cf.call, cf.revoke_tokens = "acct", Mock(side_effect=ConnectionError("lost")), Mock()
-        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x"):
+        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x", 60):
             pass
         cf.revoke_tokens.assert_called_once_with("x")
         cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
@@ -1501,12 +1524,13 @@ class RoundTwoTest(RunTest):
                 job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
                 crashed.journal(jobs={"zip": job})
 
-                def refused(buckets, label):
+                def refused(buckets, label, seconds):
                     raise RuntimeError("HTTP 429")
                 world.r2_grant = refused
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
             finally:
                 origin.Lease = original
+        self.assertNotIn((world.plan.completed_bucket, f"_indexes/{job}.nzb"), world.s3.objects)
         self.assertFalse(receipt["ok"])
         self.assertEqual(world.paused, 0)
         self.assertEqual([s["host"] for s in world.config["servers"]], ["real"])
@@ -1540,7 +1564,7 @@ class RoundTwoTest(RunTest):
                 for key in list(world.s3.objects):
                     if job in key[1] and not key[1].startswith("_indexes/"):
                         world.s3.objects.pop(key)
-                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                world.r2_grant = lambda buckets, label, seconds: __import__("contextlib").nullcontext(world.s3)
                 with patch.object(proof.time, "sleep", lambda _: world.jobs[job].update(cleanup=0)):
                     receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
             finally:

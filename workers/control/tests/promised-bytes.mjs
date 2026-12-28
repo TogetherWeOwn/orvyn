@@ -129,7 +129,7 @@ export async function promisedBytesSmoke(context) {
       check(`${name} with two checksums beside a ${state} film`, [...base, { name, body: film, sizes: five, lost: 1, sums: "w---o" }, ...pair], true);
       for (const [lost, sums] of [[4, "w----"], [0, "-w---"], [3, "----w"], [2, "wwwww"]]) {
         check(`${name} without article ${lost} and film checksums ${sums} beside a ${state} film`,
-          [...base, { name, body: film, sizes: five, lost, sums }, ...pair], name !== "FILM.BIN");
+          [...base, { name, body: film, sizes: five, lost, sums }, ...pair]);
       }
     }
   }
@@ -152,7 +152,7 @@ export async function promisedBytesSmoke(context) {
     }
   }
   for (const lost of [0, 2, 4]) {
-    check(`scrambled film without article ${lost} and with its checksum`, [{ name: scrambled, body: film, sizes: five, lost, sums: "wwwww" }, ...pair], true);
+    check(`scrambled film without article ${lost} and with its checksum`, [{ name: scrambled, body: film, sizes: five, lost, sums: "wwwww" }, ...pair]);
     check(`scrambled film without article ${lost}`, [{ name: scrambled, body: film, sizes: five, lost }, ...pair], true);
   }
 
@@ -210,13 +210,13 @@ export async function promisedBytesSmoke(context) {
   for (const names of [["a", "b"], ["a", "y"], ["z", "b"], ["z", "y"], ["y", "z"]]) {
     const [listed, summed] = names.map((letter, number) => ({ name: `${letter}-look.bin`, body: changed(reels[number + 1][1], 5_000), sizes: five, bare: [2] }));
     const list = Buffer.from(`${listed.name} ${crc32(listed.body).toString(16).padStart(8, "0")}\n`);
-    const lostStart = { name: reels[0][0], body: film, sizes: five, lost: 0, sums: "wwwww" };
+    const lostStart = { name: "m-copy.bin", body: film, sizes: five, lost: 0, sums: "wwwww" };
     for (const [title, downloads, refuse] of [
-      ["renamed incomplete file", [{ ...lostStart, name: "m-copy.bin" }, listed, { ...summed, sums: "----b" }, { name: "look.sfv", body: list }], true],
+      ["original name", [{ ...lostStart, name: reels[0][0] }, listed, { ...summed, sums: "----b" }, { name: "look.sfv", body: list }], false],
       ["proven", [lostStart, listed, { ...summed, sums: "----b" }, { name: "look.sfv", body: list }], false],
       ["without the SFV", [lostStart, listed, { ...summed, sums: "----b" }], true],
       ["without the checksum of a look-alike", [lostStart, listed, summed, { name: "look.sfv", body: list }], true],
-      ["without the checksum of the renamed incomplete file", [{ ...lostStart, name: "m-copy.bin", sums: "" }, listed, { ...summed, sums: "----b" }, { name: "look.sfv", body: list }], true],
+      ["without the checksum of the incomplete file", [{ ...lostStart, sums: "" }, listed, { ...summed, sums: "----b" }, { name: "look.sfv", body: list }], true],
     ]) check(`look-alikes ${names.join(" and ")} ${title}`, [...downloads, ...slices3], refuse, reels);
   }
 
@@ -265,7 +265,7 @@ export async function promisedBytesSmoke(context) {
       check(`${kind} with an unchecked article and ${title}`, [unchecked(body), enough, listed("film.bin", body)]);
       check(`${kind} with a lost article and ${title}`, [cut(body), enough, listed("film.bin", body)], other);
       check(`${kind} posted as holiday.bin with a lost article, the film's checksum and ${title}`,
-        [{ ...cut(film, "holiday.bin"), sums: "wwwww" }, enough, listed("holiday.bin", body)], true);
+        [{ ...cut(film, "holiday.bin"), sums: "wwwww" }, enough, listed("holiday.bin", body)], other);
       check(`film posted under a scrambled name and ${title} for that name of the ${kind}`, [{ name: scrambled, body: film }, enough, listed(scrambled, body)], other);
       check(`film posted under a scrambled name and ${title} for the name of the ${kind}`, [{ name: scrambled, body: film }, enough, listed("film.bin", body)], other);
       check(`whole film and ${title} of the ${kind}`, [whole, enough, listed("film.bin", body)], other);

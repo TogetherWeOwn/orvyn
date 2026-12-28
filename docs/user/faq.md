@@ -10,7 +10,7 @@ To the destination set in the dashboard: R2 or an external S3-compatible bucket.
 
 ## What happens when articles are missing?
 
-Orvyn repairs with PAR2 when enough recovery data exists and it can identify each damaged download. Otherwise, the job fails and publishes no files as completed output. A webhook can notify you of the failure. If the owner enables manual recovery, only an Admin with the active full API key can use the failed-output API to retrieve any files Orvyn retains under `/failed/` in R2. A missing article in a file with a different name can prevent recovery even if the whole-file checksum matches.
+Orvyn repairs with PAR2 when enough recovery data exists and it can identify each damaged download. Otherwise, the job fails and publishes no files as completed output. A webhook can notify you of the failure. If the owner enables manual recovery, only an Admin with the active full API key can use the failed-output API to retrieve any files Orvyn retains under `/failed/` in R2. For a file posted under a scrambled name, recovery of a missing article requires a matching whole-file checksum and surviving data that agrees with the repaired file.
 
 If no article of a file listed in the NZB arrives, the job fails, even when PAR2 could rebuild that file. A damaged PAR2 volume can only be used if its articles carry a matching checksum of the whole volume. Some gaps in a volume are too large to verify even with that checksum.
 

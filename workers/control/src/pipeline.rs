@@ -1481,7 +1481,12 @@ impl Pipeline {
                     .db
                     .file_progress(&self.id, &progress, total, &journal, &counters)
                     .await;
-                if saved.is_err() {
+                if saved.is_err()
+                    && !matches!(
+                        context.db.has_checkpoint(&self.id, file_id, &journal).await,
+                        Ok(true)
+                    )
+                {
                     context.counters.restore(counters);
                 }
                 saved

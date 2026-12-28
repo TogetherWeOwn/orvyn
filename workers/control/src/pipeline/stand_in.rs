@@ -192,15 +192,13 @@ pub(super) async fn retire(
             let Some(finished) = files.get(&file.name).filter(|file| file.complete) else {
                 continue;
             };
-            // Even matching surviving bytes and a CRC cannot identify a missing article
-            // in a differently named post.
-            let named_like = posted == file.name
-                || first_16k == Some(file.first_16k) && posted.eq_ignore_ascii_case(&file.name);
-            if !download.complete && !posted.eq_ignore_ascii_case(&file.name) {
-                continue;
-            }
             let known = match loss.checksums[..] {
-                [] if named_like => false,
+                [] if posted == file.name
+                    || first_16k == Some(file.first_16k)
+                        && posted.eq_ignore_ascii_case(&file.name) =>
+                {
+                    false
+                }
                 [crc32]
                     if file
                         .checksum

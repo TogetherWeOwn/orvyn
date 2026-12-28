@@ -28,9 +28,15 @@ if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-m
 }
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
+  const { assertCorrectedPassword } = await import("./corrected-password.mjs");
+  await assertCorrectedPassword(process.argv[2]);
   await import("./warnings-batch.mjs");
+  const { assertStoppedLogin } = await import("./stopped-login.mjs");
+  await assertStoppedLogin(process.argv[2]);
   const { assertArticleBatches } = await import("./article-batches.mjs");
   await assertArticleBatches(process.argv[2]);
+  const { assertLaneAccount } = await import("./lane-account.mjs");
+  await assertLaneAccount(process.argv[2]);
   const { assertSocketMarker } = await import("./socket-marker.mjs");
   await assertSocketMarker(process.argv[2]);
   await import("../../par2-repair/tests/analytics.mjs");
@@ -904,8 +910,8 @@ async function outbound(request) {
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "counter-writes.example.net") {
-    const failed = await counterWrites?.(await request.json());
-    return new Response(null, { status: failed ? 500 : 204 });
+    const reply = await counterWrites?.(await request.json());
+    return new Response(null, { status: reply === "ask again" ? 202 : reply ? 500 : 204 });
   }
   if (url.hostname === "nntp-articles.example.net") {
     const id = await request.text();
@@ -6551,14 +6557,18 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ...["old.x64", "old.s+1"].map((name) => [`RAR set up to r99 and ${name}`,
       [...rarSet("rar", "r94", "r95", "r96", "r97", "r98", "r99"), post(sidecar, { name })], [rarOutput, [name, sidecar]], "3"]),
     ["different gzip with the same CRC32", gzipJob(different), null],
-    ["incomplete second post under another name", gzipJob(gzip), null],
+    ["incomplete second post under another name", gzipJob(gzip), [["backup.gz", gzip]]],
     ["lost article staged as matching zeros", [post(film, lostTail),
       post(par2Index([zeroTail]), { name: "zeros.par2" })], null],
-    ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], null],
-    ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], null],
-    ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], null],
+    ...[[1, false], [0, false], [1, true]].map(([lost, all]) => [
+      `scrambled 7z missing article ${lost}, scrambled parity ${all}`,
+      [post(packed[1], { sizes: [4_096, 4_096, packed[1].length - 8_192], lost, whole: packed[1] }),
+        post(par2Index([packed], 4_096, true), all ? {} : { name: "packed.par2" })], [packed]]),
+    ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
+    ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
+    ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
-      post(par2Index([note], 8_192, true), { name: "note.par2" })], null],
+      post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
     // Every article has the checksum. Without it, any other file can have the lost bytes.
     ...[true, false].map((summed) => [`scrambled volume with a lost end${summed ? "" : " and no checksum"}`,
       [post(changed(film, 18_000), { name: copy }), parity()[0], post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1,
@@ -6601,9 +6611,9 @@ async function damagedStartSmoke(bucket, published, fetched) {
     // The other file is taken for the film and repaired. The film itself is incomplete.
     // The second set sees only the repaired film.
     ["look-alike with the same start", [post(tail, { name: scrambled }), post(film, { ...lostStart, whole: film }),
-      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], null],
+      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], [...repaired, [scrambled, tail]]],
     ["incomplete look-alike with the same start", [post(tail, { ...lostTail, whole: tail }), ...parity()], null],
-    // Without a checksum the same ambiguity remains.
+    // Without the poster's checksum, the film and the look-alikes cannot be told apart.
     ["lost first article without a checksum", [post(film, lostStart), ...parity()], null],
     // These two posts differ at byte 18,000 only. That byte is lost, so the same bytes arrive.
     ["lost later article without a checksum", [post(film, lostTail), ...parity()], null],
@@ -6678,21 +6688,21 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ["whole film and another film.bin with a checksum", [post(film, { name: "holiday.bin" }), extra("film.bin", inGap(1), 1, "bbbbb"), ...parity()], null],
     ["two damaged films", [extra("film.bin", film, 1), extra("FILM.BIN", film, 3), ...parity()], null],
     ["damaged film and a proven copy", [extra("film.bin", film, 1), extra("holiday.bin", film, 3, "wwwww"), ...parity()], null],
-    ["checksummed film and an incomplete copy", [extra("film.bin", film, 1, "wwwww"), extra("holiday.bin", film, 3, "wwwww"), ...parity()], null],
+    ["proven film and a proven copy", [extra("film.bin", film, 1, "wwwww"), extra("holiday.bin", film, 3, "wwwww"), ...parity()], repaired],
     // The checksum is the one of the film, but a byte that arrived is not.
     ...["holiday.bin", "FILM.BIN"].flatMap((name) => [[0, 4, "w----"], [16_383, 1, "w----"], [17_000, 0, "-w---"], [19_999, [1, 2], "----w"]]
       .map(([at, lost, marks]) => [`${name} with another byte ${at} and the checksum of the film`,
         [post(film), extra(name, changed(film, at), lost, marks), ...parity()], null])),
     ["copy of the film with two checksums", [post(film), extra("holiday.bin", film, 1, "w---o"), ...parity()], null],
     ...[[4, "w----"], [0, "-w---"], [[1, 3], "----w"]].map(([lost, marks]) => [`copy of the film without article ${lost}`,
-      [post(film, { name: "film.bin" }), extra("holiday.bin", film, lost, marks), ...parity()], null]),
+      [post(film, { name: "film.bin" }), extra("holiday.bin", film, lost, marks), ...parity()], repaired]),
     // A name in another case is another name, unless the file begins like the film.
     ["damaged FILM.BIN without its first article", [extra("FILM.BIN", film, 0), ...parity()], null],
     ["other FILM.BIN without its first article", [extra("FILM.BIN", changed(film, 18_000), 0), ...parity()], null],
     ["film with zeros in its gap", [zeroGap("film.bin"), zeroSet()], [zeroFilm]],
     ["film with zeros in its gap and another checksum", [zeroGap("film.bin", [0x12345678]), zeroSet()], null],
     ["other name with zeros in its gap", [zeroGap("holiday.bin"), zeroSet()], null],
-    ["other name with zeros in its gap and a checksum", [zeroGap("holiday.bin", [crc32(zeroFilm[1])]), zeroSet()], null],
+    ["other name with zeros in its gap and a checksum", [zeroGap("holiday.bin", [crc32(zeroFilm[1])]), zeroSet()], [zeroFilm]],
     ["zeros in the gap of an extra film", [zeroGap("film.bin"), post(zeroFilm[1], { name: "holiday.bin" }), zeroSet()], null],
     ["damaged film with a checksum", [post(film, { ...lostStart, name: "film.bin", whole: film }), ...parity()], repaired],
     ...neighbours.flatMap(({ file, set }, order) => {
@@ -6730,10 +6740,11 @@ async function damagedStartSmoke(bucket, published, fetched) {
         ...known ? [[`other data in article ${lost} and checksums ${marks}`, files(other), null]] : []];
     }),
     ["scrambled film with a checksum on its second article",
-      [post(film, { ...lostStart, sums: [undefined, crc32(film)], raw: true }), ...parity()], null],
+      [post(film, { ...lostStart, sums: [undefined, crc32(film)], raw: true }), ...parity()], repaired],
     ...[[film, repaired], [otherStart, null]].map(([body, expected]) => [`${expected ? "film" : "look-alike"} with a checksum on its second article`,
       [post(body, { ...lostStart, name: "film.bin", sums: [undefined, crc32(body)], raw: true }), ...parity()], expected]),
-    ["film with two checksums", [post(film, { ...lostStart, name: "film.bin", sums: [undefined, crc32(film), 0x12345678], raw: true }), ...parity()], null],
+    ["named film with two checksums", [post(film, { ...lostStart, name: "film.bin", sums: [undefined, crc32(film), 0x12345678], raw: true }), ...parity()], null],
+    ["film with two checksums", [post(film, { ...lostStart, sums: [undefined, crc32(film), 0x12345678], raw: true }), ...parity()], null],
     // The other data is lost too. The article after it has the checksum, or the length is not that of packets.
     ...[["another checksum", [4_500, 1_000, 3_000, 732], true], ["another length", [4_500, 1_000, 3_736], false]].map(([place, sizes, summed]) => {
       const body = Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, 3_000), volume[1].subarray(8_500), Buffer.alloc(summed ? 0 : 4)]);
@@ -6839,7 +6850,7 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ["volume", long, undefined, film, besideVolume],
     ["other data", foreign(long, longSizes, 17), undefined, null, besideVolume],
     ["volume with two checksums", long, 0x12345678, null, besideVolume],
-    ["copy", longFilm[1], undefined, null, besideFilm],
+    ["copy", longFilm[1], undefined, longFilm[1], besideFilm],
     ["other start", changed(longFilm[1], 100), undefined, null, besideFilm, longFilm[1]],
     ["other end", changed(longFilm[1], long.length - 100), undefined, null, besideFilm, longFilm[1]],
     ["copy with two checksums", longFilm[1], 0x12345678, null, besideFilm],
@@ -8551,6 +8562,7 @@ async function laneStatsSmoke(db) {
   await laneOwnershipSmoke(db, "interrupted");
   await delayedClaimSmoke(db);
   await counterFlushSmoke(db);
+  db = await checkpointResultSmoke(db);
 
   settings.servers = [{ ...inputConfig.servers[1], host: "abcdef01.proof.example.net", connections: 4 }];
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
@@ -8640,6 +8652,86 @@ async function delayedClaimSmoke(db) {
   assert.deepEqual(await readStepStats(db), stepStatsTotals([3_000]),
     "a batch sent after a delayed claim counts in the new generation");
   process.stdout.write("Batches sent after a delayed phase claim are counted\n");
+}
+
+// What a checkpoint write did, by what happens before its step hears about it. The provider's own
+// call log says how often the article was sent.
+async function checkpointResultSmoke(db) {
+  const seen = {};
+  for (const outcome of ["committed", "refused", "lost"]) {
+    for (const then of ["retry", "restart", "reset"]) {
+      const article = `step-stats-checkpoint-${outcome}-${then}`;
+      parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(4_000, 0x61)]);
+      let counts;
+      [db, counts] = await checkpointResult(db, outcome, then, index([article]), article);
+      seen[`${outcome}, ${then}`] = counts;
+    }
+  }
+  const data = Buffer.alloc(20 * 1024 * 1024 + 13, 0x61);
+  const segments = Array.from({ length: Math.ceil(data.length / segmentBytes) }, (_, i) => {
+    const body = data.subarray(i * segmentBytes, (i + 1) * segmentBytes);
+    parts.set(`<step-stats-checkpoint-parts-${i}>`, ["parts.bin", body, i * segmentBytes, data.length]);
+    return `<segment bytes="${body.length}" number="${i + 1}">step-stats-checkpoint-parts-${i}</segment>`;
+  });
+  const [, { sent, counted }] = await checkpointResult(db, "lost", "retry",
+    `<nzb><file poster="fixture" date="1" subject='"parts.bin" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`,
+    "step-stats-checkpoint-parts");
+  seen["lost, retry, first of three parts"] = { extra: counted - sent };
+  process.stdout.write(`Checkpoint results: ${JSON.stringify(seen)}\n`);
+  const once = { sent: 1, counted: 1, writes: 1 };
+  assert.deepEqual(seen, {
+    "committed, retry": once,
+    "committed, restart": once,
+    "committed, reset": { ...once, counted: 0 },
+    // The refused step reads the article again. A restart forgets the first read, a reset leaves it out.
+    "refused, retry": { sent: 2, counted: 2, writes: 3 },
+    "refused, restart": { sent: 2, counted: 1, writes: 2 },
+    "refused, reset": { sent: 2, counted: 1, writes: 3 },
+    "lost, retry": once,
+    "lost, restart": once,
+    "lost, reset": { ...once, counted: 0 },
+    "lost, retry, first of three parts": { extra: 0 },
+  });
+  process.stdout.write("A checkpoint that commits without its result being heard is counted once\n");
+  return db;
+}
+
+async function checkpointResult(db, outcome, then, nzb, article) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const held = deferredWrite();
+  let writes = 0;
+  counterWrites = async (event) => {
+    if (event.kind !== "write" || !event.counters) return false;
+    if (!event.committed) {
+      writes += 1;
+      if (writes > 1) return false;
+      if (outcome !== "refused") return "ask again";
+    }
+    held.reached.resolve();
+    await held.release.promise;
+    return outcome !== "committed";
+  };
+  const id = await addIndex(article, nzb, 0, { pp: "0" });
+  await reached(held.reached, "the checkpoint write");
+  assert.equal(await fileCheckpoint(db, id, 0) !== null, outcome !== "refused", `${article} is in the database unless refused`);
+  if (then === "restart") {
+    await mf.setOptions(miniflareOptions);
+    db = await mf.getD1Database("DB", "control");
+    // A local restart leaves the workflow where it was. Starting it over resumes from the checkpoints.
+    await (await (await mf.getBindings("control")).PIPELINE.get(id)).restart();
+  }
+  if (then === "reset") {
+    const { servers } = await api("/api/settings");
+    for (const { host, port } of servers) {
+      await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    }
+  }
+  held.release.resolve();
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  counterWrites = undefined;
+  const sent = calls.filter(([name]) => name.startsWith(`<${article}`)).length;
+  return [db, { sent, counted: (await readStepStats(db))?.articles_ok ?? 0, writes }];
 }
 
 // The 15 second write takes the counters of a part whose checkpoint is still being uploaded.
