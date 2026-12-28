@@ -4,15 +4,19 @@ How Orvyn ships. A merge to `main` changes nothing in production; a maintainer s
 
 ## Deploying
 
-A pull request merges only when the required `Check` is green and review is done. Start a deploy of the head of `main` once its own `Check` is green:
+A pull request merges only when the required `Check` is green and review is done. Once the head of `main` has its own green `Check`, tag that commit and start a deploy on the tag:
 
 ```sh
-gh workflow run deploy-production.yml --ref main
+tag=production-$(date -u +%Y%m%d-%H%M%S)
+gh api 'repos/{owner}/{repo}/git/refs' -f ref="refs/tags/$tag" -f sha="$(gh api 'repos/{owner}/{repo}/commits/main' --jq .sha)"
+gh workflow run deploy-production.yml --ref "$tag"
 ```
+
+The `production` environment gives its secrets only to a run on a `production-*` tag, and only the release app and organization owners can make or move one. So a run on `main`, also an old one that starts late, gets none of them.
 
 Nothing else starts `deploy-production.yml`. Before it changes anything, the run makes two checks:
 
-1. `.github/scripts/release-gate.sh` runs before the job reads a secret. It stops the run when `main` has moved on or its `Check` has not passed. Start a new run then, because a re-run keeps the old commit.
+1. `.github/scripts/release-gate.sh` runs before the job reads a secret. It stops the run when `main` has moved on or its `Check` has not passed. Tag the new head and start again then, because a re-run keeps the old commit.
 2. `scripts/shared-check live-base` asks Cloudflare which commit each Worker serves, also after a rollback by hand, and asks D1 which migrations it has. A deploy ships every merge since the live release, so all migrations that production lacks have to work with the serving code and with the new code.
 
 Then `.github/scripts/deploy-workers.sh` migrates and uploads. It marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. The run posts the `deploy / production` commit status the version tags follow and alerts `OPS_ALERT_WEBHOOK` when it fails. To undo a deploy, see [Recovering](#recovering).
@@ -47,7 +51,7 @@ Nothing has changed in production. The log names the reason:
 
 ## One-time setup
 
-1. Environment `production` holds `CLOUDFLARE_API_TOKEN`, `R2_S3_ACCESS_KEY_ID`, `R2_S3_SECRET_ACCESS_KEY`, `WEB_ANALYTICS_SITE_TOKEN`, `CLOUDFLARE_OBSERVABILITY_TOKEN` and `OPS_ALERT_WEBHOOK` as secrets and `CLOUDFLARE_ACCOUNT_ID` as a variable. Its only protection is a branch policy for `main`.
+1. Environment `production` holds `CLOUDFLARE_API_TOKEN`, `R2_S3_ACCESS_KEY_ID`, `R2_S3_SECRET_ACCESS_KEY`, `WEB_ANALYTICS_SITE_TOKEN`, `CLOUDFLARE_OBSERVABILITY_TOKEN` and `OPS_ALERT_WEBHOOK` as secrets and `CLOUDFLARE_ACCOUNT_ID` as a variable. Its only protection is a deployment policy that admits only `production-*` tags.
 2. Environment `staging` holds the non-production `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, the `WORKERS_DEV_SUBDOMAIN` variable and the test-site sweep key. Its branch policy admits `main` only; `preview.yml` runs from `main` (`pull_request_target`) and builds PR code in a job without secrets. Optional variables `PREVIEW_CF_ACCESS_TEAM_DOMAIN` and `PREVIEW_CF_ACCESS_AUD` put an Access application in front of previews; without them preview control denies requests.
 3. The `preview` label exists in the repository.
 4. Each workflow that uses `pull_request_target` has an [Actions policy](#actions-policies).
@@ -107,7 +111,7 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 
 ## Recovering
 
-- A failed deploy is never cancelled by a newer run. Fix the cause, then start `deploy-production.yml` again on `main`. A re-run keeps its old commit, so it stops when `main` has moved on.
+- A failed deploy is never cancelled by a newer run. Fix the cause, then tag `main` and start `deploy-production.yml` again. A re-run keeps its old commit, so it stops when `main` has moved on.
 - The deploy summary records each Worker's previous version and the D1 Time Travel bookmark taken before migrations. Roll a Worker back with `wrangler rollback <version> -c <config>`, and D1 with `wrangler d1 time-travel restore DB --bookmark <bookmark>` only when a migration must be undone. Rollback-safe migrations make the Worker rollback enough. Always name the version, because Wrangler otherwise picks one itself.
 - After `wrangler rollback` or `wrangler versions deploy`, run `wrangler deployments status -c <config>` and go on only when it shows the version you named, alone at 100%. Wrangler can end with success after you decline its prompt, with nothing changed.
 - Or merge a revert and deploy it. Do not merge one that takes Articles below its [rollback floor](#lease-reports). A revert of the change that made deploys manual (#417) brings back the deploy on every merge, so first run `gh workflow disable deploy-production.yml`.
@@ -152,7 +156,7 @@ git fetch origin main &&
   echo 'main is a bridge'
 ```
 
-If it is, run `deploy-production.yml` on `main`, which puts one new Articles version live at 100%, and check again. If it is not, or the live check still fails, leave Articles as it is and find the cause.
+If it is, [deploy `main`](#deploying) again, which puts one new Articles version live at 100%, and check again. If it is not, or the live check still fails, leave Articles as it is and find the cause.
 
 A deployment at 100% says which version new objects start, not which version each running object has. An older original object can remain until it restarts, and nothing reports that.
 
@@ -167,4 +171,4 @@ First set a speed limit above your line speed on the dashboard, such as `1000000
 - **When such a revert was merged anyway,** do not deploy it. Merge a PR that undoes it. If a run already deployed the revert, wherever it stopped, do not re-run it: deploy `main` with that PR. While `main` is a bridge, that run puts a bridge live again. Until then, a job without a speed limit can wait and then fail with a provider error; retry it afterwards.
 - **When a job already stands still on the older Control.** Only a different version frees it, so go forward. This brings the change you left back.
   1. Roll Control to its `Deployed` ID of the run that shipped the fix, with `--durable-objects-code-update-mode immediate`.
-  2. If the job still stands still, a provider object may hold its places too, so Articles needs a different version as well. Run `deploy-production.yml` on `main`, which uploads a new one.
+  2. If the job still stands still, a provider object may hold its places too, so Articles needs a different version as well. [Deploy `main`](#deploying) again, which uploads a new one.
