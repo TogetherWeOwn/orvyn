@@ -17,6 +17,8 @@ Production deploys the moment a PR merges, so the previous release must keep wor
 
 The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) catches the mechanical violations.
 
+A schema that the previous release can use does not make that release's own results correct. Before you merge #329, [empty the queue](./01_control-worker.md#deploying-the-par2-check-for-the-first-time).
+
 ## Version tags
 
 `release.yml` only labels what is live; it never deploys. Its header and inputs describe the nightly, stable and preview channels. Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies.
@@ -88,6 +90,7 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 - After `wrangler rollback` or `wrangler versions deploy`, run `wrangler deployments status -c <config>` and go on only when it shows the version you named, alone at 100%. Wrangler can end with success after you decline its prompt, with nothing changed.
 - Or merge a revert; it deploys like any other change. Do not merge one that takes Articles below its [rollback floor](#lease-reports).
 - `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
+- Do not go back to a version from before the PAR2 check (#329) while any job waits or runs, by hand or with a revert. That version can damage files on its own, so fix forward or follow [the steps for it](./01_control-worker.md#going-back-past-the-par2-check).
 - Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Articles has a [rollback floor](#lease-reports): do not take it back to a version without `lease-reports=1`.
 - `wrangler rollback` does not change the `deploy / production` status, so version tags keep following the last successful deploy until the next one; hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.

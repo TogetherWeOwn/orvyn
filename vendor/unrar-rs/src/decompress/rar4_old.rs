@@ -280,10 +280,13 @@ impl Rar4Decoder {
 
     pub(crate) fn decompress_reader_to_writer<R: Read, W: Write>(
         &mut self,
-        input: R,
+        mut input: R,
         unpacked_size: u64,
         writer: &mut W,
     ) -> RarResult<u64> {
+        // The decoders are large, and a generic reader puts a copy of each in the Worker for every kind
+        // of reader. They read 512 KiB at a time, so there are few indirect calls.
+        let input: &mut dyn Read = &mut input;
         match self {
             Self::V15(decoder) => decoder.decompress_reader_to_writer(input, unpacked_size, writer),
             Self::V20(decoder) => decoder.decompress_reader_to_writer(input, unpacked_size, writer),
@@ -293,7 +296,7 @@ impl Rar4Decoder {
 
     pub(crate) fn decompress_reader_to_writer_chunked<R: Read, F, W>(
         &mut self,
-        input: R,
+        mut input: R,
         unpacked_size: u64,
         first_volume_index: usize,
         shared_transitions: Arc<Mutex<Vec<super::VolumeTransition>>>,
@@ -303,6 +306,7 @@ impl Rar4Decoder {
         W: Write,
         F: FnMut(usize) -> RarResult<W>,
     {
+        let input: &mut dyn Read = &mut input;
         match self {
             Self::V15(decoder) => decoder.decompress_reader_to_writer_chunked(
                 input,

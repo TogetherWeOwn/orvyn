@@ -4,6 +4,7 @@ mod packets;
 mod repair;
 mod verify;
 mod verify_stripes;
+mod volumes;
 
 #[cfg(target_arch = "wasm32")]
 pub mod workers;
@@ -13,10 +14,11 @@ pub use packets::{probe_set_id, File, FileNames, RecoverySet, SliceChecksum};
 pub use repair::{InlineExecutor, PartJob, RepairPlan, Span, StripeExecutor, StripeJob};
 pub use verify::{BlockStatus, FileStatus, Verification};
 pub use verify_stripes::{
-    CheckedFile, DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
+    file_md5, CheckedFile, DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
 };
+pub use volumes::Damaged;
 
-use nzb_storage::{part_range, RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
+use nzb_storage::{part_range, RangeStore, StagedArtifact, StorageError};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -50,14 +52,12 @@ type Digest = [u8; 16];
 
 const WINDOW_READS: u64 = 4;
 const MIN_WINDOW_READ: u64 = 1024 * 1024;
-const INITIAL_WINDOW: u64 = 64 * 1024;
 
 struct Window<'a, S> {
     store: &'a S,
     artifact: &'a StagedArtifact,
     offset: u64,
     pieces: Vec<Vec<u8>>,
-    growth: Option<u64>,
 }
 
 impl<'a, S: RangeStore> Window<'a, S> {
@@ -67,14 +67,6 @@ impl<'a, S: RangeStore> Window<'a, S> {
             artifact,
             offset: 0,
             pieces: Vec::new(),
-            growth: None,
-        }
-    }
-
-    fn growing(store: &'a S, artifact: &'a StagedArtifact) -> Self {
-        Self {
-            growth: Some(INITIAL_WINDOW),
-            ..Self::new(store, artifact)
         }
     }
 
@@ -87,23 +79,15 @@ impl<'a, S: RangeStore> Window<'a, S> {
         }
         let held: u64 = self.pieces.iter().map(|piece| piece.len() as u64).sum();
         if position < self.offset || position - self.offset >= held {
-            let contiguous = position >= self.offset && position - self.offset == held;
-            let (offset, length) = match self.growth {
-                Some(next) => {
-                    let next = if contiguous { next } else { INITIAL_WINDOW };
-                    self.growth = Some((next * 2).min(MAX_RANGE_BYTES as u64));
-                    (position, remaining.min(next) as usize)
-                }
-                None => part_range(position, self.artifact.bytes()),
-            };
+            let (offset, length) = part_range(position, self.artifact.bytes());
             self.pieces = Vec::new();
             let piece = (length as u64).div_ceil(WINDOW_READS).max(MIN_WINDOW_READ);
-            let (store, key) = (self.store, self.artifact.key());
+            let (store, key, etag) = (self.store, self.artifact.key(), self.artifact.etag());
             self.pieces =
                 futures_util::future::try_join_all((0..length as u64).step_by(piece as usize).map(
                     |start| async move {
                         let bytes = piece.min(length as u64 - start) as usize;
-                        let data = store.read_range(key, offset + start, bytes).await?;
+                        let data = store.read_staged(key, etag, offset + start, bytes).await?;
                         if data.len() != bytes {
                             return Err(Error::from(StorageError::SizeMismatch {
                                 expected: bytes as u64,

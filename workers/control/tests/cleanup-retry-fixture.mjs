@@ -79,6 +79,7 @@ export class FixturePipeline extends WorkflowEntrypoint {
   async run(event, step) {
     if (event.payload.startsWith("job-second")) await step.waitForEvent("Hold the queue slot", { type: "finish" });
     if (event.payload === `job-${"failed".padEnd(22, "a")}`) return { output: null };
-    return { output: `default/${event.payload}` };
+    // Successful results need the current workflow version or the queue restarts the job.
+    return { output: `default/${event.payload}`, version: 2 };
   }
 }
