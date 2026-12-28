@@ -54,12 +54,16 @@ export async function reportFailures(wrangler, { lane = current, original = curr
   return results.flat();
 }
 
-/// Checks that a failed login holds back only its own account when the lane object that met it and
-/// the provider's original object run different versions. `older` is the directory of the articles
-/// build of a version from before cooldowns were reported. Without one, a lane object of this
-/// version stands in for the older lane objects. To check against a real one, build the older
-/// version's articles Worker as `.github/scripts/build-workers.sh` does, keep a copy of its
-/// `articles-build`, and run this from the root of a checkout whose own `articles-build` is built:
+/// Checks what a failed login holds back when the lane object that met it and the provider's
+/// original object run different versions. In the pairs below it is never an account that did not
+/// fail, but some reports start no cooldown. Not checked is an older original object that gets a
+/// refused login in `failure`, which can hold back another account.
+///
+/// `older` is the directory of the articles build of a version from before cooldowns were
+/// reported. Without one, a lane object of this version stands in for the older lane objects. To
+/// check against a real one, build the older version's articles Worker as
+/// `.github/scripts/build-workers.sh` does, keep a copy of its `articles-build`, and run this from
+/// the root of a checkout whose own `articles-build` is built:
 ///
 ///   node workers/control/tests/lease-rollout.mjs "$wrangler" "$older"
 export async function assertLeaseRollout(wrangler, older) {
@@ -68,15 +72,18 @@ export async function assertLeaseRollout(wrangler, older) {
     "older lane": { lane: older, legacy: !older },
     ...(older && {
       "older lane, original updated on its restart": { lane: older, original: older, restarted: current, only: ({ restarts }) => restarts },
+      "older original": { original: older },
+      "older original, updated on its restart": { original: older, restarted: current, only: ({ restarts }) => restarts },
+      "original rolled back on its restart": { restarted: older, only: ({ restarts }) => restarts },
     }),
   };
   const wrong = [];
-  let count = 0;
+  const verdicts = { right: 0, lost: 0 };
   for (const [order, builds] of Object.entries(orders)) {
-    const modern = order === "same version";
+    const modern = !builds.lane && !builds.legacy;
     for (const result of await reportFailures(wrangler, builds)) {
-      count += 1;
       const { kind, change, when, restarts, faults, stale, verdict, status, failed, stopped, report } = result;
+      verdicts[verdict] += 1;
       const check = (label, actual, expected) => {
         try {
           assert.deepEqual(actual, expected);
@@ -85,6 +92,18 @@ export async function assertLeaseRollout(wrangler, older) {
           wrong.push(`${name.filter(Boolean).join(", ")}: ${label} ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
         }
       };
+      // Original objects of an older version find a refused login nowhere but in `failure`.
+      if (modern) {
+        const named = { auth: [undefined, "Auth"], limit: [undefined, "Limit"], outage: ["Other", undefined] }[kind];
+        check("failure and refused login named", [report.failure, report.refused], named);
+      }
+      // The report always arrives after the restart.
+      const receiver = (restarts && builds.restarted) || builds.original;
+      if (modern && older && receiver === older) {
+        if (kind === "outage") check("cooldown is right or lost", ["right", "lost"].includes(verdict), true);
+        else check("cooldown", verdict, "lost");
+        continue;
+      }
       // An older lane object names only its settings. The original object knows them from the
       // database, or from before when it neither restarted nor read others for the job.
       const { stored, read } = changes[change];
@@ -93,12 +112,11 @@ export async function assertLeaseRollout(wrangler, older) {
       check("answer", status, faults ? 500 : stale ? 409 : 503);
       check("failed reads", failed.length > 0, faults > 0);
       if (modern && stale) check("stopped job's next batch", stopped, [409, []]);
-      // Original objects of an older version know no other way to learn of a failure.
-      if (modern) check("failure named", report.failure, { auth: "Auth", limit: "Limit", outage: "Other" }[kind]);
     }
   }
   assert.deepEqual(wrong, [], `lease rollout\n${wrong.join("\n")}`);
-  process.stdout.write(`Failed logins hold back only their own account in ${count} reports between versions\n`);
+  const { right, lost } = verdicts;
+  process.stdout.write(`Lease reports in the checked version pairs: ${right + lost} as expected, ${right} started the right cooldown, ${lost} started none\n`);
 }
 
 async function run(wrangler, kind, { lane, original, restarted, legacy }, chosen) {
