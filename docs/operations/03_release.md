@@ -24,18 +24,18 @@ Pull requests preview as test sites instead of a shared staging deploy ([00 · D
 A deploy migrates before the new version is live, so the previous release must keep working against the new schema. Ship a D1 change in two releases:
 
 1. **Expand.** Add tables, nullable columns and indexes. Give each new `NOT NULL` column a non-null default so the previous release can still insert rows. Release the code that uses them.
-2. **Contract.** Once no live code mentions a column or table, drop or rename it in its own PR.
+2. **Contract.** Once no live code mentions a column or table, drop or rename it in its own PR. Deploy the release that stopped using it before you merge that PR. Otherwise the next deploy finds the old code still live and refuses the drop.
 
 The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) compares with `main` and fails a pull request that breaks these rules. `main` can be ahead of production, so the deploy runs the same check against production.
 
-A migration on `main` stays as it is: put a change in a new file. The one exception is a drop that a deploy refused. It can be taken out of its file, as long as every other statement stays, because the new code can need any of them.
+A migration on `main` stays as it is: put a change in a new file.
 
 ### When the check stops a deploy
 
 Nothing has changed in production. The log names the reason:
 
-- **A migration drops or renames something that the code still uses.** Take only the `DROP TABLE` or `DROP COLUMN` out of that file and keep the file. Deploy that, then merge the drop again under the next number. First check two things: the new code names the columns in each `INSERT` into that table, and no foreign key or trigger of a kept table stops what it writes. A column that is `NOT NULL` without a default can't stay, so the `Migrations` check refuses that.
-- **A pending `CREATE` creates nothing.** Production already has something with that name, so D1 would skip the statement. The `Migrations` check refuses an edit of that file, so this needs a reviewed change to the check.
+- **A migration drops or renames something that the code still uses.** The drop was merged before the release that stopped using it was live, or a Worker was rolled back since. After a rollback, [put the newer version live again](#recovering) and start a new run. Otherwise the drop has to come out of its file. The `Migrations` check refuses every edit, so this needs a reviewed change to the check for that one file. That review runs the new code's inserts on the schema that keeps the column or table.
+- **A pending `CREATE` creates nothing.** Production already has something with that name, so D1 would skip the statement. This needs a reviewed change to the check too.
 - **A Worker serves a version that no deploy marked, or a commit that is not on `main`.** Somebody uploaded it or changed a variable by hand. [Roll back](#recovering) to a version from a deploy, then start again. Articles stays above its [rollback floor](#lease-reports).
 - **A migration had more than one text on `main`.** D1 records only the name of a migration, and the serving code lacks this one because a deploy stopped halfway. Compare the production schema and data with each text (`git log -p -- FILE`). Then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`.
 - **Production has a migration that this commit lacks.** Put the file back as it was.

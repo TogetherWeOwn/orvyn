@@ -148,11 +148,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: "24"
-
       - name: Check migrations are rollback-safe
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

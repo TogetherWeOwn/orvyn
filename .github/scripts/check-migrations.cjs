@@ -61,30 +61,6 @@ function findViolations(sql, isUsed) {
   return found;
 }
 
-// `after` may leave out drops of `before` and nothing else. Returns those drops, or null for any other edit.
-const statement = /(?:'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|[^;])+/g;
-const drop = new RegExp(String.raw`^(?:DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?${TABLE}|ALTER\s+TABLE\s+${TABLE}\s+DROP\s+(?:COLUMN\s+)?${NAME})$`, "i");
-function postponedDrops(before, after) {
-  const [old, kept] = [before, after].map((sql) => (stripComments(sql).match(statement) ?? []).map((text) => text.trim()).filter(Boolean));
-  const drops = [];
-  for (const text of old) {
-    const match = drop.exec(text);
-    if (kept[0] === text) kept.shift();
-    else if (match) drops.push({ table: match[1] ?? match[2], column: match[3] });
-    else return null;
-  }
-  return kept.length || !drops.length ? null : drops;
-}
-
-// The new code no longer fills a dropped column. SQLite can't lift its NOT NULL, so without a default each insert fails.
-function refusesInserts(files, drops) {
-  const { DatabaseSync } = require("node:sqlite");
-  const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: false });
-  for (const sql of files) db.exec(sql);
-  const columns = db.prepare('SELECT name, "notnull" AS required, dflt_value AS value, pk FROM pragma_table_info(?)');
-  return drops.filter(({ table, column }) => column && columns.all(table).some((c) => c.name.toLowerCase() === column.toLowerCase() && (c.required || c.pk) && c.value === null));
-}
-
 function git(...args) {
   return execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
@@ -125,21 +101,11 @@ function main(base) {
   const number = (file) => /^(\d{4})_[^/]+\.sql$/.exec(file.slice(MIGRATIONS.length))?.[1];
   const sql = (blob) => git("cat-file", "blob", blob);
   const statements = (blob) => stripComments(sql(blob)).trim();
-  const sorted = [...pending].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, blob]) => blob);
   let last = "0000";
   for (const [file, blob] of applied) {
     const current = pending.get(file);
     if (!current || (current !== blob && statements(current) !== statements(blob))) {
-      const drops = current && postponedDrops(sql(blob), sql(current));
-      if (!drops) {
-        fail(file, "Restore the migration and put schema changes in a new numbered file. Only a drop can be taken out.");
-      } else {
-        for (const { table, column } of refusesInserts(sorted.map(sql), drops)) {
-          fail(file, `"${table}.${column}" is NOT NULL without a default, so the new code can't insert rows while it stays.`);
-        }
-        // Main can be ahead of production. The deploy compares the schema with production and stops if this one was applied.
-        console.log(`::warning file=${file}::A drop is postponed. If production applied it, the next deploy stops.`);
-      }
+      fail(file, "Restore the applied migration and put schema changes in a new numbered file.");
     }
     pending.delete(file);
     last = number(file) ?? last;
@@ -159,4 +125,4 @@ function main(base) {
 
 if (require.main === module) process.exit(main(process.argv[2]));
 
-module.exports = { findViolations, postponedDrops };
+module.exports = { findViolations };
