@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Usage: live-release.sh [WORKER[:SOURCE] ...]
-# Prints every commit that can be the live release: the newest one on main whose production deploy succeeded, each later
-# one whose deploy may have changed production, and the ones that the named Workers serve. A deploy can leave its code
-# live when a smoke test fails or its status is lost. A deploy ships every merge since the newest release, so its
-# migrations have to work with all of that code.
-# Needs the full history and GH_TOKEN with `actions: read` and `statuses: read`, and for Workers CLOUDFLARE_ACCOUNT_ID and
-# CLOUDFLARE_API_TOKEN. Anything it cannot read stops the release.
+# Usage: live-release.sh [WORKER[:SOURCE] ...]. Prints every commit that can be the live release, because a deploy ships
+# every merge since then and its migrations have to work with all of that code: the newest successful deploy, each later
+# one that may have changed production, and what the named Workers serve. Anything it cannot read stops the release.
+# Needs the full history, GH_TOKEN (`actions: read`, `statuses: read`), CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
 set -euo pipefail
 trap 'echo "::error::Could not find out which release is live." >&2' ERR
 api="repos/$GITHUB_REPOSITORY"
