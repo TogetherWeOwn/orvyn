@@ -1,0 +1,108 @@
+[workspace]
+members = [".", "harness"]
+resolver = "2"
+
+[patch.crates-io]
+unrar-rs = { path = "../vendor/unrar-rs" }
+sevenz-rust2 = { path = "../vendor/sevenz-rust2" }
+lzma-rust2 = { path = "../vendor/lzma-rust2" }
+
+[package]
+name = "nzb-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nzb-fuzz-harness = { path = "harness" }
+
+[profile.release]
+opt-level = 3
+debug = 1
+overflow-checks = true
+
+[profile.test.package."*"]
+opt-level = 3
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+allow_attributes_without_reason = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "nzb"
+path = "fuzz_targets/nzb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "yenc"
+path = "fuzz_targets/yenc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nntp"
+path = "fuzz_targets/nntp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "par2"
+path = "fuzz_targets/par2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rar"
+path = "fuzz_targets/rar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sevenz"
+path = "fuzz_targets/sevenz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip"
+path = "fuzz_targets/zip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tar"
+path = "fuzz_targets/tar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pipeline"
+path = "fuzz_targets/pipeline.rs"
+test = false
+doc = false
+bench = false
