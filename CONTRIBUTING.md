@@ -76,7 +76,7 @@ the open PR limit. The [feature PR limit](#vouched-features) still applies to th
 
 ## What a merge does
 
-Merging to `main` deploys production automatically, with no approval step, so a PR is merged only when its `Check` is green. Label a PR `preview` to get a test site of its own before merging. A database change ships as a rollback-safe expand/contract migration: the `Migrations` check fails a PR that drops or renames something the live code still uses. See the [release runbook](docs/operations/03_release.md).
+A merge to `main` does not deploy production. A maintainer starts each deploy by hand, and it ships everything on `main`, so a PR is merged only when its `Check` is green and it is ready to ship. Label a PR `preview` to get a test site of its own before merging. A database change ships as a rollback-safe expand/contract migration: the `Migrations` check fails a PR that drops or renames something that `main` still uses, and the deploy stops when the live code still uses it. See the [release runbook](docs/operations/03_release.md).
 
 ## Bans
 

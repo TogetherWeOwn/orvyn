@@ -36,9 +36,9 @@ For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the
 
 ## Deploys
 
-The default Wrangler targets are the production services, and every merge to `main` deploys them ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
+The default Wrangler targets are the production services, and a maintainer deploys them from `main` ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
 
-To deploy by hand in an emergency, use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commit must be a [bridge](./03_release.md#lease-reports). The live Articles version can be an unmarked one, so this can also deploy the first bridge.
+To deploy by hand in an emergency, use a clean checkout of the reviewed commit and Wrangler 4.169.0. Take a commit of `main`, because the next normal deploy [stops](./03_release.md#when-the-check-stops-a-deploy) when a Worker serves any other one. The commit must be a [bridge](./03_release.md#lease-reports). The live Articles version can be an unmarked one, so this can also deploy the first bridge.
 
 If a check fails, do not remove it. A commit without the marker is below the [rollback floor](./03_release.md#lease-reports). A commit whose lane objects send `refused` has its own commands in its version of this guide, and can go live only after the bridge.
 
@@ -48,7 +48,7 @@ Set three values at the top of the commands:
 - `env` stays empty for production. For a staging copy, set it to `staging` and use the staging names.
 - `first` stays `no`. Set it to `yes` only when you know that the account does not have all of these Workers yet.
 
-Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else merges to `main`, deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles never an unmarked one if the other has `lease-reports=1`. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
+Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles never an unmarked one if the other has `lease-reports=1`. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
 
 Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit.
 
@@ -83,7 +83,8 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
   put() {
     config=$1 message=$2
     shift 2
-    wrangler deploy "$@" -c "$config" ${env:+"--env=$env"} --tag "$commit" --message "$message" &&
+    wrangler deploy "$@" -c "$config" ${env:+"--env=$env"} \
+      --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
       version=$(live "$config") &&
       wrangler versions view "$version" -c "$config" ${env:+"--env=$env"} --json |
         jq -e --arg tag "$commit" --arg message "$message" \
