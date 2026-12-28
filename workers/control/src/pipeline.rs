@@ -1758,7 +1758,11 @@ impl Pipeline {
             let mut unknown = 0usize;
             let mut lost = BTreeMap::new();
             let mut notes = Vec::new();
-            let mut unchecked_parity = BTreeSet::new();
+            // The scopes of the posts named like PAR2 that no set accounts for. Those whose bytes are
+            // not proven are left out.
+            let mut unaccounted = BTreeMap::new();
+            let mut packets = BTreeMap::new();
+            let mut judged = BTreeSet::new();
             let mut retained = Vec::new();
             let mut checked = Vec::new();
             downloads = drop_copies(downloads);
@@ -1826,6 +1830,9 @@ impl Pipeline {
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if let Some((staged, prefix, _)) = probe {
                     if let Some(group) = parity_key(&artifact.name, &prefix) {
+                        if let Some(id) = nzb_par2::probe_set_id(&prefix) {
+                            packets.insert(staged.key().to_owned(), id);
+                        }
                         groups.insert(group.clone());
                         volumes.push((staged, artifact, group));
                         continue;
@@ -1868,7 +1875,7 @@ impl Pipeline {
                         return true;
                     }
                     if parity_name(name).is_some() {
-                        unchecked_parity.insert(file.scope.clone());
+                        unaccounted.insert(file.scope.clone(), true);
                         return true;
                     }
                     let lower = name.to_ascii_lowercase();
@@ -1975,6 +1982,11 @@ impl Pipeline {
                         // Another try can read it. Without it, nothing shows what the volume is.
                         None => return Err(error("a PAR2 volume could not be read")),
                     };
+                    // Another set says nothing about a volume that starts with a packet of its own set.
+                    let own = packets.get(staged.key()).is_none_or(|id| *id == set.id());
+                    if own || held.contains(staged.key()) {
+                        judged.insert(staged.key().to_owned());
+                    }
                     let download::Loss {
                         gaps, checksums, ..
                     } = artifact.loss();
@@ -2162,7 +2174,7 @@ impl Pipeline {
                         if volume.crc32.is_some() {
                             accounted.insert(staged.key().to_owned());
                         } else {
-                            unchecked_parity.insert(artifact.scope.clone());
+                            unaccounted.insert(artifact.scope.clone(), true);
                         }
                     }
                 }
@@ -2186,20 +2198,26 @@ impl Pipeline {
                 }));
                 group += 1;
             }
-            // A loss without even a packet header can still be reported by its posted
-            // name. Never use this exception to publish unverified bytes.
-            let mut unread = !unchecked_parity.is_empty();
+            let mut unread = !unaccounted.is_empty();
             for (staged, artifact, _) in volumes {
                 if !accounted.contains(staged.key()) {
-                    if !artifact.complete
-                        && parity_name(&artifact.name).is_some()
-                        && artifact.loss().checksums.is_empty()
-                        && artifact.loss().gaps.first().is_some_and(|gap| gap.0 == 0)
-                        && !held.contains(staged.key())
-                    {
-                        unchecked_parity.insert(artifact.scope.clone());
+                    let holds = held.contains(staged.key());
+                    if parity_name(&artifact.name).is_some() {
+                        // Its name alone can be wrong. A damaged post is left out only if a packet
+                        // shows that it is PAR2, or if nothing that arrived shows what it is.
+                        let known = holds || packets.contains_key(staged.key());
+                        let loss = artifact.loss();
+                        let headless = loss.gaps.first().is_some_and(|gap| gap.0 == 0);
+                        let left_out = if artifact.complete {
+                            known && !artifact.checked
+                        } else if judged.contains(staged.key()) {
+                            headless && !holds && loss.checksums.is_empty()
+                        } else {
+                            headless || known
+                        };
+                        *unaccounted.entry(artifact.scope.clone()).or_default() |= left_out;
                     }
-                    unread |= !held.contains(staged.key());
+                    unread |= !holds;
                     sizes.insert(artifact.bytes);
                     strays.insert(artifact.scope.clone());
                     replaced.push(artifact);
@@ -2240,20 +2258,23 @@ impl Pipeline {
                     "{name} was rebuilt from PAR2. No part of the original arrived."
                 ));
             }
+            // A checksum list can name a post that is left out, so this comes before the lists.
+            files.retain(|_, file| {
+                let Some(&left_out) = unaccounted.get(&file.scope) else {
+                    return true;
+                };
+                let posts = origins.values();
+                let left_out = left_out
+                    && !covered.contains(&file.name)
+                    && posts.filter(|post| post.name.eq_ignore_ascii_case(&file.name)).count() == 1;
+                if left_out || file.complete {
+                    notes.push(format!("{} could not be checked.", file.name));
+                }
+                !left_out
+            });
             // A list can prove a download that PAR2 takes for a damaged copy of another file.
             let mut lists =
                 checks::Lists::read(context, &files, &retained, &origins, &described).await?;
-            files.retain(|_, file| {
-                if !file.complete
-                    && unchecked_parity.contains(&file.scope)
-                    && !covered.contains(&file.name)
-                    && origins.values().filter(|post| post.name.eq_ignore_ascii_case(&file.name)).count() == 1
-                {
-                    notes.push(format!("{} could not be checked.", file.name));
-                    return false;
-                }
-                true
-            });
             let mut lent = Vec::new();
             for (name, identical) in lenders {
                 if !identical {
@@ -2282,14 +2303,14 @@ impl Pipeline {
             .await?;
             let listed = std::mem::take(&mut lists.proven);
             let proven = |name: &str| covered.contains(name) || listed.contains(name);
-            // A volume that no set accounts for may describe the files that no set covers. Its name
-            // proves nothing, because two sets can share a base name. A file with the size of a
-            // described file can be a damaged copy of it. Only the checksums of its articles show that
-            // it is what was posted.
+            // The checksums of its articles show that a file is what was posted. Without them, a file
+            // that no set covers can be damaged. A file with the size of a described file can be a
+            // damaged copy of it. A volume that no set accounts for may describe any file, because two
+            // sets can share a base name.
             let doubtful = |name: &str, file: &Artifact| {
-                !proven(name)
-                    && (unread && !strays.contains(&file.scope)
-                        || !file.checked && sizes.contains(&file.bytes))
+                !file.checked
+                    && !proven(name)
+                    && (unread && !strays.contains(&file.scope) || sizes.contains(&file.bytes))
             };
             // What lent its blocks is not unpacked, so no archive checksum vouches for it. An archive
             // can have damage that unpacking does not find.

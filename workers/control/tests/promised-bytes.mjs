@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 const hash = (body) => createHash("sha256").update(body).digest("hex");
 
 export async function promisedBytesSmoke(context) {
-  const { addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, save, settings, stagedHeads, staging, yencFrame } = context;
+  const { addIndex, bucket, crc32, film, finished, par2Index, parts, rawFrames, save, settings, stagedHeads, staging, storedZip, yencFrame } = context;
   let posted = 0;
   // A file in articles of the given sizes. Lost articles are in the NZB, but not on the server. `sums` has one
   // mark for each article: the checksum of the whole file that it gives. `w` is the one of the film, `b` the
@@ -388,6 +388,69 @@ export async function promisedBytesSmoke(context) {
     for (const n of [0, 1]) {
       reject("second set " + n, [...restored, parity(["other.par2", par2Index([[gone.name, part(n)]], 20_000, true)])]);
     }
+  }
+
+  // Every ordinary file arrived, and each of its articles matched a checksum. Only posts named like PAR2 are lost or
+  // damaged, so the job completes and names them.
+  {
+    const part = (n) => Buffer.from(Array.from({ length: 20_000 }, (_, i) => (i * (9 + n) + n * 17) % 247));
+    const set = [0, 1, 2].map((n) => [`own.part${n + 1}.bin`, part(n)]);
+    const f = (n, more) => ({ name: set[n][0], body: part(n), sizes: five, sums: "----b", ...more });
+    const all = [f(0), f(1), f(2)];
+    const [ibody, vbody] = [par2Index(set, 20_000), par2Index(set, 20_000, true)];
+    const index = (more) => ({ ...parity(["own.par2", ibody]), sums: "b", ...more });
+    const vol = (name, more) => ({ ...parity([name, vbody]), sizes: [vbody.length - 9_000, 9_000], sums: "-b", ...more });
+    const v0 = (more) => vol("own.vol0+1.par2", more), v1 = (more) => vol("own.vol1+1.par2", more);
+    const gone = { lost: [0, 1] };
+    const text = ["own.nfo", Buffer.from("Release notes. ".repeat(40))];
+    const nfo = (more) => ({ name: text[0], body: text[1], sums: "b", ...more });
+    const pack = ["movie.zip", storedZip([["inner.bin", part(5)]])];
+    const zip = (more) => ({ ...parity(pack), sizes: [10_000, pack[1].length - 10_000], sums: "-b", ...more });
+    const zidx = (more) => ({ ...parity(["movie.par2", par2Index([pack], 12_288)]), sums: "b", ...more });
+    const zvol = (n, more) => ({ ...parity([`movie.vol${n}+1.par2`, par2Index([pack], 12_288, true)]), sums: "b", ...more });
+    const [withNfo, unpacked] = [[...set, text], [["movie/inner.bin", part(5)], text]];
+    const whole3 = (name, downloads, files, ...missing) =>
+      check(`intact files ${name}`, downloads, false, files, "3", missing.map((post) => post + " could not be checked."));
+    whole3("control with PAR2", [...all, nfo(), index(), v0(), v1()], withNfo);
+    whole3("control archive with PAR2", [zip(), nfo(), zidx(), zvol(0), zvol(1)], unpacked);
+    // The ten kinds that failed the trial.
+    whole3("archive and nfo, one of two volumes lost", [zip(), nfo(), zidx(), zvol(0), zvol(1, { lost: 0 })], unpacked, "movie.vol1+1.par2");
+    whole3("archive and nfo, index lost", [zip(), nfo(), zidx({ lost: 0 }), zvol(0), zvol(1)], unpacked, "movie.par2");
+    whole3("nfo, one of two volumes lost", [...all, nfo(), index(), v0(), v1(gone)], withNfo, "own.vol1+1.par2");
+    whole3("nfo, a volume lost one article", [...all, nfo(), index(), v0({ lost: 1 })], withNfo, "own.vol0+1.par2");
+    whole3("nfo, index lost", [...all, nfo(), index({ lost: 0 }), v0(), v1()], withNfo, "own.par2");
+    whole3("only PAR2 post lost", [...all, index({ lost: 0 })], set, "own.par2");
+    whole3("one file, only PAR2 post lost", [f(0), index({ lost: 0 })], [set[0]], "own.par2");
+    whole3("index and both volumes lost", [...all, index({ lost: 0 }), v0(gone), v1(gone)], set, "own.par2", "own.vol0+1.par2", "own.vol1+1.par2");
+    const [badVolume, badIndex] = [{ arrives: changed(vbody, 200) }, { arrives: changed(ibody, 200) }];
+    whole3("volume contradicts its checksum", [...all, index(), v0(badVolume)], set, "own.vol0+1.par2");
+    whole3("index contradicts its checksum", [...all, index(badIndex), v0()], set, "own.par2");
+    // Neighbours of them.
+    whole3("archive, only PAR2 post lost", [zip(), nfo(), zidx({ lost: 0 })], unpacked, "movie.par2");
+    whole3("all PAR2 damaged", [...all, nfo(), index(badIndex), v0({ ...badVolume, sums: "--" })], [...withNfo, ["own.vol0+1.par2", badVolume.arrives]],
+      "own.par2", "own.vol0+1.par2");
+    whole3("only PAR2 post contradicts its checksum", [...all, index(badIndex)], set, "own.par2");
+    whole3("damaged volume has an article without a checksum", [...all, index(), v0({ ...badVolume, bare: [0], sums: "--" })], set, "own.vol0+1.par2");
+    // No set can be read, so nothing shows what the volume lost.
+    const short = { sizes: [9_000, vbody.length - 9_000] };
+    whole3("only volume lost its start", [...all, v0({ sizes: [vbody.length - 100, 100], lost: 0 })], set, "own.vol0+1.par2");
+    whole3("only volume lost its end", [...all, nfo(), v0({ ...short, lost: 1 })], withNfo, "own.vol0+1.par2");
+    whole3("volume of another set lost its end", [zip(), zidx(), ...all, v0({ ...short, lost: 1 })], [unpacked[0], ...set], "own.vol0+1.par2");
+    const names = list("own.sfv", [...set, ["own.vol1+1.par2", vbody]].map(([name, body]) => `${name} ${hex(body)}\n`).join(""));
+    whole3("lost volume that an SFV names", [...all, names, index(), v0(), v1(gone)], [...set, [names.name, names.body]], "own.vol1+1.par2");
+    // Without a checksum of its articles, a file can be damaged, and the lost PAR2 data could have shown it.
+    const refuse = (name, downloads) => check(`intact files refused ${name}`, downloads, true, set, "3");
+    const unproven = { bare: [0], sums: "-----" };
+    refuse("unchecked nfo beside a lost index", [...all, nfo(unproven), index({ lost: 0 }), v0()]);
+    for (const [title, more] of [["lost", { lost: 0 }], ["damaged", badIndex]]) {
+      refuse(`unchecked file, only PAR2 post ${title}`, [f(0), f(1, unproven), f(2), index(more)]);
+      refuse(`damaged unchecked file, only PAR2 post ${title}`, [f(0), f(1, { ...unproven, arrives: changed(part(1), 100) }), f(2), index(more)]);
+      refuse(`file that contradicts its checksum, only PAR2 post ${title}`, [f(0), f(1, { arrives: changed(part(1), 100) }), f(2), index(more)]);
+      refuse(`file without one article, only PAR2 post ${title}`, [f(0), f(1, { lost: 2 }), f(2), index(more)]);
+      refuse(`lost file, only PAR2 post ${title}`, [f(0), f(1, { lost: [0, 1, 2, 3, 4] }), f(2), index(more)]);
+      refuse(`file that an SFV contradicts, only PAR2 post ${title}`, [...all, list("own.sfv", `${set[1][0]} ${hex(part(0))}\n`), index(more)]);
+    }
+    refuse("ordinary data named like PAR2 that contradicts its checksum", [...all, index(), v0(), { name: "x.par2", body: lone, arrives: changed(lone, 100), sums: "b" }]);
   }
 
   // Each case runs in one of the four modes: with articles that the lane decodes or that arrive decoded, and

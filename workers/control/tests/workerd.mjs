@@ -6068,19 +6068,30 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-note-sfv>", ["note.sfv", Buffer.from(`note.txt ${crc32(note[1]).toString(16).padStart(8, "0")}\n`)]);
   subjects.set("parity-lost", "lost.par2").set("parity-lost-volume", "swap.vol2+2.par2");
   parts.set("<parity-unrelated-sfv>", ["other.sfv", Buffer.from("absent.bin 12345678\n")]);
-  parts.set("<parity-damaged-other>", ["a.bin", Buffer.from(sharedBytes).fill(0, 0, 16)]);
+  // Posted with these bytes, as the checksums of its articles show. PAR2 data can describe another version.
+  const altered = ["a.bin", Buffer.from(sharedBytes).fill(0, 0, 16)];
+  parts.set("<parity-altered-other>", altered);
+  // The same files in an article without a checksum, so they can be damaged.
+  const unchecked = ([name, body]) => [name, body, 0, body.length, undefined, false];
+  parts.set("<parity-damaged-other>", unchecked(altered));
+  parts.set("<parity-unchecked-film>", unchecked(parts.get("<parity-damaged-film>")));
+  parts.set("<parity-unchecked-note>", unchecked(note));
+  parts.set("<parity-unchecked-sfv>", unchecked(parts.get("<parity-unrelated-sfv>")));
+  // PAR2 repairs the film from it. This copy differs where an article matched its checksum, so it is kept.
+  parts.set("<parity-mixed-film-0>", ["film.bin", corruptCopy.subarray(0, 256), 0, film.length, undefined, false]);
+  parts.set("<parity-mixed-film-1>", ["film.bin", corruptCopy.subarray(256), 256, film.length]);
   parts.set("<parity-silent-volume>", ["swap.vol2+2.par2", Buffer.alloc(parts.get("<shared-a-par2>")[1].length)]);
   for (const [name, articles] of [
     ["PAR2 lost volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"]],
     ["PAR2 unreadable volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-damaged-other"]],
-    ["PAR2 lost volume beside another file", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-note"]],
-    ["PAR2 unreadable beside a list of unrelated files", ["parity-blank-index", "parity-unrelated-sfv", "shared-a-par2", "shared-a"]],
-    ["PAR2 without a readable index", ["parity-damaged-film", "parity-blank-index"]],
+    ["PAR2 lost volume beside another file", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-unchecked-note"]],
+    ["PAR2 unreadable beside a list of unrelated files", ["parity-blank-index", "parity-unchecked-sfv", "shared-a-par2", "shared-a"]],
+    ["PAR2 without a readable index", ["parity-unchecked-film", "parity-blank-index"]],
     // The unreadable file may describe the download that is not the film.
     ["PAR2 without a readable index beside a repaired film",
-      ["parity-damaged-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"]],
-    ["PAR2 never arrived", ["parity-damaged-film", "parity-lost"]],
-    ["PAR2 of one set unreadable", ["parity-damaged-film", "parity-blank-index", "shared-a-par2", "shared-a"]],
+      [["parity-mixed-film-0", "parity-mixed-film-1"], "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"]],
+    ["PAR2 never arrived", ["parity-unchecked-film", "parity-lost"]],
+    ["PAR2 of one set unreadable", ["parity-unchecked-film", "parity-blank-index", "shared-a-par2", "shared-a"]],
   ]) {
     const id = await add(name, articles, 0, "", { pp: "1" });
     const result = await finished(id);
@@ -6093,6 +6104,24 @@ async function parityNameSmoke(bucket, staging, settings) {
   await published("PAR2 lost volume and no other file", missingVolume, [["film.bin", film]], {}, notice);
   await published("PAR2 lost volume beside a file with an SFV", [...missingVolume, "parity-note", "parity-note-sfv"],
     [["film.bin", film], note, parts.get("<parity-note-sfv>")], {}, notice);
+  // The checksums of its articles prove a file that no readable set covers.
+  const posted = ["film.bin", corruptCopy];
+  const [silent, unreadable] = [parts.get("<parity-silent-volume>"), "swap.par2 could not be checked."];
+  for (const [name, articles, expected, message] of [
+    ["PAR2 lost volume beside a checked file", [...missingVolume, "parity-note"], [["film.bin", film], note], notice],
+    ["PAR2 lost volume beside another version of a file", [...missingVolume, "parity-altered-other"], [["film.bin", film], altered], notice],
+    ["PAR2 unreadable volume beside another version of a file",
+      ["spoiled-film", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-altered-other"], [["film.bin", film], altered, silent], notice],
+    ["PAR2 unreadable beside a checked list", ["parity-blank-index", "parity-unrelated-sfv", "shared-a-par2", "shared-a"],
+      [["a.bin", sharedBytes], parts.get("<parity-unrelated-sfv>"), blank], unreadable],
+    ["PAR2 never arrived for a checked file", ["parity-damaged-film", "parity-lost"], [posted], "lost.par2 could not be checked."],
+    ["PAR2 without a readable index for a checked file", ["parity-damaged-film", "parity-blank-index"], [posted, blank], unreadable],
+    ["PAR2 without a readable index beside a repaired film and its checked copy",
+      ["parity-damaged-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"],
+      [["film.bin", film], ["a.bin", sharedBytes], ["d0", corruptCopy], blank], unreadable],
+    ["PAR2 of one set unreadable for a checked file", ["parity-damaged-film", "parity-blank-index", "shared-a-par2", "shared-a"],
+      [posted, ["a.bin", sharedBytes], blank], unreadable],
+  ]) await published(name, articles, expected, {}, message);
   settings.output.download_all_parity = true;
   await save();
   parts.set("<parity-film-sfv>", ["film.sfv", Buffer.from(`film.bin ${crc32(film).toString(16).padStart(8, "0")}\n`)]);
@@ -6114,11 +6143,14 @@ async function parityNameSmoke(bucket, staging, settings) {
   await published("Encrypted ZIP without PAR2 or its password", ["parity-encrypted"], [encrypted]);
   await published("Encrypted ZIP with its password beside an unreadable PAR2", ["parity-encrypted", "parity-blank-index"],
     [encrypted, blank], { password: "fixture-pass" });
+  parts.set("<parity-unchecked-encrypted>", unchecked(encrypted));
   for (const [level, action] of [["1", "keep_archive"], ["1", "fail"], ["2", "keep_archive"], ["3", "keep_archive"]]) {
     settings.output.password_action = action;
     await save();
     const name = `Encrypted ZIP beside an unreadable PAR2 ${level} ${action}`;
-    const id = await add(name, ["parity-encrypted", "parity-blank-index"], 0, "", { pp: level });
+    // The checksums of its articles prove the archive, so it is kept like one without PAR2.
+    await published(`${name} checked`, ["parity-encrypted", "parity-blank-index"], [encrypted, blank], { pp: level }, unreadable);
+    const id = await add(name, ["parity-unchecked-encrypted", "parity-blank-index"], 0, "", { pp: level });
     const result = await finished(id);
     assert.equal(result.status, "Failed", name);
     assert.match(result.fail_message, /password/, name);
@@ -6557,8 +6589,11 @@ async function damagedStartSmoke(bucket, published, fetched) {
     // Only one of the two lends its blocks to the film.
     ["two look-alikes and one checksum", [post(changed(film, 100), { name: copy }), ...parity(),
       post(other, { name: "other.bin", bare: 0 })], null],
-    // The lost volume can describe the look-alike. No archive is unpacked that lent its blocks.
-    ["look-alike beside a lost volume", [post(other, { name: "other.zip" }), ...parity(), lostVolume], null],
+    // The lost volume can describe the look-alike. The checksums of its articles still show that it is what was posted.
+    ["look-alike beside a lost volume", [post(other, { name: "other.zip" }), ...parity(), lostVolume],
+      ...unchecked("swap.vol2+2.par2", [...repaired, ["other.zip", other]])],
+    ["look-alike with an unchecked article beside a lost volume",
+      [post(other, { name: "other.zip", sizes: [4_096, 15_904], bare: 0 }), ...parity(), lostVolume], null],
     ["RAR volumes after r99", rarSet("rar", "r98", "r99", "s00", "s01", "s02", "s03"), [rarOutput], "3"],
     // The set ends at `.r99`. These names look like volumes far behind it, but the files are no part of it.
     ...["old.x64", "old.s+1"].map((name) => [`RAR set up to r99 and ${name}`,
@@ -7031,7 +7066,7 @@ const publishClaim = (db, bucket, settings) => publishClaimSmoke({
 });
 
 const promisedBytes = (bucket, staging, settings) => promisedBytesSmoke({
-  addIndex, api, bucket, crc32, film, finished, par2Index, parts, rawFrames, settings, stagedHeads, staging, yencFrame,
+  addIndex, api, bucket, crc32, film, finished, par2Index, parts, rawFrames, settings, stagedHeads, staging, storedZip, yencFrame,
   save: () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) }),
 });
 
@@ -7728,7 +7763,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal((await finished(passwordPause)).status, "Completed");
   assert.equal((await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(passwordPause).first()).sealed_password, null);
 
-  const unproven = await add("Password required beside an unreadable PAR2", ["password-pause", "parity-blank-index"], 0, "", { pp: "1" });
+  const unproven = await add("Password required beside an unreadable PAR2", ["parity-unchecked-encrypted", "parity-blank-index"], 0, "", { pp: "1" });
   await waitHeld(unproven, "Waiting for archive password");
   await api("/api/jobs/retry", { method: "POST", body: JSON.stringify({ id: unproven, password: "fixture-pass" }) });
   assert.equal((await finished(unproven)).status, "Completed");
