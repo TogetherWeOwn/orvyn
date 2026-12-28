@@ -303,7 +303,7 @@ class FakeControlService:
     def serving(self, script):
         return [("v1", 100, "a" * 40)]
 
-    def r2_grant(self, buckets, label):
+    def r2_grant(self, buckets, label, seconds):
         return nullcontext(EmptyS3())
 
     def revoke_tokens(self, name, user=False):

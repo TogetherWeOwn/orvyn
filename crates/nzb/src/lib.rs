@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use std::{borrow::Cow, ops::Range};
 
 mod names;
@@ -216,7 +225,10 @@ impl NzbDocument {
     /// Detect files with empty indexes or missing one-based segment numbers.
     pub fn is_incomplete(&self) -> bool {
         self.files.iter().any(|file| {
-            file.segments.last().map(|segment| segment.number as usize) != Some(file.segments.len())
+            file.segments
+                .last()
+                .and_then(|segment| usize::try_from(segment.number).ok())
+                != Some(file.segments.len())
         })
     }
 
