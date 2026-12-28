@@ -2,7 +2,7 @@
 # Runs a check from TogetherWeOwn/mausbot-tools at the commit below. Copy to scripts/shared-check.
 #   scripts/shared-check python --staged
 set -Eeuo pipefail
-pin=5039657209e5489aac6df8f5482d5907d434f08e
+pin=9345b00694df3ba0df84a2ac980c9f736e5d3a4a
 
 store="${RUNNER_TEMP:-${XDG_CACHE_HOME:-$HOME/.cache}}/shared-check"
 # Exit 1 is a finding. A check that cannot be fetched exits 2.
