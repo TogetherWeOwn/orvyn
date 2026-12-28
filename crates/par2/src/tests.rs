@@ -1898,11 +1898,16 @@ fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
 
 /// The same for any volume that belongs to the set of an intact one, with the checksum that its
 /// poster gave.
-fn accounts_for_volume(
+fn accounts_for_volume(intact: Vec<u8>, volume: Vec<u8>, gaps: &[(u64, u64)], crc32: u32) -> bool {
+    accounts_for_named(intact, volume, gaps, Some(crc32), Some(0))
+}
+
+fn accounts_for_named(
     intact: Vec<u8>,
     mut volume: Vec<u8>,
     gaps: &[(u64, u64)],
-    crc32: u32,
+    crc32: Option<u32>,
+    exponent: Option<u32>,
 ) -> bool {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
@@ -1939,8 +1944,8 @@ fn accounts_for_volume(
             let damaged = |volume, gaps: &[(u64, u64)]| Damaged {
                 volume,
                 gaps: gaps.to_vec(),
-                exponent: 0,
-                crc32: Some(if volume == 1 { crc32 } else { whole }),
+                exponent,
+                crc32: if volume == 1 { crc32 } else { Some(whole) },
             };
             let proven = plan
                 .accounts_for(
@@ -2189,4 +2194,204 @@ fn zeros_that_a_checksum_proves_still_need_the_checksum_of_the_poster() {
     let checksum = crc32fast::hash(&volume);
     assert!(given(checksum));
     assert!(!given(checksum ^ 1));
+}
+
+#[test]
+fn a_volume_without_a_name_can_follow_any_known_slice() {
+    let (index, volume) = woven_after(&[5]);
+    // The other packets come first, so a lost article can take the header of the only slice.
+    let (slice, others) = volume.split_at(468);
+    let volume = [others, slice].concat();
+    let start = others.len() as u64;
+    let gaps = [(start - 10, start + 100)];
+    for crc32 in [None, Some(crc32fast::hash(&volume))] {
+        let given = |body: &[u8], exponent| {
+            accounts_for_named(index.clone(), body.to_vec(), &gaps, crc32, exponent)
+        };
+        assert!(given(&volume, None));
+        assert!(given(&volume, Some(1)));
+        // The number in its name is wrong.
+        assert!(given(&volume, Some(0)));
+        let mut other = volume.clone();
+        other[start as usize + 200] ^= 1;
+        assert!(!given(&other, None));
+        assert!(!given(&other, Some(1)));
+    }
+}
+
+/// Whether a volume is accounted for that is the only PAR2 post, while all files are whole.
+fn only_volume_accounted(volume: &[u8], gaps: &[(u64, u64)]) -> bool {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let (first, second) = two_files();
+    let mut volume = volume.to_vec();
+    for &(start, end) in gaps {
+        volume[start as usize..end as usize].fill(0);
+    }
+    let mut result = false;
+    futures_executor::block_on(run_job(&storage, &storage, "only", &cancel, async |job| {
+        let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
+        let first = job.stage("first", stream::iter([Ok(first)])).await?;
+        let second = job.stage("second", stream::iter([Ok(second)])).await?;
+        let volumes = [&volume];
+        let set = RecoverySet::read(&storage, &volumes, &cancel)
+            .await
+            .unwrap();
+        let file = |name: &[u8]| Some(if name == b"one!" { &first } else { &second });
+        let verified = set.verify(&storage, file, &cancel).await.unwrap();
+        let damaged = [Damaged {
+            volume: 0,
+            gaps: gaps.to_vec(),
+            exponent: None,
+            crc32: None,
+        }];
+        let plan = verified.repair_plan().unwrap();
+        result = plan
+            .accounts_for(&InlineExecutor(&storage), &storage, &damaged, &cancel)
+            .await
+            .unwrap()[0];
+        Ok(())
+    }))
+    .unwrap();
+    result
+}
+
+#[test]
+fn the_only_volume_shows_its_packets_itself() {
+    use md5::{Digest as _, Md5};
+
+    let (index, volume) = woven_after(&[5]);
+    let (slice, others) = volume.split_at(468);
+    // No other post has this packet.
+    let mut creator = others[..64].to_vec();
+    creator[8..16].copy_from_slice(&84u64.to_le_bytes());
+    creator[48..64].copy_from_slice(b"PAR 2.0\0Creator\0");
+    creator.extend(b"the only one of them");
+    let checksum = Md5::digest(&creator[32..]);
+    creator[16..32].copy_from_slice(&checksum);
+    let volume = [slice, others, others, others].concat();
+    let ended = [&volume[..], &creator].concat();
+    let single = volume.len() as u64;
+    for (volume, article) in [150, 240, 300, 710, 1_080]
+        .into_iter()
+        .flat_map(|article| [(&volume, article), (&ended, article)])
+    {
+        for gap in cut(volume.len(), article) {
+            // What arrived of the only copy can be other data if its header is not whole.
+            let header = gap.0 < single + 64 && gap.1 > single;
+            let unknown = header && (gap.0 > single || gap.1 < volume.len() as u64);
+            assert_eq!(only_volume_accounted(volume, &[gap]), !unknown, "{gap:?}");
+            for at in [gap.0.wrapping_sub(1), gap.1] {
+                // The bytes of the last packet have no other copy.
+                if at < volume.len().min(468 + 3 * others.len()) as u64 {
+                    let mut other = volume.clone();
+                    other[at as usize] ^= 0x55;
+                    assert!(!only_volume_accounted(&other, &[gap]), "{gap:?} {at}");
+                }
+            }
+        }
+    }
+    // Other data comes after the packets, and some of it arrived.
+    let size = volume.len() as u64;
+    let longer = [&volume[..], &[0x5a; 900]].concat();
+    for gap in [
+        (size, size + 892),
+        (size + 7, size + 900),
+        (size - 90, size + 500),
+    ] {
+        assert!(!only_volume_accounted(&longer, &[gap]), "{gap:?}");
+    }
+    // If another post shows the last packet, this one cannot end with something else.
+    let all = |gap| accounts_for_named(index.clone(), longer.clone(), &[gap], None, None);
+    assert!(!all((size, size + 900)));
+    assert!(only_volume_accounted(&longer, &[(size, size + 900)]));
+}
+
+fn only_packets_in(volume: &[u8], gaps: &[(u64, u64)]) -> bool {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let set = woven().0[32..48].try_into().unwrap();
+    let mut volume = volume.to_vec();
+    for &(start, end) in gaps {
+        volume[start as usize..end as usize].fill(0);
+    }
+    let mut result = false;
+    futures_executor::block_on(run_job(&storage, &storage, "chain", &cancel, async |job| {
+        let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
+        result = only_packets(&storage, &volume, set, gaps, &cancel)
+            .await
+            .unwrap();
+        Ok(())
+    }))
+    .unwrap();
+    result
+}
+
+fn packet_starts(volume: &[u8]) -> Vec<usize> {
+    let (mut starts, mut at) = (Vec::new(), 0);
+    while at < volume.len() {
+        starts.push(at);
+        at += u64::from_le_bytes(volume[at + 8..at + 16].try_into().unwrap()) as usize;
+    }
+    starts
+}
+
+#[test]
+fn a_damaged_volume_is_known_by_its_packets() {
+    let (_, volume) = woven();
+    let size = volume.len() as u64;
+    let starts = packet_starts(&volume);
+    let last = starts[starts.len() - 1] as u64;
+    assert!(only_packets_in(&volume, &[]));
+    let set = Some(volume[32..48].try_into().unwrap());
+    for at in 0..volume.len() {
+        let mut volume = volume.clone();
+        volume[at] ^= 0xff;
+        assert!(only_packets_in(&volume, &[]), "{at}");
+        let named = !(32..48).contains(&at);
+        assert_eq!(probe_damaged_set(&volume) == set, named, "{at}");
+    }
+    assert!(probe_damaged_set(&volume[..63]).is_none());
+    for article in [150, 240, 710, 1_100] {
+        for gap in cut(volume.len(), article) {
+            // The end of the last packet can be other data if its length is lost.
+            let open = gap.0 < last + 16 && gap.1 > last + 8 && gap.1 < size;
+            assert_eq!(
+                only_packets_in(&volume, &[gap]),
+                gap.0 != 0 && !open,
+                "{gap:?}"
+            );
+        }
+    }
+    assert!(!only_packets_in(&volume, &[(0, size)]));
+    assert!(!only_packets_in(&[], &[]));
+}
+
+#[test]
+fn a_file_with_packets_and_other_data_is_not_a_volume() {
+    let (index, volume) = woven();
+    let (start, other) = (index.len() as u64, vec![0x5a; 900]);
+    let after = [&index[..], &other].concat();
+    let between = [&index[..], &other, &volume].concat();
+    let before = [&other[..], &index].concat();
+    for body in [&after, &between, &before] {
+        assert!(!only_packets_in(body, &[]));
+    }
+    // Some of the other data arrived.
+    for gap in [
+        (start, start + 892),
+        (start + 7, start + 900),
+        (start + 300, start + 600),
+        (start - 70, start + 600),
+    ] {
+        assert!(!only_packets_in(&after, &[gap]), "{gap:?}");
+    }
+    for gap in [(start + 7, start + 900), (start + 300, start + 600)] {
+        assert!(!only_packets_in(&between, &[gap]), "{gap:?}");
+    }
+    assert!(!only_packets_in(&before, &[(0, 900)]));
+    for left in [1, 40, 63] {
+        let body = [&index[..], &other[..left]].concat();
+        assert!(!only_packets_in(&body, &[]), "{left}");
+    }
 }

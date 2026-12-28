@@ -7,7 +7,7 @@ use futures_util::future::try_join_all;
 use md5::{Digest as _, Md5};
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact};
 
-use crate::packets::{Claim, Part, EDGE, MAGIC, RECOVERY};
+use crate::packets::{Claim, Order, Part, EDGE, HEADER, MAGIC, RECOVERY};
 use crate::repair::{
     stripe, stripe_ranges, stripe_width, ReadRange, FIELD_ORDER, IN_FLIGHT, MAX_STRIPE_BYTES,
     OUTPUTS_PER_JOB,
@@ -21,6 +21,9 @@ const SLICE_HEADER: u64 = 64 + 4;
 const MAX_FILLINGS: usize = 4096;
 const MAX_COPIES: usize = 256;
 const MAX_STEPS: usize = 1 << 16;
+/// The most exponents after a known slice that are tried for the first slice of a volume when nothing
+/// shows it.
+const MAX_STARTS: usize = 8;
 
 /// A volume of which parts did not arrive.
 pub struct Damaged {
@@ -28,8 +31,8 @@ pub struct Damaged {
     pub volume: usize,
     /// The ranges that did not arrive.
     pub gaps: Vec<(u64, u64)>,
-    /// The exponent of its first slice, if no slice shows it.
-    pub exponent: u32,
+    /// The exponent that its name gives for the first slice. It is tried if no slice shows it.
+    pub exponent: Option<u32>,
     /// The checksum that the poster gave for the whole file.
     pub crc32: Option<u32>,
 }
@@ -37,7 +40,8 @@ pub struct Damaged {
 /// A packet that belongs at a place of a volume.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Packet {
-    /// The recovery slice with this exponent. While a volume is laid out, its number in the volume.
+    /// The recovery slice with this exponent. In a filling, one of the starts of the volume comes on
+    /// top of it.
     Slice(u32),
     /// Another packet of the set, with this checksum.
     Copy(Digest),
@@ -49,6 +53,14 @@ struct Filling {
     slices: u32,
     /// The last packet that is not a slice, in it or before it.
     last: Digest,
+}
+
+/// How a volume can be laid out.
+struct Layout {
+    /// For each range that no checksum proves, the packets that can fill it.
+    ranges: Vec<Vec<Filling>>,
+    /// The exponents that its first slice can have, or 0 if the fillings have the right ones.
+    starts: Vec<u32>,
 }
 
 /// The comparisons of all volumes, by the number of the volume, the start and the packet: what the
@@ -88,6 +100,21 @@ impl Damaged {
             Claim::Packet(_) if kind && checksum => part.claim,
             _ => Claim::Nothing,
         }
+    }
+
+    /// The exponents that its first slice can have if no slice shows it: the one in its name, those
+    /// after the slices of another volume, and those where programs start a volume that has twice as
+    /// many slices as the one before it. The bytes that arrived decide, because a name can be wrong.
+    fn starts(&self, set: &RecoverySet<'_>) -> Vec<u32> {
+        let after = set.recovery.keys().map(|exponent| exponent + 1);
+        let mut starts: BTreeSet<_> = after
+            .filter(|exponent| !set.recovery.contains_key(exponent))
+            .take(MAX_STARTS)
+            .map(u32::from)
+            .collect();
+        starts.extend((0..16).map(|volume| (1 << volume) - 1));
+        starts.extend(self.exponent);
+        starts.into_iter().collect()
     }
 
     /// Whether the header of a slice has its exponent.
@@ -185,22 +212,24 @@ impl RepairPlan<'_> {
         let set = self.set();
         let order = set.order();
         let mut matches = Matches::new();
-        let mut filled = Vec::with_capacity(damaged.len());
+        let mut layouts = Vec::with_capacity(damaged.len());
         for (number, volume) in damaged.iter().enumerate() {
-            filled.push(
+            layouts.push(
                 fill_volume(set, store, (number, volume), &order, &mut matches, cancel).await?,
             );
         }
-        self.compare_slices(executor, store, damaged, &filled, &mut matches, cancel)
+        self.compare_slices(executor, store, damaged, &layouts, &mut matches, cancel)
             .await?;
-        let mut proven = Vec::with_capacity(damaged.len());
-        for ((number, volume), ranges) in damaged.iter().enumerate().zip(&filled) {
-            proven.push(match ranges {
-                Some(ranges) => {
-                    proves(set, store, (number, volume), ranges, &matches, cancel).await?
+        let mut proven = vec![false; damaged.len()];
+        for ((number, volume), layout) in damaged.iter().enumerate().zip(&layouts) {
+            let Some(layout) = layout else { continue };
+            for &start in &layout.starts {
+                let ranges = (&layout.ranges[..], start);
+                if proves(set, store, (number, volume), ranges, &matches, cancel).await? {
+                    proven[number] = true;
+                    break;
                 }
-                None => false,
-            });
+            }
         }
         Ok(proven)
     }
@@ -211,18 +240,20 @@ impl RepairPlan<'_> {
         executor: &impl StripeExecutor,
         store: &impl RangeStore,
         damaged: &[Damaged],
-        filled: &[Option<Vec<Vec<Filling>>>],
+        layouts: &[Option<Layout>],
         matches: &mut Matches,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let set = self.set();
         let block_size = set.block_size();
         let mut places = BTreeSet::new();
-        for (number, ranges) in filled.iter().enumerate() {
-            for filling in ranges.iter().flatten().flatten() {
+        for (number, layout) in layouts.iter().enumerate() {
+            let Some(layout) = layout else { continue };
+            for filling in layout.ranges.iter().flatten() {
                 for &(start, packet) in &filling.packets {
-                    if let Packet::Slice(exponent) = packet {
-                        places.insert((exponent, number, start));
+                    if let Packet::Slice(slice) = packet {
+                        let exponents = layout.starts.iter().map(|first| first.wrapping_add(slice));
+                        places.extend(exponents.map(|exponent| (exponent, number, start)));
                     }
                 }
             }
@@ -312,7 +343,7 @@ async fn proves(
     set: &RecoverySet<'_>,
     store: &impl RangeStore,
     (number, volume): (usize, &Damaged),
-    ranges: &[Vec<Filling>],
+    (ranges, first): (&[Vec<Filling>], u32),
     matches: &Matches,
     cancel: &CancellationToken,
 ) -> Result<bool> {
@@ -322,6 +353,10 @@ async fn proves(
             .iter()
             .filter_map(|filling| {
                 filling.packets.iter().try_fold(0, |sum, &(start, packet)| {
+                    let packet = match packet {
+                        Packet::Slice(slice) => Packet::Slice(first.wrapping_add(slice)),
+                        copy => copy,
+                    };
                     Some(sum ^ matches.get(&(number, start, packet)).copied().flatten()?)
                 })
             })
@@ -408,10 +443,10 @@ async fn fill_volume(
     set: &RecoverySet<'_>,
     store: &impl RangeStore,
     (number, volume): (usize, &Damaged),
-    order: &[(Digest, Digest)],
+    order: &Order,
     matches: &mut Matches,
     cancel: &CancellationToken,
-) -> Result<Option<Vec<Vec<Filling>>>> {
+) -> Result<Option<Layout>> {
     if !set.may_hold(volume.volume, &volume.gaps) {
         return Ok(None);
     }
@@ -427,6 +462,10 @@ async fn fill_volume(
             Claim::Packet(checksum) => {
                 last = Some(checksum);
                 let packet = Packet::Copy(checksum);
+                // Nothing can show what else was in the only copy of a packet.
+                if !part.intact && volume.crc32.is_none() && !set.copies.contains_key(&checksum) {
+                    continue;
+                }
                 if !part.intact
                     && (length_of(set, packet) != part.range.end - start
                         || !is_copy(
@@ -468,22 +507,27 @@ async fn fill_volume(
                     number: slices,
                     slices: count,
                 };
-                let range = &part.range;
-                let fillings = fill_range(
-                    set,
-                    store,
-                    (number, volume),
-                    order,
-                    (range, around),
-                    matches,
-                    cancel,
-                )
-                .await?;
+                let mut fillings = Vec::new();
+                for open in [false, true] {
+                    if fillings.is_empty() {
+                        fillings = fill_range(
+                            set,
+                            store,
+                            (number, volume),
+                            (order, open),
+                            (&part.range, &around),
+                            matches,
+                            cancel,
+                        )
+                        .await?;
+                    }
+                }
                 let Some(one) = fillings.first() else {
                     return Ok(None);
                 };
-                // What comes after it depends on how many slices are in it.
-                if position + 1 < parts.len()
+                // The exponents of the slices after it depend on how many slices are in it.
+                let numbered = |part| !matches!(volume.claim(part), Claim::Packet(_));
+                if parts[position + 1..].iter().any(numbered)
                     && fillings.iter().any(|other| other.slices != one.slices)
                 {
                     return Ok(None);
@@ -512,14 +556,17 @@ async fn fill_volume(
     {
         if let Packet::Slice(number) = packet {
             let before = named.partition_point(|slice| slice.0 <= *number);
-            let (known, exponent) = named
-                .get(before.saturating_sub(1))
-                .copied()
-                .unwrap_or((0, volume.exponent));
-            *number = exponent.wrapping_add(number.wrapping_sub(known));
+            if let Some(&(known, exponent)) = named.get(before.saturating_sub(1)) {
+                *number = exponent.wrapping_add(number.wrapping_sub(known));
+            }
         }
     }
-    Ok(Some(ranges))
+    let starts = if named.is_empty() {
+        volume.starts(set)
+    } else {
+        vec![0]
+    };
+    Ok(Some(Layout { ranges, starts }))
 }
 
 /// One step into a range that is being filled.
@@ -533,23 +580,30 @@ struct Step {
 
 /// Lists the packets that can fill a range without a header: slices with the exponents that the
 /// slices around it leave, and the other packets in the order that the set has them.
+///
+/// If it is `open`, any packet of the set can follow one of which no volume shows the next one. And if
+/// no volume shows what comes before the packet after the range, what is lost whole at the end of the
+/// range can be a packet that nothing else shows.
 async fn fill_range(
     set: &RecoverySet<'_>,
     store: &impl RangeStore,
     (number, volume): (usize, &Damaged),
-    order: &[(Digest, Digest)],
-    (range, around): (&Range<u64>, Around),
+    (order, open): (&Order, bool),
+    (range, around): (&Range<u64>, &Around),
     matches: &mut Matches,
     cancel: &CancellationToken,
 ) -> Result<Vec<Filling>> {
     let step = |start, last, slices| {
-        let from = order.partition_point(|pair| pair.0 < last);
-        let mut options: Vec<_> = order[from..]
+        let from = order.pairs.partition_point(|pair| pair.0 < last);
+        let mut options: Vec<_> = order.pairs[from..]
             .iter()
             .take_while(|pair| pair.0 == last)
             .filter(|pair| pair.1 != EDGE)
             .map(|pair| Packet::Copy(pair.1))
             .collect();
+        if open && !order.followed.contains(&last) {
+            options = set.copies.keys().copied().map(Packet::Copy).collect();
+        }
         options.push(Packet::Slice(around.number + slices));
         Step {
             start,
@@ -559,6 +613,22 @@ async fn fill_range(
             fits: false,
         }
     };
+    let open_end = open
+        && around
+            .next
+            .is_some_and(|next| !order.preceded.contains(&next));
+    let unseen = |from| {
+        let length = range.end - from;
+        let packet = length >= HEADER as u64 && volume.lost(&(from..range.end)) == length;
+        open_end && volume.crc32.is_none() && packet
+    };
+    if unseen(range.start) {
+        return Ok(vec![Filling {
+            packets: Vec::new(),
+            slices: 0,
+            last: around.last,
+        }]);
+    }
     let mut fillings: Vec<Filling> = Vec::new();
     let mut dead = BTreeSet::new();
     let mut packets: Vec<(u64, Packet)> = Vec::new();
@@ -614,14 +684,14 @@ async fn fill_range(
             }
         }
         packets.push((start, packet));
-        if end < range.end {
+        if end < range.end && !unseen(end) {
             steps.push(step(end, last, slices));
             continue;
         }
         if around.slices.is_none_or(|count| count == slices)
             && around
                 .next
-                .is_none_or(|next| order.binary_search(&(last, next)).is_ok())
+                .is_none_or(|next| open_end || order.pairs.binary_search(&(last, next)).is_ok())
         {
             current.fits = true;
             fillings.push(Filling {

@@ -691,6 +691,36 @@ thread_local! {
 }
 
 impl Phase<'_> {
+    /// Whether a post that is damaged or lost is PAR2, so that the job can complete without it. Every
+    /// such decision is made here or by `RepairPlan::accounts_for`. Names are scrambled in ordinary
+    /// posts, so what arrived shows it as well as the name. `packets` is the staged post and the set
+    /// of its first packet, if it starts with one.
+    async fn is_parity(
+        &self,
+        artifact: &Artifact,
+        packets: Option<(&StagedArtifact, [u8; 16])>,
+    ) -> Result<bool> {
+        if parity_name(&artifact.name).is_some() {
+            return Ok(true);
+        }
+        let Some((staged, set)) = packets else {
+            return Ok(false);
+        };
+        self.only_packets(artifact, staged, set).await
+    }
+
+    async fn only_packets(
+        &self,
+        artifact: &Artifact,
+        staged: &StagedArtifact,
+        set: [u8; 16],
+    ) -> Result<bool> {
+        let gaps = artifact.loss().gaps;
+        nzb_par2::only_packets(&self.store, staged, set, &gaps, &self.cancel)
+            .await
+            .map_err(|err| error(err.to_string()))
+    }
+
     /// Keeps this phase's slots while it runs, and ends once the job is being cancelled.
     async fn watch(&self) {
         let interval =
@@ -1688,7 +1718,7 @@ impl Pipeline {
                     context.store.read_staged(staged.key(), staged.etag(), 0, artifact.bytes.min(64) as usize)
                         .await.map_err(storage_error)?
                 };
-                if let Some(key) = parity_key(&artifact.name, &prefix) {
+                if let Some(key) = parity_key(&artifact.name, nzb_par2::probe_set_id(&prefix)) {
                     if group.as_ref().is_some_and(|previous| *previous != key) {
                         return Ok(None);
                     }
@@ -1758,8 +1788,8 @@ impl Pipeline {
             let mut unknown = 0usize;
             let mut lost = BTreeMap::new();
             let mut notes = Vec::new();
-            // The scopes of the posts named like PAR2 that no set accounts for. Those whose bytes are
-            // not proven are left out.
+            // The scopes of the PAR2 posts that no set accounts for. Those whose bytes are not proven
+            // are left out.
             let mut unaccounted = BTreeMap::new();
             let mut packets = BTreeMap::new();
             let mut judged = BTreeSet::new();
@@ -1827,10 +1857,23 @@ impl Pipeline {
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
             let late = volumes::late_volumes(&mut downloads.iter().map(|file| file.name.as_str()));
+            let sets: BTreeSet<_> = probes
+                .iter()
+                .flatten()
+                .filter_map(|(_, prefix, _)| nzb_par2::probe_set_id(prefix))
+                .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if let Some((staged, prefix, _)) = probe {
-                    if let Some(group) = parity_key(&artifact.name, &prefix) {
-                        if let Some(id) = nzb_par2::probe_set_id(&prefix) {
+                    let mut set = nzb_par2::probe_set_id(&prefix);
+                    if let (None, Some(id)) = (set, nzb_par2::probe_damaged_set(&prefix)) {
+                        if sets.contains(&id)
+                            || context.only_packets(&artifact, &staged, id).await?
+                        {
+                            set = Some(id);
+                        }
+                    }
+                    if let Some(group) = parity_key(&artifact.name, set) {
+                        if let Some(id) = set {
                             packets.insert(staged.key().to_owned(), id);
                         }
                         groups.insert(group.clone());
@@ -1870,24 +1913,22 @@ impl Pipeline {
                             .or_insert(Some((name, entry.total_bytes())));
                     }
                 }
-                files.retain(|name, file| {
-                    if file.complete || file.bytes != 0 || !file.loss().checksums.is_empty() {
-                        return true;
+                let missing = |file: &&Artifact| {
+                    !file.complete && file.bytes == 0 && file.loss().checksums.is_empty()
+                };
+                for file in files.values().filter(missing).cloned().collect::<Vec<_>>() {
+                    if context.is_parity(&file, None).await? {
+                        unaccounted.insert(file.scope, true);
+                        continue;
                     }
-                    if parity_name(name).is_some() {
-                        unaccounted.insert(file.scope.clone(), true);
-                        return true;
+                    let lower = file.name.to_ascii_lowercase();
+                    if let Some(&Some((exact, size))) = posted.get(&lower) {
+                        if exact == file.name && size != 0 {
+                            files.remove(&file.name);
+                            lost.insert(lower, (file.name, size, 0usize));
+                        }
                     }
-                    let lower = name.to_ascii_lowercase();
-                    let Some(&Some((exact, size))) = posted.get(&lower) else {
-                        return true;
-                    };
-                    if exact != name || size == 0 {
-                        return true;
-                    }
-                    lost.insert(lower, (name.clone(), size, 0usize));
-                    false
-                });
+                }
             }
             if groups.len() > 1 {
                 // A damaged first packet can put a volume under a wrong set ID, so the Main packet
@@ -1995,14 +2036,11 @@ impl Pipeline {
                     }
                     if gaps.is_empty() {
                         accounted.insert(staged.key().to_owned());
-                    } else if checksums.len() == 1
-                        || (checksums.is_empty() && parity_name(&artifact.name).is_some())
-                    {
+                    } else if checksums.len() <= 1 {
                         unproven.push(Damaged {
                             volume,
                             gaps,
-                            exponent: recovery_volume(&artifact.name)
-                                .map_or(0, |slices| slices.start),
+                            exponent: recovery_volume(&artifact.name).map(|slices| slices.start),
                             crc32: checksums.first().copied(),
                         });
                     }
@@ -2202,7 +2240,8 @@ impl Pipeline {
             for (staged, artifact, _) in volumes {
                 if !accounted.contains(staged.key()) {
                     let holds = held.contains(staged.key());
-                    if parity_name(&artifact.name).is_some() {
+                    let first = packets.get(staged.key()).map(|&set| (&staged, set));
+                    if context.is_parity(&artifact, first).await? {
                         // Its name alone can be wrong. A damaged post is left out only if a packet
                         // shows that it is PAR2, or if nothing that arrived shows what it is.
                         let known = holds || packets.contains_key(staged.key());
@@ -4328,9 +4367,8 @@ pub(crate) fn parity_name(name: &str) -> Option<String> {
 /// packet. It sorts after set IDs.
 const HEADLESS: char = '~';
 
-fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {
-    nzb_par2::probe_set_id(prefix)
-        .map(|id| hex_bytes(&id))
+fn parity_key(name: &str, set: Option<[u8; 16]>) -> Option<String> {
+    set.map(|id| hex_bytes(&id))
         .or_else(|| parity_name(name).map(|base| format!("{HEADLESS}{base}")))
 }
 

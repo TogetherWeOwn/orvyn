@@ -1,3 +1,4 @@
+mod chain;
 mod gf;
 mod identify;
 mod packets;
@@ -9,6 +10,7 @@ mod volumes;
 #[cfg(target_arch = "wasm32")]
 pub mod workers;
 
+pub use chain::{only_packets, probe_damaged_set};
 pub use identify::FileChecksum;
 pub use packets::{probe_set_id, File, FileNames, RecoverySet, SliceChecksum};
 pub use repair::{InlineExecutor, PartJob, RepairPlan, Span, StripeExecutor, StripeJob};

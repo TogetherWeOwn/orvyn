@@ -453,6 +453,132 @@ export async function promisedBytesSmoke(context) {
     refuse("ordinary data named like PAR2 that contradicts its checksum", [...all, index(), v0(), { name: "x.par2", body: lone, arrives: changed(lone, 100), sums: "b" }]);
   }
 
+  // The names of these PAR2 posts do not show what they are. What arrived of them does, so each case above with a lost or
+  // damaged PAR2 post comes once more with scrambled names. Nothing shows it if the start of the post is lost.
+  const veil = (name) => createHash("md5").update(`veil ${name}`).digest("hex");
+  for (const one of [...cases]) {
+    const names = new Map();
+    let [damaged, shown] = [false, true];
+    const downloads = one.downloads.map((file) => {
+      if (!/\.par2$/i.test(file.name)) return file;
+      names.set(file.name, veil(file.name));
+      damaged ||= file.lost !== undefined || file.arrives !== undefined;
+      shown &&= ![file.lost].flat().includes(0);
+      return { ...file, name: names.get(file.name) };
+    });
+    if (!damaged) continue;
+    const veiled = (text) => [...names].reduce((all, [from, to]) => all.replace(from, to), text);
+    cases.push({ ...one, name: `scrambled PAR2 ${one.name}`, downloads, refuse: shown ? one.refuse : true,
+      files: one.files.map(([name, body]) => [veiled(name), body]), notes: one.notes?.map(veiled) });
+  }
+
+  // Ordinary posts, whose articles have checksums of their own only. The PAR2 posts have scrambled names.
+  {
+    const part = (n) => Buffer.from(Array.from({ length: 20_000 }, (_, i) => (i * (9 + n) + n * 17) % 247));
+    const set = [0, 1, 2].map((n) => [`own.part${n + 1}.bin`, part(n)]);
+    const f = (n, more) => ({ name: veil(n), body: part(n), sizes: five, ...more });
+    const all = [f(0), f(1), f(2)];
+    const [ibody, slice] = [par2Index(set, 20_000), par2Index(set, 20_000, true)];
+    // A recovery slice, and then what describes the set three times, each in an article.
+    const vbody = Buffer.concat([slice, ibody, ibody]), sizes = [slice.length, ibody.length, ibody.length];
+    const [i, a, b] = [10, 11, 12].map(veil);
+    const post = (name, body, more) => ({ ...parity([name, body]), ...more });
+    const vol = (name, more) => post(name, vbody, { sizes, ...more });
+    const [index, spare] = [post(i, ibody), vol(a)];
+    const pack = ["movie.zip", storedZip([["inner.bin", part(5)]])];
+    const zip = { ...parity(pack), name: veil(5), sizes: [10_000, pack[1].length - 10_000] };
+    const [zslice, zindex] = [par2Index([pack], 12_288, true), par2Index([pack], 12_288)];
+    const zvol = (name, more) => post(name, Buffer.concat([zslice, zindex, zindex]), { sizes: [zslice.length, zindex.length, zindex.length], ...more });
+    const done = (name, downloads, missing, files = set) => check(`scrambled ${name}`, downloads, false, files, "3", missing.toSorted().map((post) => `${post} could not be checked.`));
+    const refuse = (name, downloads, files = set) => check(`scrambled refused ${name}`, downloads, true, files, "3");
+    const named = [0, 1, 2].map((n) => ({ ...all[n], name: set[n][0] }));
+    done("control, everything arrived", [...all, index, spare, vol(b)], []);
+    done("control, PAR2 has its own names, a volume lost one article", [...all, { ...index, name: "own.par2" }, { ...spare, name: "own.vol0+1.par2" }, vol("own.vol1+1.par2", { lost: 1 })], ["own.vol1+1.par2"]);
+    for (const lost of [1, 2, [1, 2]]) {
+      done(`one of two volumes lost article ${lost}`, [...all, index, spare, vol(b, { lost })], [b]);
+      done(`only PAR2, one of two volumes lost article ${lost}`, [...named, index, spare, vol(b, { lost })], [b]);
+      done(`the only volume lost article ${lost}`, [...all, index, vol(a, { lost })], [a]);
+      done(`the only PAR2 post lost article ${lost}`, [...all, vol(a, { lost })], [a]);
+      done(`archive, one of two volumes lost article ${lost}`, [zip, post(i, zindex), zvol(a), zvol(b, { lost })], [b], [["movie/inner.bin", part(5)]]);
+      done(`one article of a file lost, a volume repairs it, a spare volume lost article ${lost}`, [all[0], { ...all[1], lost: 2, sums: "----b" }, all[2], index, spare, vol(b, { lost })], [b]);
+    }
+    done("both volumes lost an article", [...all, index, vol(a, { lost: 1 }), vol(b, { lost: 2 })], [a, b]);
+    // The packets of a post without a readable set must follow each other from its start.
+    const cut = (body, size) => Array.from({ length: Math.ceil(body.length / size) }, (_, n) => Math.min(size, body.length - n * size));
+    for (const lost of [1, 7, cut(slice, 1_500).length - 1]) {
+      // No set can be read, so the files keep the names that they were posted with.
+      done(`the only PAR2 post has one copy of each packet and lost article ${lost}`, [...named, post(a, slice, { sizes: cut(slice, 1_500), lost })], [a]);
+    }
+    // Nothing else shows how this post begins or ends, or its last packet, of which there is one copy.
+    const single = Buffer.concat([ibody.subarray(0, 64), Buffer.from("the only one")]);
+    single.writeUInt32LE(single.length, 8);
+    single.write("PAR 2.0\0Creator\0", 48, "latin1");
+    createHash("md5").update(single.subarray(32)).digest().copy(single, 16);
+    for (const [title, body] of [["", vbody], [" and one more packet", Buffer.concat([vbody, single])]]) {
+      const small = cut(body, 1_500);
+      for (const lost of [13, 14, 15].filter((article) => article < small.length)) {
+        done(`the only PAR2 post has three copies${title} and lost article ${lost}`, [...all, post(a, body, { sizes: small, lost })], [a]);
+      }
+      done(`the only PAR2 post has three copies${title} and lost its last bytes`, [...all, post(a, body, { sizes: [body.length - 10, 10], lost: 1 })], [a]);
+    }
+    // The slice in this volume is not the one that its name gives.
+    done("a volume with a wrong number in its name lost its first article", [...named, { ...index, name: "own.par2" }, { ...spare, name: "own.vol0+1.par2" },
+      post("own.vol1+1.par2", vbody, { sizes: cut(vbody, 1_500), lost: 0 })], ["own.vol1+1.par2"]);
+    for (const lost of [1, 2]) done(`index lost article ${lost}`, [...all, spare, post(i, ibody, { sizes: cut(ibody, 200), lost })], [i]);
+    // A byte is damaged on its way: in the header of the first packet, in the one of the next packet, or in a packet.
+    const fields = { "the magic": 1, "the length": 8, "the packet checksum": 17, "the set ID": 33, "the type": 50 };
+    const places = [...[["first", 0], ["next", slice.readUInt32LE(8)]].flatMap(([order, start]) =>
+      Object.entries(fields).map(([field, at]) => [`${field} of the ${order} packet`, start + at])), ["a slice", 200], ["the last packet", vbody.length - 1]];
+    for (const [place, at] of places) {
+      const hit = { arrives: changed(vbody, at) };
+      done(`a volume contradicts its checksum in ${place}`, [...all, index, spare, vol(b, { ...hit, sums: "--b" })], [b]);
+      done(`an article without a checksum is damaged in ${place}`, [...all, index, spare, vol(b, { ...hit, bare: [0, 1, 2] })], [b]);
+      done(`the only PAR2 post contradicts its checksum in ${place}`, [...all, vol(b, { ...hit, sums: "--b" })], [b]);
+      done(`the only PAR2 post has no checksum and is damaged in ${place}`, [...all, vol(b, { ...hit, bare: [0, 1, 2] })], [b]);
+    }
+    // The header of the only slice is lost. Its exponent is the one after the slices of the other volume, or 0.
+    const swap = parts.get("<swap-par2>")[1];
+    const packets = [];
+    for (let at = 0; at < volume[1].length; at += packets.at(-1).length) packets.push(volume[1].subarray(at, at + volume[1].readUInt32LE(at + 8)));
+    const [first, last] = packets.filter((packet) => packet.includes("RecvSlic"));
+    for (const [title, early, late] of [["second", first, last], ["first", last, first]]) {
+      const body = Buffer.concat([swap, late, swap]);
+      const cutSlice = post(b, body, { sizes: [swap.length - 10, 200, body.length - swap.length - 190], lost: 1 });
+      for (const [beside, others] of [["the other slice", [post(a, Buffer.concat([early, swap]))]], ["both slices", [post(a, volume[1])]], ["no slice", []]]) {
+        done(`the header of the ${title} slice is lost beside ${beside}`, [whole, post(i, swap), ...others, cutSlice], [b], described);
+      }
+    }
+    // Ordinary bytes arrived in these, whatever they are named, or nothing shows what they are.
+    const [ahead, mixed] = [Buffer.concat([ibody, lone]), Buffer.concat([ibody, lone, ibody])];
+    for (const [beside, others] of [["beside a set", [index, spare]], ["without another set", []]]) {
+      for (const name of ["data.bin", b]) {
+        for (const [kind, body] of [["and other data", ahead], ["around other data", mixed]]) {
+          done(`control, whole ${name} with packets ${kind}, ${beside}`, [...all, ...others, { name, body }], [], [...set, [name, body]]);
+        }
+        refuse(`packets and other data in ${name}, one article lost, ${beside}`, [...all, ...others, { name, body: ahead, sizes: [ahead.length - 4_000, 4_000], lost: 1 }]);
+        refuse(`packets and other data in ${name} against its checksum, ${beside}`, [...all, ...others, { name, body: ahead, arrives: changed(ahead, ahead.length - 9), sums: "b" }]);
+        for (const [field, at] of Object.entries(fields)) {
+          refuse(`packets and other data in ${name}, damaged in ${field} of the first packet, ${beside}`, [...all, ...others, { name, body: ahead, arrives: changed(ahead, at), sums: "b" }]);
+        }
+        for (const lost of [1, 2, 3]) {
+          refuse(`other data between packets in ${name}, article ${lost} lost, ${beside}`, [...all, ...others, { name, body: mixed, sizes: [ibody.length, 3_000, 3_000, 3_000, ibody.length], lost }]);
+        }
+      }
+      refuse(`a PAR2 post lost its first article, ${beside}`, [...all, ...others, vol(b, { lost: 0 })]);
+      refuse(`a PAR2 post lost all its articles, ${beside}`, [...all, ...others, vol(b, { lost: [0, 1, 2] })]);
+      refuse(`a file lost an article like a PAR2 post, ${beside}`, [all[0], { ...all[1], lost: 2 }, all[2], ...others, vol(b, { lost: 1 })]);
+    }
+    // What is left after the start of the last packet can be other data, and there is no other PAR2 post to compare it with.
+    refuse("the only PAR2 post lost the start of its last packet", [...all, post(i, ibody, { sizes: cut(ibody, 200), lost: 3 })]);
+    // All other data is lost. If another post shows how a volume of this set ends, this is none.
+    const cutOff = { name: "data.bin", body: ahead, sizes: [ibody.length, lone.length], lost: 1 };
+    refuse("packets in data.bin, all other data lost, beside a set", [...all, index, spare, cutOff]);
+    done("packets in data.bin, all other data lost, without another set", [...all, cutOff], ["data.bin"]);
+    // Nothing that arrived of it differs from a volume, and the note says so.
+    done("other data in the lost article of a volume", [...all, index, spare, vol(b, { body: Buffer.concat([slice, lone.subarray(0, ibody.length), ibody]), lost: 1 })], [b]);
+    refuse("other data in a slice and a lost article", [...all, index, spare, vol(b, { body: changed(vbody, 200), lost: 1 })]);
+  }
+
   // Each case runs in one of the four modes: with articles that the lane decodes or that arrive decoded, and
   // with all volumes from the start or on demand. The digest of a download is known in two of them.
   // `PROMISED_BYTES=0,1` runs all cases in these modes.

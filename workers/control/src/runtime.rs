@@ -359,7 +359,8 @@ impl WorkflowStep {
 }
 
 impl EngineStep {
-    /// A step that a pause does not hold back.
+    /// A step that a pause does not hold back. Another version can have saved its result, because the
+    /// result says only that the run waited, and nothing about files.
     pub async fn step<T, F, Fut>(&self, name: &str, action: F) -> Result<T>
     where
         T: Serialize + DeserializeOwned + 'static,
@@ -370,7 +371,7 @@ impl EngineStep {
             engine: self.clone(),
             gate: None,
         };
-        step(&ungated, name, action).await
+        any_version_step(&ungated, name, "2 hours", move |_| action()).await
     }
 
     /// Returns whether the event came.

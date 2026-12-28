@@ -6647,10 +6647,13 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
-    // Every article has the checksum. Without it, any other file can have the lost bytes.
+    // Every article has the checksum. Without it, the job says that nothing shows what was lost.
     ...[true, false].map((summed) => [`scrambled volume with a lost end${summed ? "" : " and no checksum"}`,
-      [post(changed(film, 18_000), { name: copy }), parity()[0], post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1,
-        sums: summed ? Array(2).fill(crc32(volume[1])) : undefined })], summed ? [...repaired, [copy, changed(film, 18_000)]] : null]),
+      [post(changed(film, 18_000), { name: copy }), parity()[0], post(volume[1], { name: scrambled, sizes: [4_500, volume[1].length - 4_500], lost: 1,
+        sums: summed ? Array(2).fill(crc32(volume[1])) : undefined })],
+      ...summed ? [[...repaired, [copy, changed(film, 18_000)]]] : unchecked(scrambled, [...repaired, [copy, changed(film, 18_000)]])]),
+    ["scrambled volume with other data after its lost article", [post(film), parity()[0],
+      post(Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, volume[1].length - 5_500)]), { name: scrambled, sizes: sliceSizes, lost: 1 })], null],
     ["file listed twice", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" }), post(lone, { name: "lone.bin" })],
       [...repaired, ["lone.bin", lone]]],
     ["file listed twice without processing", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" })], repaired, "0"],
@@ -6845,7 +6848,7 @@ async function damagedStartSmoke(bucket, published, fetched) {
         // What arrived contradicts the packet. The gap does not excuse it.
         ...damaged ? [] : [[`other data in ${place} and a lost article`, beside(set, genuine, damaged, body, { name, sizes, lost: 6 }), null]],
         [`lost article in ${place} beside a ${state} film`, beside(set, genuine, damaged, genuine, { name, sizes, lost: 3, whole: genuine }), repaired],
-        ...damaged ? [] : [[`lost article in ${place} without a checksum`, beside(set, genuine, damaged, genuine, { name, sizes, lost: 3 }), ...name.endsWith(".par2") ? unchecked(name) : [null]]],
+        ...damaged ? [] : [[`lost article in ${place} without a checksum`, beside(set, genuine, damaged, genuine, { name, sizes, lost: 3 }), ...unchecked(name)]],
       ];
     })),
     ["other data in a slice and a lost article beside a damaged film", beside(largeIndex, large, true, foreign(large, largeVolume.sizes, 3),
