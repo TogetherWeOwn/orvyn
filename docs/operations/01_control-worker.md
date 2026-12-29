@@ -38,9 +38,7 @@ For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the
 
 The default Wrangler targets are the production services, and a maintainer deploys them from a tag of `main` ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
 
-To deploy by hand in an emergency, use a clean checkout of the reviewed commit and Wrangler 4.169.0. Take a commit of `main`, because the next normal deploy [stops](./03_release.md#when-the-check-stops-a-deploy) when a Worker serves any other one. The commit must be a [bridge](./03_release.md#lease-reports). The live Articles version can be an unmarked one, so this can also deploy the first bridge.
-
-If a check fails, do not remove it. A commit without the marker is below the [rollback floor](./03_release.md#lease-reports). A commit whose lane objects send `refused` has its own commands in its version of this guide, and can go live only after the bridge.
+To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Take a commit of `main`, because the next normal deploy [stops](./03_release.md#when-the-check-stops-a-deploy) when a Worker serves any other one. Then use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commands check the live Articles version again, except when there is none and `first` is `yes`.
 
 Set three values at the top of the commands:
 
@@ -48,7 +46,7 @@ Set three values at the top of the commands:
 - `env` stays empty for production. For a staging copy, set it to `staging` and use the staging names.
 - `first` stays `no`. Set it to `yes` only when you know that the account does not have all of these Workers yet.
 
-Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles never an unmarked one if the other has `lease-reports=1`. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
+Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles as [03 · Release](./03_release.md#lease-reports) says. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
 
 Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit.
 
@@ -75,9 +73,18 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
       *) return 1 ;;
     esac
   }
+  marked() {
+    wrangler versions view "$1" -c "$articles" ${env:+"--env=$env"} --json |
+      jq -e '.annotations | (.["workers/message"] // "" | split(" ")[0]) == "lease-reports=1"
+        and (.["workers/tag"] // "" | test("^[0-9a-f]{40}$"))'
+  }
   ready() {
     for config in "$egress" "$articles" "$par2" "$control"; do
-      live "$config" || { [ "$first" = yes ] && missing "$config"; } || return 1
+      if version=$(live "$config"); then
+        [ "$config" != "$articles" ] || marked "$version" || return 1
+      else
+        [ "$first" = yes ] && missing "$config" || return 1
+      fi
     done
   }
   put() {
@@ -93,7 +100,6 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
   test "$(git rev-parse HEAD)" = "${commit:?}" &&
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
     grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
-    grep 'refused: None,' workers/control/src/download.rs &&
     ready &&
     bash .github/scripts/build-workers.sh &&
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
@@ -123,11 +129,11 @@ tools/obs-watch.py --from 2026-12-04T20:20:00Z --to 2026-12-04T20:55:00Z \
 
 ### Rolling back
 
-For a failed or partial deployment, use the run summary and Cloudflare's Deployments tab to identify the services that changed. If the previous Worker versions support the current schema, use Cloudflare version rollback on the affected services and verify authenticated health. Then:
+For a failed or partial deployment, use the run summary and Cloudflare's Deployments tab to identify the services that changed. If the previous Worker versions support the current schema, use Cloudflare version rollback on the affected services and verify authenticated health. Name each version yourself. Then:
 
 - Roll control back before the PAR2 service: control copies stored ZIP members through the PAR2 service's `/publish` route, so an older PAR2 version under a newer control fails those publications.
-- Do not take Articles below its [rollback floor](./03_release.md#lease-reports), even when the previous version supports the current schema. This holds for every rollback below as well.
-- Deploy the corresponding control and articles versions together, except when that Articles version is below the floor or you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix). Then only control goes back.
+- Do not take Articles below its [rollback floor](./03_release.md#lease-reports), even when the previous version supports the current schema. [Check](./03_release.md#checking-an-articles-target) each Articles version before you make it live. This holds for every rollback below as well.
+- Deploy the corresponding control and articles versions together, except when that Articles version fails the check or you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix). Then only control goes back. No check in CI covers that pair, so download a test job afterwards.
 - Across a dictionary checkpoint layout change (4 KiB rows or the version 3 column layout), an active large RAR5 extraction using the newer layout fails its next slice. Retry that job after the rollback.
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
@@ -486,6 +492,8 @@ These settings do not change how an app imports. A Servarr app moves the file ei
 | `article_batch_failed` | Control could not use the reply, for example because it was cut short. |
 
 An `article_batch_outcome` event with `provider_errors` and none of these classes means that the connection opened and reading failed, or that another download held the connection. An article counts as missing only when a provider says so. A failed connection says nothing about the article, so the step fails and the Workflow retries it.
+
+**Connection limit.** `The provider refused logins over its connection limit. Lower Connections for this server` means that the provider accepted no connection at all, so the download paused for a minute at a time until its retries ran out. Another client may use the account, or the plan may allow fewer connections. While the provider accepts some, the download goes on with those and tries the others again every minute. Set **Connections** to what the plan allows to avoid the refused logins.
 
 **CPU per job.** Workers cannot read their own CPU time, so stage receipts carry no CPU figures. Join them with Cloudflare analytics: control CPU per job comes from the Workflow instance, and service and Durable Object CPU from the job's time window, because only one job runs at a time. A step that the runtime stops at the CPU limit cannot record itself.
 
