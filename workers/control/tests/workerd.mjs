@@ -7412,6 +7412,20 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const [small, large] = [par2Index([other[0]]), par2Index([other[0]], 8192)];
   const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
   const mixed = [firstPacket(par2Index([extra], 4096, true), "RecvSlic"), firstPacket(other[1][1], "FileDesc")];
+  // Every Main packet of the recovery volume is damaged. Its packet lengths lead to its end, until one of
+  // the breaks cuts that chain.
+  const mainless = changed(recovery[1], (copy) => {
+    for (let at = 0; (at = copy.indexOf("PAR 2.0\0Main", at, "latin1")) >= 0; at += 16) copy[at + 16] ^= 1;
+  });
+  const misled = (body) => changed(body, (copy) => other[1][1].copy(copy, 32, 32, 48));
+  const second = Number(recovery[1].readBigUInt64LE(8));
+  const breaks = {
+    "first length": (body) => changed(body, (copy) => { copy[8] ^= 4; }),
+    "first magic": (body) => changed(body, (copy) => { copy[0] ^= 1; }),
+    "second length": (body) => changed(body, (copy) => { copy[second + 8] ^= 4; }),
+    "second magic": (body) => changed(body, (copy) => { copy[second] ^= 1; }),
+    "last byte": (body) => body.subarray(0, -1),
+  };
   const verdicts = {};
   const mismatches = [];
   // Cut so early that nothing of the copy is left. The header names a set that is checked.
@@ -7442,6 +7456,9 @@ async function extractedParitySmoke(bucket, staging, settings) {
     ["two sets that name different files the same", [other[0], ["a.par2", Buffer.concat([small, par2Index([["a.bin", note[1]]])])]], [other[0]]],
     ["no Main packet beside checked files", [...other,
       [recovery[0], withoutMain(changed(recovery[1], (copy) => other[1][1].copy(copy, 32, 32, 48)))]], null],
+    ["damaged Main packets beside checked files", [...other, [recovery[0], misled(mainless)]], null],
+    ...[["nothing", (body) => body], ...Object.entries(breaks)].map(([place, damage]) => [`damaged Main packets and ${place} damaged beside their index`,
+      [alpha, beta, index, [recovery[0], damage(mainless)]], [alpha, beta]]),
     ["no Main packet beside its index", [alpha, index, [recovery[0], withoutMain(headless(recovery[1]))]], [alpha, beta]],
     ["recovery volume lost its first packet", [alpha, index, [recovery[0], headless(recovery[1])]], [alpha, beta]],
     ["recovery volume has a wrong set ID", [alpha, index, [recovery[0], renamed(recovery[1])]], [alpha, beta]],
