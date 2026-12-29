@@ -7395,6 +7395,7 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const fixture = (article) => parts.get(`<${article}>`)[1];
   const changed = (body, change) => { const copy = Buffer.from(body); change(copy); return copy; };
   const headless = (body) => changed(body, (copy) => copy.fill(0, 0, 64));
+  const headed = (body) => changed(body, (copy) => copy.fill(0, 64));
   const renamed = (body) => changed(body, (copy) => { copy[32] ^= 1; });
   const [alpha, beta] = [["alpha.bin", fixture("alpha-good")], ["beta.bin", fixture("beta-good")]];
   const damaged = ["alpha.bin", fixture("alpha")];
@@ -7450,6 +7451,9 @@ async function extractedParitySmoke(bucket, staging, settings) {
     ["no readable volume", [damaged, beta, blank(index), blank(recovery)], null],
     ["empty volume", [damaged, beta, [index[0], Buffer.alloc(0)]], null],
     ["one set unreadable", [damaged, beta, blank(index), ...other], null],
+    ["only a header left, its set checked", [alpha, beta, index, [recovery[0], headed(recovery[1])]], [alpha, beta]],
+    ["only a header left, its set lost", [...other, alpha, [recovery[0], headed(recovery[1])]], null],
+    ["only a header left, its set lost, all files covered", [...other, [recovery[0], headed(recovery[1])]], null],
     ["one directory unreadable", [...inside("bad", [damaged, beta, blank(index)]), ...inside("good", other)], null],
     ["one directory checked", [...inside("good", [alpha, beta, index, blank(recovery)]), note],
       [...inside("good", [alpha, beta]), note]],
