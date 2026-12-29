@@ -42,19 +42,14 @@ npx --yes --prefer-offline --package=wrangler@4.169.0 -- bash -c '
   elif [[ "$1" != shards ]]; then
     exec node "$test" "$wrangler" "$1"
   fi
-  shards=(all step-stats lane-stats lanes)
-  pids=()
-  shards+=(paused)
-  for shard in "${shards[@]}"; do
-    node "$test" "$wrangler" "$shard" &
-    pids+=("$!")
-  done
-  status=0
-  for index in "${!pids[@]}"; do
-    if ! wait "${pids[index]}"; then
-      echo "workerd smoke failed (${shards[index]})" >&2
-      status=1
-    fi
-  done
-  exit "$status"
+  # Each group runs in a process of its own. xargs runs all of them, also after a failure, and then fails.
+  groups=$(node -e "import(\"./workers/control/tests/groups.mjs\").then(({ groups }) => console.log(groups.join(\"\\n\")))")
+  xargs -P "${SMOKE_PROCESSES:-6}" -I GROUP bash -c "
+    SECONDS=0
+    if node $test \"$wrangler\" GROUP; then
+      echo \"workerd smoke: GROUP took \$SECONDS seconds\"
+    else
+      echo \"workerd smoke failed (GROUP)\" >&2
+      exit 1
+    fi" <<< "$groups"
 ' workerd-smoke "$mode"
