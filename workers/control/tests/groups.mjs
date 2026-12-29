@@ -28,7 +28,7 @@ export const parts = {
   raw: "queue",
 };
 
-// The verify-orvyn skill runs these one at a time. They print what a person or an agent then checks.
+// The verification skill in .agents/skills runs these one at a time. They print what a person or an agent then checks.
 export const manual = [
   "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app",
   "sample-failure-manual", "sample-failure-app",
