@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     num::NonZeroU16,
     pin::pin,
     rc::{Rc, Weak},
@@ -51,6 +51,8 @@ pub(crate) const PROOF_CONNECTIONS: usize = 4;
 pub(crate) const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const RAW_ARTICLES: &str = "x-raw-articles";
+/// Set on every answer while a connection limit pauses the provider.
+const CONNECTION_LIMIT: &str = "x-connection-limit";
 const IDLE_SESSION_MS: u64 = 30_000;
 const ACTIVE_SESSION_MS: u64 = 5_000;
 const CAPACITY_WAIT_MS: u64 = 10_000;
@@ -72,6 +74,11 @@ const LEDGER: &str = "leases";
 const SOCKETS_OPEN: u64 = 1 << 32;
 /// Storage key of the cooldown after a connection limit, which holds back every account.
 const RETRY_AFTER: &str = "retry_after";
+/// How long a connection limit counts, as a cooldown or as a lower cap.
+const LIMIT_MS: u64 = 60_000;
+/// The answer to a lease request while the original object reads alone, because the provider
+/// allows fewer connections than the cap.
+const READ_ALONE: u16 = 421;
 const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
 const STATS_FLUSH_MS: u64 = 15_000;
@@ -227,12 +234,13 @@ struct LeaseRequest {
     cap: u8,
     /// Sockets the object has open or is about to open.
     holding: u16,
-    /// The failure to record. An original object from before `cooldown` may take the account from
-    /// the job's present settings, and holds back every account after a connection limit.
+    /// An outage, which every version of the original object records. Older lane objects name a
+    /// refused login or connection limit here as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<FailureKind>,
-    /// A refused login or connection limit that an original object from before `cooldown` must
-    /// not see. No lane object sends it yet, so that one that does finds it understood.
+    /// A refused login or connection limit. An original object from before `cooldown` may take the
+    /// account from the job's present settings and holds back every account after a limit, so it
+    /// must not find these in `failure`. It ignores this field and starts no cooldown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<FailureKind>,
     /// The storage key and length of the failed account's or endpoint's own cooldown. It starts
@@ -240,6 +248,10 @@ struct LeaseRequest {
     /// The live policy can change the length of an outage's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cooldown: Option<(String, u64)>,
+    /// After a connection limit, how many of the `holding` sockets are not connected. Older lane
+    /// objects do not say, so their limit pauses the provider, and do not know `READ_ALONE`.
+    #[serde(default)]
+    limited: Option<usize>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -675,7 +687,8 @@ pub struct ProviderConnections {
     connections: ConnectionLimit,
     in_flight: Rc<Cell<usize>>,
     connection_peaks: RefCell<(String, [usize; config::MAX_SERVERS])>,
-    sessions: RefCell<BTreeMap<(String, u16), Weak<CancellationToken>>>,
+    /// A list, because an object has few endpoints and a map makes the Worker larger.
+    sessions: RefCell<Vec<(String, u16, Weak<CancellationToken>)>>,
     idle: RefCell<Vec<IdleSession>>,
     idle_alarm: futures_util::lock::Mutex<Option<u64>>,
     /// Connections the running batches may open or have open.
@@ -685,6 +698,9 @@ pub struct ProviderConnections {
     sockets_open: Cell<bool>,
     /// Until when the provider may still count sockets this object lost all at once.
     settled: Cell<u64>,
+    /// The connections the provider accepted when it last refused one over its limit, and until
+    /// when they are the cap. Without any the provider is paused. Lane objects only know that.
+    limited: Cell<(usize, u64)>,
     /// The stored `LEDGER`, once read.
     saved: Cell<Option<u64>>,
     /// The sockets a lane object may have open, and until when it need not ask again.
@@ -727,6 +743,7 @@ impl DurableObject for ProviderConnections {
             leases: RefCell::default(),
             sockets_open: Cell::new(false),
             settled: Cell::new(0),
+            limited: Cell::default(),
             saved: Cell::new(None),
             held: Cell::default(),
             held_for: RefCell::default(),
@@ -741,7 +758,11 @@ impl DurableObject for ProviderConnections {
     async fn fetch(&self, mut request: Request) -> Result<Response> {
         let operation = article_route(&request);
         let context = Observation::request("provider_connections", operation, &request, true);
-        let response = observability::http(context, self.serve(&mut request)).await?;
+        let mut response = observability::http(context, self.serve(&mut request)).await?;
+        if self.allowed(1) == 0 {
+            // Fails on an answer that another object gave, which has it already.
+            let _ = response.headers_mut().set(CONNECTION_LIMIT, "1");
+        }
         if let Ok(metrics) = self.env.analytics_engine(crate::analytics::METRICS) {
             let _ = worker::AnalyticsEngineDataPointBuilder::new()
                 .indexes([operation])
@@ -846,15 +867,12 @@ impl ProviderConnections {
                 batch.shard = batch.shards.min(1);
             }
             if moved {
-                self.close_idle(server);
-                let body = serde_json::to_string(&batch)?;
-                let route = if batch.shard == 0 { "original" } else { "lane" };
-                return provider_object(&self.env, server, route, &body, batch.shard).await;
+                return self.pass_on(&batch, server).await;
             }
         }
         // Until this batch's sockets are idle or closed, the original object may not take
         // the lease back.
-        let _leasing = InFlight::new(self.leasing.clone(), usize::from(batch.shard != 0));
+        let leasing = InFlight::new(self.leasing.clone(), usize::from(batch.shard != 0));
         if batch.shard == 0 && provider_gate::cooldown(&first).await?.is_some() {
             self.close_idle(server);
             return Response::error("Provider is cooling down", 503);
@@ -868,7 +886,9 @@ impl ProviderConnections {
             } else if batch.shard == 0 {
                 let now = worker::Date::now().as_millis();
                 self.reserved.set(now + RESERVE_MS);
-                let free = u16::from(cap).saturating_sub(self.leases.borrow().total());
+                let free = self
+                    .allowed(cap)
+                    .saturating_sub(self.leases.borrow().total());
                 if now < self.short.get() {
                     free.min(1)
                 } else {
@@ -907,6 +927,12 @@ impl ProviderConnections {
                     Ok(delayed) => waited |= delayed,
                     Err(status) => {
                         self.close_idle(server);
+                        if status == READ_ALONE {
+                            // The original object takes this one's lease back first.
+                            drop(leasing);
+                            batch.shard = 0;
+                            return self.pass_on(&batch, server).await;
+                        }
                         return Response::error("Provider is busy", status);
                     }
                 }
@@ -1118,7 +1144,11 @@ impl ProviderConnections {
         let mut output = Vec::new();
         let mut idle = Vec::new();
         let mut failure = None;
+        let mut refused = 0;
         for mut lane in results {
+            if matches!(lane.failure, Some(NntpError::ServerConnectionLimit(_))) {
+                refused += 1;
+            }
             if matches!(lane.failure, Some(NntpError::LocalConnectionLimit)) {
                 lane.envelope.batch.unavailable = false;
             }
@@ -1136,12 +1166,22 @@ impl ProviderConnections {
                 failure = lane.failure;
             }
         }
+        // After a connection limit, the connections that this batch does not have. One that died
+        // counts too, because nothing shows that the provider would accept it again.
+        let limited = if refused == 0 { 0 } else { lanes - idle.len() };
+        // Whether the provider goes on with fewer connections after a limit.
+        let mut lowered = false;
         if batch.shard == 0 {
             let failure = failure.as_ref().map(FailureKind::from);
-            keys.record(&storage, &live.policy, failure, LimitScope::Account)
-                .await?;
-            // Saved first, so that the account waits however this check ends.
-            if matches!(failure, Some(FailureKind::Limit)) && !halted() {
+            let mut scope = Some(LimitScope::Account);
+            let open = limited != 0 && self.accepted(limited) != 0;
+            if !open {
+                // Saved first, so that the account waits however the next check ends.
+                keys.record(&storage, &live.policy, failure, LimitScope::Account)
+                    .await?;
+                scope = None;
+            }
+            if limited != 0 && !halted() {
                 let settings = config::ArticleSettings::for_batch(
                     &self.env,
                     &db,
@@ -1150,14 +1190,17 @@ impl ProviderConnections {
                 );
                 match settings.await {
                     Ok(Some(_)) => {
-                        keys.record(&storage, &live.policy, failure, LimitScope::Host)
-                            .await?;
+                        lowered = self.lower(cap_connections, limited) && open;
+                        scope = (!lowered).then_some(LimitScope::Host);
                     }
                     Ok(None) => {
                         ended.replace(Some(job_stopped()));
                     }
                     Err(_) => observability::note("provider_limit_scope_unknown"),
                 }
+            }
+            if let Some(scope) = scope {
+                keys.record(&storage, &live.policy, failure, scope).await?;
             }
         } else if let Some(failure) = &failure {
             // The original object owns the cooldowns. It records the failure and the next
@@ -1166,11 +1209,12 @@ impl ProviderConnections {
                 .ask_lease(
                     &batch,
                     server,
-                    cap_connections,
+                    (cap_connections, limited),
                     Some((failure.into(), &live.policy)),
                 )
                 .await;
-            if !matches!(reply, Ok(_) | Err(409 | 429 | 503)) {
+            lowered = limited != 0 && matches!(reply, Ok(()) | Err(READ_ALONE | 429));
+            if !matches!(reply, Ok(()) | Err(409 | READ_ALONE | 429 | 503)) {
                 observability::note("provider_failure_report_lost");
             }
         }
@@ -1197,6 +1241,14 @@ impl ProviderConnections {
             }
         }
         drop(promise);
+        if lowered {
+            // The refused logins only found every allowed connection taken.
+            if refused == lanes {
+                return Response::error("Provider is busy", 429);
+            }
+            combined.batch.blocked = false;
+            combined.batch.unavailable = false;
+        }
         let mut outcome = combined.outcome();
         if batch.stat || !snapshot.download.direct_decode {
             let mut response = self.send_batch(&combined, output, reservation)?;
@@ -1266,6 +1318,14 @@ impl ProviderConnections {
             patience,
         ));
         Response::from_body(worker::ResponseBody::Stream(pipe.readable()))
+    }
+
+    /// Sends a lane object's batch to the object its `shard` now names.
+    async fn pass_on(&self, batch: &Batch, server: &config::Server) -> Result<Response> {
+        self.close_idle(server);
+        let body = serde_json::to_string(batch)?;
+        let route = if batch.shard == 0 { "original" } else { "lane" };
+        provider_object(&self.env, server, route, &body, batch.shard).await
     }
 
     async fn expire_idle(&self) -> Result<Response> {
@@ -1340,6 +1400,32 @@ impl ProviderConnections {
         self.connections.occupancy().max(self.promised.get() + idle)
     }
 
+    /// The connections that all objects have, without the `lost` ones.
+    fn accepted(&self, lost: usize) -> usize {
+        (self.holding() + usize::from(self.leases.borrow().total())).saturating_sub(lost)
+    }
+
+    /// The part of `cap` that the provider's own limit leaves.
+    fn allowed(&self, cap: u8) -> u16 {
+        let (limit, until) = self.limited.get();
+        if worker::Date::now().as_millis() < until {
+            limit.min(cap.into()) as u16
+        } else {
+            cap.into()
+        }
+    }
+
+    /// Lowers the cap to the connections the provider accepted. Returns false when that leaves
+    /// none. A lease can count more connections than are open, so each `lost` one lowers the cap.
+    fn lower(&self, cap: u8, lost: usize) -> bool {
+        let left = usize::from(self.allowed(cap))
+            .saturating_sub(lost)
+            .min(self.accepted(lost));
+        self.limited
+            .set((left, worker::Date::now().as_millis() + LIMIT_MS));
+        left != 0
+    }
+
     /// Waits briefly for dropped sockets to finish closing.
     async fn closed_to(&self, target: usize) -> bool {
         for _ in 0..CLOSE_POLLS {
@@ -1405,13 +1491,15 @@ impl ProviderConnections {
 
     fn session(&self, server: &config::Server) -> Rc<CancellationToken> {
         let mut sessions = self.sessions.borrow_mut();
-        sessions.retain(|_, token| token.strong_count() != 0);
-        let slot = sessions
-            .entry((server.host_key(), server.port))
-            .or_default();
-        slot.upgrade().unwrap_or_else(|| {
+        sessions.retain(|(.., token)| token.strong_count() != 0);
+        let host = server.host_key();
+        let known = sessions
+            .iter()
+            .find(|(known, port, _)| *known == host && *port == server.port)
+            .and_then(|(.., token)| token.upgrade());
+        known.unwrap_or_else(|| {
             let token = Rc::new(CancellationToken::new());
-            *slot = Rc::downgrade(&token);
+            sessions.push((host, server.port, Rc::downgrade(&token)));
             token
         })
     }
@@ -1453,7 +1541,7 @@ impl ProviderConnections {
             if (same || own) && now < self.held.get().1 {
                 return Ok(waited);
             }
-            self.ask_lease(batch, server, cap, None).await?;
+            self.ask_lease(batch, server, (cap, 0), None).await?;
             self.held_for
                 .replace(Some((Cooldown::new(server), unpenalized)));
             *checked = (refusals, worker::Date::now().as_millis() + shards::LEASE_MS);
@@ -1461,11 +1549,12 @@ impl ProviderConnections {
         }
     }
 
+    /// `limited` is what `LeaseRequest` tells of it.
     async fn ask_lease(
         &self,
         batch: &Batch,
         server: &config::Server,
-        cap: u8,
+        (cap, limited): (u8, usize),
         failure: Option<(FailureKind, &config::ProviderPolicy)>,
     ) -> std::result::Result<(), u16> {
         // A later answer replaces the lease, so it must not overtake one still on its way.
@@ -1481,6 +1570,10 @@ impl ProviderConnections {
             let (key, length) = keys.penalty(policy, failure, LimitScope::Account)?;
             Some((key.to_owned(), length))
         });
+        let (refused, failure) = match failure.map(|(failure, _)| failure) {
+            Some(FailureKind::Other) => (None, Some(FailureKind::Other)),
+            refused => (refused, None),
+        };
         let request = LeaseRequest {
             job: batch.job.clone(),
             server: batch.server,
@@ -1489,9 +1582,10 @@ impl ProviderConnections {
             shards: batch.shards,
             cap,
             holding,
-            failure: failure.map(|(failure, _)| failure),
-            refused: None,
+            failure,
+            refused,
             cooldown,
+            limited: Some(limited),
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
         // A call that fails met an original object that was restarting.
@@ -1499,6 +1593,11 @@ impl ProviderConnections {
             .await
             .map_err(|_| 429u16)?;
         if reply.status_code() != 200 {
+            if reply.headers().has(CONNECTION_LIMIT).unwrap_or(false) {
+                // Only for the answer to this batch, because the next lease tells.
+                self.limited
+                    .set((0, worker::Date::now().as_millis() + shards::LEASE_MS));
+            }
             return Err(reply.status_code());
         }
         let granted = reply.json::<u16>().await.map_err(|_| 429u16)?;
@@ -1541,8 +1640,8 @@ impl ProviderConnections {
             &request.job,
             &mut request.snapshot,
         );
-        // Without its settings the job may have stopped or been given another account. The lane
-        // object gets no connections then, but its failure still starts its own cooldown.
+        // Without its settings the job may have stopped or changed accounts, so nothing is granted.
+        // The failure then needs its own `cooldown` or settings that are still cached to start one.
         let ((snapshot, current, active), refusal) = match settings.await {
             Ok(settings) => (settings, job_stopped()),
             Err(err) => (
@@ -1578,12 +1677,26 @@ impl ProviderConnections {
         } else {
             LimitScope::Account
         };
-        keys.record(&storage, &live.policy, failure, scope).await?;
+        let limited = request.limited.unwrap_or(0);
+        let lowered = active && limited != 0 && {
+            // The lease may be for more connections than the object has.
+            let mut leases = self.leases.borrow_mut();
+            leases.grant(request.shard, 0, request.holding, request.cap, 0);
+            drop(leases);
+            self.lower(request.cap, limited)
+        };
+        if !lowered {
+            keys.record(&storage, &live.policy, failure, scope).await?;
+        }
         if !active {
             return refusal;
         }
         let now = worker::Date::now().as_millis();
         let cooling = keys.active(&storage, &live.policy, now).await?;
+        if !cooling && self.allowed(request.cap) < request.cap.into() {
+            let status = request.limited.map_or(429, |_| READ_ALONE);
+            return Response::error("Provider is busy", status);
+        }
         let own = self.promised.get() != 0 || now < self.reserved.get();
         let wanted = if cooling || self.settling() {
             0
@@ -1627,6 +1740,10 @@ impl ProviderConnections {
             let reply = provider_object(&self.env, server, "release", "", shard).await;
             if matches!(reply, Ok(reply) if matches!(reply.status_code(), 200 | 404)) {
                 self.leases.borrow_mut().release(shard, serial);
+                if self.limited.get().0 != 0 {
+                    // The provider may still count the connections that these had.
+                    self.settle();
+                }
             }
         }
         self.save().await
@@ -1637,12 +1754,14 @@ impl ProviderConnections {
             self.settle();
         }
         self.close_idle(server);
-        if let Some(session) = self
-            .sessions
-            .borrow_mut()
-            .remove(&(server.host_key(), server.port))
-            .and_then(|token| token.upgrade())
-        {
+        let host = server.host_key();
+        let mut sessions = self.sessions.borrow_mut();
+        let known = sessions
+            .iter()
+            .position(|(known, port, _)| *known == host && *port == server.port)
+            .map(|index| sessions.swap_remove(index));
+        drop(sessions);
+        if let Some(session) = known.and_then(|(.., token)| token.upgrade()) {
             session.cancel();
         }
     }
@@ -1732,8 +1851,11 @@ impl ProviderConnections {
                 if keys.active(&storage, &server.policy, now).await? {
                     return failure("Provider is cooling down", 409);
                 }
-                let cap = u16::from(server.connection_cap(&settings.servers));
-                let spare = || cap.saturating_sub(self.leases.borrow().total());
+                let cap = server.connection_cap(&settings.servers);
+                let spare = || {
+                    self.allowed(cap)
+                        .saturating_sub(self.leases.borrow().total())
+                };
                 self.reclaim(server).await?;
                 let Some(limit) = NonZeroU16::new(spare())
                     .filter(|spare| usize::from(spare.get()) > self.holding())
@@ -1967,8 +2089,8 @@ impl Cooldown {
         let backoff = u64::from(policy.outage_backoff_seconds) * 1000;
         match failure {
             FailureKind::Limit => Some(match scope {
-                LimitScope::Account => (&self.limit, 60_000),
-                LimitScope::Host => (RETRY_AFTER, 60_000),
+                LimitScope::Account => (&self.limit, LIMIT_MS),
+                LimitScope::Host => (RETRY_AFTER, LIMIT_MS),
             }),
             _ if policy.disable_penalties => None,
             FailureKind::Auth => Some((&self.account, 300_000)),
@@ -2519,6 +2641,9 @@ async fn fetch_batch(
             .await
             .map_err(|err| error(err.to_string()))?;
     };
+    if result.headers().has(CONNECTION_LIMIT)? {
+        source.limited.set(true);
+    }
     if result.status_code() == 204 {
         return Ok(BatchResult {
             replies: (0..ids.len()).map(|_| Reply::Missing).collect(),
@@ -2746,6 +2871,8 @@ struct ArticleSource<'a> {
     share: u32,
     providers: bool,
     byob: bool,
+    /// Whether a connection limit paused a provider since the last `fetch` began.
+    limited: Cell<bool>,
 }
 
 pub async fn paced(env: &Env, db: &Db) -> Result<bool> {
@@ -2876,6 +3003,7 @@ impl ArticleSource<'_> {
         segments: &[NzbSegment],
         progress: u64,
     ) -> nzb_storage::Result<VecDeque<Option<Fetched>>> {
+        self.limited.set(false);
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
         let mut remaining = articles.len();
         let mut rechecked = false;
@@ -2902,9 +3030,15 @@ impl ArticleSource<'_> {
             {
                 return Ok(articles.into());
             }
-            return Err(download_error(
-                "provider errors prevented confirming whether some articles are missing",
-            ));
+            return Err(download_error(self.unconfirmed()));
+        }
+    }
+
+    fn unconfirmed(&self) -> &'static str {
+        if self.limited.get() {
+            "The provider refused logins over its connection limit. Lower Connections for this server"
+        } else {
+            "provider errors prevented confirming whether some articles are missing"
         }
     }
 
@@ -3597,6 +3731,7 @@ impl<'a> ArticleSource<'a> {
             providers: worker::js_sys::Reflect::get(env, &"PROVIDERS".into())
                 .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null()),
             byob: crate::runtime::byob_reads(env),
+            limited: Cell::default(),
         })
     }
 }
