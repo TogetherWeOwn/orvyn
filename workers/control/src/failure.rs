@@ -42,10 +42,13 @@ pub fn safe_failure(message: &str) -> String {
         | "The provider refused logins over its connection limit. Lower Connections for this server"
         | "Download has missing or damaged articles and recovery is disabled"
         | "Download has missing or damaged files and no PAR2 recovery data"
+        | "staged object changed after it was written"
+        | "download has conflicting whole-file checksums"
         | "download has missing or damaged files or invalid filenames"
         | "download has missing or damaged files without usable recovery data"
         | "PAR2 found damage outside its recoverable files"
         | "extracted PAR2 found damage outside its recoverable files"
+        | "extracted PAR2 data is damaged and leaves files unchecked"
         | "No supplied archive password worked"
         | "A nested NZB could not be queued because it duplicates another job"
         | "output contains an unwanted file extension"
@@ -80,6 +83,7 @@ pub fn safe_failure(message: &str) -> String {
             "Archive checksum mismatch".into()
         }
         message if message.starts_with("SFV checksum mismatch") => "SFV checksum mismatch".into(),
+        message if message.starts_with("MD5 checksum mismatch") => "MD5 checksum mismatch".into(),
         message if message.starts_with("invalid archive:") => "invalid archive or checksum".into(),
         message if message.starts_with("archive I/O failed:") => "Archive read failed".into(),
         message if message.starts_with("ZIP extraction failed:") => {
@@ -112,10 +116,11 @@ pub fn cause(message: &str) -> Option<&'static str> {
         "article service unavailable" => "article_service_unavailable",
         "Download has missing or damaged articles and recovery is disabled" => "recovery_disabled",
         "Download has missing or damaged files and no PAR2 recovery data"
-        | "download has missing or damaged files without usable recovery data" => {
-            "no_recovery_data"
-        }
-        "download has missing or damaged files or invalid filenames" => "invalid_download",
+        | "download has missing or damaged files without usable recovery data"
+        | "extracted PAR2 data is damaged and leaves files unchecked" => "no_recovery_data",
+        "staged object changed after it was written" => "staged_object_changed",
+        "download has conflicting whole-file checksums"
+        | "download has missing or damaged files or invalid filenames" => "invalid_download",
         "PAR2 repair needs more recovery data" => "insufficient_recovery",
         "PAR2 found damage outside its recoverable files"
         | "extracted PAR2 found damage outside its recoverable files" => "uncovered_damage",
@@ -125,6 +130,7 @@ pub fn cause(message: &str) -> Option<&'static str> {
         "invalid archive or checksum"
         | "Archive checksum mismatch"
         | "SFV checksum mismatch"
+        | "MD5 checksum mismatch"
         | "ZIP extraction or checksum verification failed" => "archive_integrity",
         "A nested NZB could not be queued because it duplicates another job" => {
             "duplicate_nested_nzb"

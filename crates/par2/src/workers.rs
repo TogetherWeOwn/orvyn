@@ -256,7 +256,7 @@ async fn stream_part(
     if job.ranges.len() > MAX_PART_RANGES {
         return Err(Error::Invalid("repair part layout"));
     }
-    if coalesce {
+    if coalesce && job.ranges.iter().all(|span| span.etag.is_none()) {
         job.coalesce_published_ranges();
         return publish::stream_part(job, total, store, target).await;
     }
@@ -265,7 +265,11 @@ async fn stream_part(
     let ranges = stream::iter(job.ranges)
         .map(move |span| {
             let reader = R2Store(reader.0.clone());
-            async move { reader.read_range(&span.key, span.offset, span.length).await }
+            async move {
+                reader
+                    .read_staged(&span.key, span.etag.as_deref(), span.offset, span.length)
+                    .await
+            }
         })
         .buffered(4);
     let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));

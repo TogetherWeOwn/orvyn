@@ -252,7 +252,7 @@
   "Replace dots in names with spaces": "Sustituir puntos por espacios en los nombres",
   "Use ASCII-safe names": "Usar nombres compatibles con ASCII",
   "Archives and recovery": "Archivos comprimidos y recuperación",
-  "Download all PAR2 volumes": "Descargar todos los volúmenes PAR2",
+  "Download PAR2 volumes before the first check": "Descargar los volúmenes PAR2 antes de la primera comprobación",
   "Stop early when PAR2 cannot repair the download": "Detener pronto si PAR2 no puede reparar la descarga",
   "Retain downloaded files for manual recovery after repair fails": "Conservar los archivos descargados para recuperación manual si falla la reparación",
   "Publish downloaded PAR2 files": "Publicar los archivos PAR2 descargados",
