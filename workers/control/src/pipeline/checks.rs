@@ -89,7 +89,7 @@ pub(super) enum ExtractedVerification {
 
 struct LentVolume {
     directory: String,
-    named_set: bool,
+    named_set: Option<[u8; 16]>,
     volume: Option<StagedArtifact>,
 }
 
@@ -130,7 +130,7 @@ impl Pipeline {
                         return Err(error("too many PAR2 volumes in extracted output"));
                     }
                     let directory = directory_of(&artifact.name).to_owned();
-                    let mut named_set = false;
+                    let mut named_set = None;
                     let volume = if artifact.bytes == 0 {
                         None
                     } else {
@@ -145,7 +145,7 @@ impl Pipeline {
                             )
                             .await
                             .map_err(storage_error)?;
-                        named_set = nzb_par2::probe_set_id(&prefix).is_some();
+                        named_set = nzb_par2::probe_set_id(&prefix);
                         Some(staged)
                     };
                     // A damaged header can name another real set. Only this volume's
@@ -309,11 +309,13 @@ impl Pipeline {
                 }
             }
             // A volume that no set can use may describe the files that no set covers. One that
-            // still names a set shows that a set was lost.
+            // names a set that was not checked shows that a set was lost.
             let unchecked = strays.iter().zip(&lent).any(|(&stray, lender)| {
                 let directory = &lender.directory;
                 stray
-                    && (lender.named_set
+                    && (lender
+                        .named_set
+                        .is_some_and(|id| !sets.contains_key(&(directory.clone(), id)))
                         || !sets.keys().any(|(checked, _)| checked == directory)
                         || files.keys().any(|name| {
                             directory_of(name).eq_ignore_ascii_case(directory)
