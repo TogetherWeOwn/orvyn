@@ -304,6 +304,13 @@ fn with_quick_open(
     ])
 }
 
+/// A quick open record with a right checksum around a copy of `header`.
+/// `distance` counts back from the quick open header to the original.
+fn cached(distance: usize, header: &[u8]) -> Vec<u8> {
+    let sizes = [vint(distance as u64), vint(header.len() as u64)].concat();
+    block(&[&[0], sizes.as_slice(), header].concat())
+}
+
 #[test]
 fn a_wrong_checksum_on_an_encrypted_quick_open_header_derives_no_key() {
     let quick_open = |damage| {
@@ -358,10 +365,7 @@ fn a_changed_file_name_is_refused_when_quick_open_holds_a_copy() {
     let data = TEXT.repeat(2);
     let first = file("payload.txt", &data, &[]);
     let header = &first[..first.len() - data.len()];
-    let cache = |distance: usize| {
-        let sizes = [vint(distance as u64), vint(header.len() as u64)].concat();
-        block(&[&[0], sizes.as_slice(), header].concat())
-    };
+    let cache = |distance| cached(distance, header);
     let volume = |first: &[u8]| vec![with_quick_open(first, cache, &[], |service| service)];
 
     let (outcome, added) = unpack(
@@ -374,6 +378,45 @@ fn a_changed_file_name_is_refused_when_quick_open_holds_a_copy() {
 
     let (outcome, _) = unpack(&volume(&first), None, Route::Staged);
     assert_eq!(outcome.unwrap(), [("out/payload.txt".to_owned(), data)]);
+}
+
+/// A cache with an end record answers for every header, so its copies need
+/// right checksums of their own.
+#[test]
+fn a_damaged_copy_in_a_complete_quick_open_cache_is_not_used() {
+    let data = TEXT.repeat(2);
+    let end = end_header(false);
+    let volume = |physical: &[u8], copy: &[u8]| {
+        let prefix = [physical, data.as_slice(), end.as_slice()].concat();
+        let cache = |distance| [cached(distance, copy), cached(end.len(), &end)].concat();
+        with_quick_open(&prefix, cache, &[], |service| service)
+    };
+    let header = |extra: &[u8]| {
+        let mut header = file("payload.txt", &data, extra);
+        header.truncate(header.len() - data.len());
+        header
+    };
+
+    let plain = header(&[]);
+    let damaged_copy = [volume(&plain, &renamed(&plain, "payload.txt"))];
+    for route in [Route::Staged, Route::Streamed] {
+        let (outcome, _) = unpack(&damaged_copy, None, route);
+        assert_eq!(
+            outcome.unwrap(),
+            [("out/payload.txt".to_owned(), data.clone())],
+            "{route:?}"
+        );
+    }
+
+    let encrypted = header(&file_encryption(USUAL_COUNT));
+    let damaged = with_wrong_checksum(encrypted.clone());
+    let (outcome, keys) = derivations(&volume(&damaged, &damaged));
+    assert!(
+        matches!(outcome, Err(RarError::HeaderCrcMismatch { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(keys, 0);
+    assert_eq!(derivations(&volume(&encrypted, &encrypted)).1, 1);
 }
 
 #[test]

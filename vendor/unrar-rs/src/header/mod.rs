@@ -1229,13 +1229,16 @@ fn parse_quick_open_cached_header(bytes: &[u8], offset: u64) -> RarResult<RawHea
         });
     }
 
-    common::parse_raw_header_from_parts(
+    let raw = common::parse_raw_header_from_parts(
         offset,
         stored_crc,
         header_size,
         header_size_vint_len,
         bytes[body_start..body_end].to_vec(),
-    )
+    )?;
+    // The record's checksum covers a copy that was already damaged.
+    raw.verify_crc()?;
+    Ok(raw)
 }
 
 pub(crate) fn parse_service_from_raw(
