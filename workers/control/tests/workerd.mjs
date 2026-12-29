@@ -6322,7 +6322,7 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
         const id = await add(name, articles, 0, "", { pp: "1" });
         const result = await finished(id);
         assert.equal(result.status, "Failed", name);
-        if (expected !== "fails") assert.match(result.fail_message, /without usable recovery data/);
+        if (expected !== "fails") assert.match(result.fail_message, expected ?? /without usable recovery data/);
         assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, []);
       }
       verdicts[label] = "ok";
@@ -6457,6 +6457,59 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
       for (const [label, [posted, expected]] of Object.entries(rows)) {
         posted.forEach((file, number) => parts.set(`<same-${number}>`, file));
         await check(`same ${label}, ${header}`, posted.map((_, number) => `same-${number}`), expected);
+      }
+    }
+  }
+  // A name that only a further set gives is published as a copy. The checksum lists count for it too.
+  {
+    const same = Buffer.from("matching data");
+    const other = Buffer.from("other data");
+    const [x, left, right, odd] = [["x.bin", other], ["left.bin", same], ["right.bin", same], ["odd.bin", same]];
+    const own = par2Index([x]);
+    const further = (...files) => Buffer.concat([par2Index(files), par2Index(files, 4096, true)]);
+    const misled = (body) => { const copy = Buffer.from(body); own.copy(copy, 32, 32, 48); return copy; };
+    const pair = further(left, right);
+    const index = ["x.par2", own];
+    const causes = {
+      "header of another set": [index, ["pair.par2", misled(pair)]],
+      "no Main packet": [index, ["pair.par2", withoutMain(misled(par2Index([left, right])))]],
+      "after another index": [["x.par2", Buffer.concat([own, pair])]],
+    };
+    const kinds = {
+      sfv: (name, body) => `${name} ${crc32(body).toString(16).padStart(8, "0")}\n`,
+      md5: (name, body) => `${createHash("md5").update(body).digest("hex")}  ${name}\n`,
+    };
+    for (const [kind, line] of Object.entries(kinds)) {
+      const mismatch = new RegExp(`${kind.toUpperCase()} checksum mismatch`);
+      const list = (...lines) => [`release.${kind}`, Buffer.from(lines.map(([name, body]) => line(name, body)).join(""))];
+      const [wrong, correct] = [[right[0], other], right];
+      const rows = [];
+      for (const [cause, volumes] of Object.entries(causes)) {
+        const kept = volumes.filter(([name]) => name === "pair.par2" || volumes.length === 1);
+        for (const [label, said] of [["wrong", [wrong]], ["correct", [correct]], ["correct for left, wrong for right", [left, wrong]]]) {
+          const listed = list(...said);
+          rows.push([`${cause}, ${label}`, [x, left, ...volumes, listed], said.includes(wrong) ? mismatch : [x, left, right, ...kept, listed]]);
+        }
+      }
+      const volumes = causes["header of another set"];
+      const kept = volumes[1];
+      const add = (label, posted, expected) => rows.push([label, posted, expected]);
+      add("wrong for left", [x, left, ...volumes, list([left[0], other], correct)], mismatch);
+      add("correct for left only", [x, left, ...volumes, list(left)], [x, left, right, kept, list(left)]);
+      add("two lines for right", [x, left, ...volumes, list(correct, wrong)], /Pipeline step failed/);
+      add("right posted, wrong", [x, left, right, ...volumes, list(wrong)], mismatch);
+      add("scrambled source, wrong", [x, odd, ...volumes, list([odd[0], same], wrong)], mismatch);
+      add("scrambled source, correct", [x, odd, ...volumes, list([odd[0], same], correct)], [x, odd, right, kept, list([odd[0], same], correct)]);
+      // A copy can be a list. It counts like a list that was posted.
+      for (const [label, said] of [["wrong", [x[0], same]], ["correct", x]]) {
+        const text = Buffer.from(line(...said));
+        const [source, copied] = [["left.txt", text], [`right.${kind}`, text]];
+        const volume = ["pair.par2", misled(further(source, copied))];
+        add(`copied list, ${label}`, [x, source, index, volume], label === "wrong" ? mismatch : [x, source, copied, volume]);
+      }
+      for (const [label, posted, expected] of rows) {
+        posted.forEach((file, number) => parts.set(`<listed-${number}>`, file));
+        await check(`${kind} list, ${label}`, posted.map((_, number) => `listed-${number}`), expected);
       }
     }
   }
