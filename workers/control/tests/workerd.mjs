@@ -6500,6 +6500,14 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
       add("right posted, wrong", [x, left, right, ...volumes, list(wrong)], mismatch);
       add("scrambled source, wrong", [x, odd, ...volumes, list([odd[0], same], wrong)], mismatch);
       add("scrambled source, correct", [x, odd, ...volumes, list([odd[0], same], correct)], [x, odd, right, kept, list([odd[0], same], correct)]);
+      // Another file was posted as right.bin, and PAR2 gives it its own name. The copy is right.bin now.
+      const film = ["film.bin", Buffer.from("another file")];
+      const both = par2Index([x, film]);
+      const renamed = Buffer.from(pair);
+      both.copy(renamed, 32, 32, 48);
+      const swapped = [x, left, [right[0], film[1]], ["x.par2", both], ["pair.par2", renamed]];
+      add("other file posted as right, wrong", [...swapped, list([right[0], film[1]])], mismatch);
+      add("other file posted as right, correct", [...swapped, list(correct)], [x, left, right, film, ["pair.par2", renamed], list(correct)]);
       // A copy can be a list. It counts like a list that was posted.
       for (const [label, said] of [["wrong", [x[0], same]], ["correct", x]]) {
         const text = Buffer.from(line(...said));
