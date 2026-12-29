@@ -283,6 +283,29 @@ pub(crate) fn parse_headers_with_scan<R: Read + Seek>(
     }
 }
 
+/// Parse the headers of one whole volume to report them, without a password.
+///
+/// Like [`parse_all_headers`], but it reads past a header whose CRC32 is wrong:
+/// a volume that needs repair still has to be recognised.
+pub(crate) fn parse_headers_for_probe<R: Read + Seek>(reader: &mut R) -> RarResult<ParsedHeaders> {
+    let mut short = None;
+    let walk = walk_all_headers(
+        reader,
+        None,
+        &crate::crypto::KdfCache::new(),
+        HeaderParseOptions::default(),
+        HeaderScan::ForFacts,
+        &mut short,
+    )?;
+    if let Some(error) = short.and_then(|short| short.strict_error) {
+        return Err(error);
+    }
+    match walk {
+        HeaderWalk::Parsed(parsed) => Ok(parsed),
+        HeaderWalk::HeaderEncrypted(_) => Err(RarError::EncryptedArchive),
+    }
+}
+
 /// Continue a physical walk at a previously validated file-data boundary.
 /// Only archive keying metadata survives; file and service vectors are new.
 pub(crate) fn resume_headers_with_scan<R: Read + Seek>(
@@ -537,6 +560,10 @@ fn walk_headers_from<R: Read + Seek>(
                 return Ok(HeaderWalk::Parsed(result));
             }
         };
+        // Only a walk that reports what it reads may go past a damaged header.
+        if scan != HeaderScan::ForFacts {
+            raw.verify_crc()?;
+        }
 
         debug!(
             "header type={:?} flags={:#x} size={} data_size={} at offset={}",
@@ -563,6 +590,8 @@ fn walk_headers_from<R: Read + Seek>(
                     // `Err(EncryptedArchive)` exactly as it always did.
                     None => return Ok(HeaderWalk::HeaderEncrypted(enc)),
                 };
+                // No walk derives a key from a damaged record.
+                raw.verify_crc()?;
 
                 if let Some(check_data) = enc.check_data
                     && !kdf_cache.verify_password_rar5(pwd, &enc.salt, enc.kdf_count, &check_data)
@@ -889,6 +918,7 @@ fn parse_quick_open_headers_at<R: Read + Seek>(
     let Some(qopen_raw) = common::read_raw_header(reader)? else {
         return Ok(None);
     };
+    qopen_raw.verify_crc()?;
     if qopen_raw.header_type != HeaderType::Service {
         return Ok(None);
     }

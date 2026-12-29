@@ -1662,7 +1662,12 @@ mod tests {
 
     #[test]
     fn open_rejects_main_header_volume_number_above_cap_instead_of_allocating() {
-        match RarArchive::open(std::io::Cursor::new(FUZZ_OOM_HUGE_VOLUME_NUMBER.to_vec())) {
+        // The fuzzer left the header checksum wrong. Right it, so that the volume
+        // number is what gets refused.
+        let mut archive = FUZZ_OOM_HUGE_VOLUME_NUMBER.to_vec();
+        let crc = crc32fast::hash(&archive[22..22 + 1 + 0x60]);
+        archive[18..22].copy_from_slice(&crc.to_le_bytes());
+        match RarArchive::open(std::io::Cursor::new(archive)) {
             Err(RarError::ResourceLimit { .. }) => {}
             Err(err) => panic!("expected a resource-limit rejection, got {err}"),
             Ok(_) => panic!("expected a resource-limit rejection, got success"),
