@@ -109,7 +109,7 @@ class Bench {
     this.events.push(event);
     if (event.when === "engine") this.note(`the queue calls ${event.call}`);
     const hold = this.holds.find((one) => one.call && !one.used && one.call(event));
-    return Response.json(await hold?.enter() ?? {});
+    return Response.json({ earlier: this.earlier, ...await hold?.enter() });
   }
 
   /** Stops the first article or call that fits until the test releases it. */
@@ -281,24 +281,18 @@ const cases = {
     const files = [2, 2, 184, 20, 2, 2].map((size, i) => [`inner${i}.bin`, noise(size * MiB, String(i))]);
     const archives = files.map((file, i) => [`a${i}.zip`, zip([file])]);
     const job = await bench.submit("replay", [...archives, ["set.par2", par2Index(archives, MiB)]], { pp: 3 });
-    const at = (when, name) => bench.hold(name, { call: e => e.when === when && e.name === name });
-    const first = at("done", "publish verified archive 0");
-    const publish = at("step", "publish verified archive 2");
-    const skipped = at("done", "publish verified archive 5");
-    const last = at("step", "extract to destination 4");
+    // A verified archive now waits for the entire job to be checked before publication.
+    const last = bench.hold("publishing the fifth archive", {
+      call: ({ when, name }) => when === "step" && ["publish archive 4", "extract to destination 4"].includes(name),
+    });
     const part = await bench.holdPart(job, "a2.zip", 5);
-    await first.reached();
     await bench.user("pause", job);
-    first.release();
     part.release();
     await bench.paused(job);
+    assert.deepEqual(await bench.published(job), {});
     await bench.user("resume", job);
-    // Let publication catch up with a2 while a3 is still downloading.
     const next = await bench.holdPart(job, "a3.zip", 2);
-    await publish.reached();
-    publish.release();
-    await skipped.reached();
-    skipped.release();
+    assert.deepEqual(await bench.published(job), {});
     next.release();
     await last.reached();
     assert.deepEqual(await bench.published(job), Object.fromEntries(files.slice(0, 4).map(([name, data]) => [name, sha(data)])));
@@ -312,6 +306,15 @@ const cases = {
 
   async "pause in a step"(bench) {
     const first = await parked(bench), from = Date.now();
+    await bench.user("resume", first);
+    await finished(bench, first, from);
+  },
+  async "a new version takes over a paused job"(bench) {
+    bench.earlier = true;
+    const first = await parked(bench);
+    bench.earlier = false;
+    await bench.start();
+    const from = Date.now();
     await bench.user("resume", first);
     await finished(bench, first, from);
   },
@@ -345,7 +348,7 @@ const cases = {
   async "bandwidth schedule"(bench) {
     const first = await bench.submit("first", large());
     let steps = 0;
-    const gate = bench.hold("a download step has done its work", { call: ({ when, name }) => when === "done" && /^download/.test(name) && ++steps === 2 });
+    const gate = bench.hold("a download step has done its work", { call: ({ when, name }) => when === "done" && /^download/.test(name) && !name.includes("(saved by version ") && ++steps === 2 });
     await gate.reached();
     await bench.configure({ bandwidth_schedules: [{ days: [0, 1, 2, 3, 4, 5, 6], start_hour: 0, end_hour: 24, action: "pause" }] });
     await sleep(LOOK);

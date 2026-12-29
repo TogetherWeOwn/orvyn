@@ -2,7 +2,7 @@ const archiveSteps = /^(check paths and extract to destination 0|extract to dest
 const firstStep = "check paths and extract to destination 0";
 const standaloneStep = "publish standalone files";
 const read = /^SELECT \* FROM jobs WHERE id = \?$/;
-const write = /^UPDATE jobs SET (publication_destination|output_prefix) /;
+const write = /^UPDATE jobs SET (publication_destination|folder) /;
 const publishing = "UPDATE jobs SET phase = 'Publishing' WHERE id = ?";
 
 export const renamed = "Publish claim rename renamed";
@@ -77,7 +77,7 @@ export function publishClaimFixture(env, id, mode, report) {
       trace = sample;
       try {
         if (mode === "failed" && name === firstStep && context.attempt === 1) {
-          await DB.prepare("UPDATE jobs SET output_prefix = ? WHERE id = ?").bind(`${failedPrefix}-${id}`, id).run();
+          await DB.prepare("UPDATE jobs SET folder = ? WHERE id = ?").bind(`${failedPrefix}-${id}`, id).run();
         }
         const result = await callback(context);
         if (mode === "retry" && name === firstStep && sample.attempt === 1) {
@@ -89,7 +89,7 @@ export function publishClaimFixture(env, id, mode, report) {
       } finally {
         trace = undefined;
         const before = (kind) => sample.statements.filter((entry) => entry.kind === kind && !entry.afterByte).length;
-        const row = await DB.prepare("SELECT output_prefix, publication_destination IS NOT NULL AS recorded, category, name FROM jobs WHERE id = ?")
+        const row = await DB.prepare("SELECT folder, output_prefix, publication_destination IS NOT NULL AS recorded, category, name FROM jobs WHERE id = ?")
           .bind(id).first();
         await report({
           name, attempt: sample.attempt, completed: sample.completed, fault: sample.fault,
