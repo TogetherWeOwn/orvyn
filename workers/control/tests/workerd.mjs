@@ -7414,6 +7414,8 @@ async function extractedParitySmoke(bucket, staging, settings) {
   const mixed = [firstPacket(par2Index([extra], 4096, true), "RecvSlic"), firstPacket(other[1][1], "FileDesc")];
   const verdicts = {};
   const mismatches = [];
+  // Cut so early that nothing of the copy is left. The header names a set that is checked.
+  const leadless = ["cut in the header", "cut after the header", "cut before the copy", "cut before copied packet 0"];
   for (const [label, members, expected, keep_parity = false] of [
     ["two shared sets", shared, [alpha, beta, other[0]]],
     ["replace shared", shared, null],
@@ -7427,7 +7429,7 @@ async function extractedParitySmoke(bucket, staging, settings) {
       [...other, ["combined.par2", Buffer.concat(packets)], ["extra.par2", par2Index([extra])]], [other[0], extra]]),
     ...damagedCopies(disc[1], par2Index([disc], 4096, true)).map(([damage, body, { framed }]) => [`copy ${damage}`,
       [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", body]],
-      damage.startsWith("cut") && !framed && damage !== "cut in the header" || ["flipped magic", "flipped length"].includes(damage) ? "fails" : [disc]]),
+      damage.startsWith("cut") && !framed && !leadless.includes(damage) || ["flipped magic", "flipped length"].includes(damage) ? "fails" : [disc]]),
     ...Object.entries(furtherSets(other[0], extra)).map(([label, [body, posted]]) => [`further set, ${label}`,
       [...posted, ["further.par2", body]], label.endsWith("file missing") ? [...posted, extra] : posted]),
     ["further set, overlap, first file damaged", [changedFile(other[0]), extra, ["further.par2", Buffer.concat([
