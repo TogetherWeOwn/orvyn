@@ -467,14 +467,11 @@ fn a_changed_file_name_is_refused_and_writes_nothing() {
         let last = damaged.last_mut().unwrap();
         *last = renamed(last, name);
 
-        let (outcome, added) = unpack(&damaged, None, Route::Staged);
-        assert!(is_checksum_error(&outcome.unwrap_err()));
-        assert_eq!(added, 0);
-        assert!(is_checksum_error(
-            &unpack(&damaged, None, Route::Streamed).0.unwrap_err()
-        ));
-
         for route in [Route::Staged, Route::Streamed] {
+            let (outcome, added) = unpack(&damaged, None, route);
+            assert!(is_checksum_error(&outcome.unwrap_err()), "{route:?}");
+            assert_eq!(added, 0, "{route:?}");
+
             let (outcome, added) = unpack(&intact, None, route);
             let files = outcome.unwrap();
             assert_eq!(added, files.len());
