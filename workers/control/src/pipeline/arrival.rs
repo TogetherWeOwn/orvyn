@@ -90,8 +90,8 @@ impl Arrivals {
     }
 
     /// Gives every described file a download of its own. Two names can have the same content, so one
-    /// download does not show that both arrived. A name without a download gets a copy. Returns false if
-    /// the content of a file is nowhere.
+    /// download does not show that both arrived. A name without a download gets a copy. Returns the
+    /// copies, or `None` if the content of a file is nowhere.
     pub(super) async fn account(
         &mut self,
         context: &Phase<'_>,
@@ -99,7 +99,7 @@ impl Arrivals {
         described: &[Skipped],
         covered: &mut BTreeSet<String>,
         files: &mut BTreeMap<String, Artifact>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<Artifact>>> {
         let (named, others): (Vec<_>, Vec<_>) = described
             .iter()
             .partition(|Skipped { file, .. }| is_named(files, file, |_| true));
@@ -108,6 +108,7 @@ impl Arrivals {
             .map(|Skipped { file, .. }| (file.name.as_slice(), file.md5))
             .collect();
         let mut taken = BTreeMap::<Object, &[u8]>::new();
+        let mut copies = Vec::new();
         for Skipped { file, checksum } in others {
             // An earlier copy can have this name.
             if is_named(files, file, |_| true) {
@@ -137,18 +138,17 @@ impl Arrivals {
                 .ok()
                 .filter(|name| safe_name(name));
             let (Some(source), Some(name)) = (source, name) else {
-                return Ok(false);
+                return Ok(None);
             };
             covered.insert(name.to_owned());
-            files.insert(
-                name.to_owned(),
-                Artifact {
-                    name: name.to_owned(),
-                    ..source
-                },
-            );
+            let copy = Artifact {
+                name: name.to_owned(),
+                ..source
+            };
+            files.insert(name.to_owned(), copy.clone());
+            copies.push(copy);
         }
-        Ok(true)
+        Ok(Some(copies))
     }
 
     async fn is(

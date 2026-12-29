@@ -452,35 +452,58 @@ pub(super) struct Lists {
     unmet: Vec<(Vec<String>, Vec<Checksum>)>,
     conflict: bool,
     budget: u64,
+    /// What was read of the files, by their scope and key.
+    md5s: BTreeMap<(String, String), [u8; 16]>,
+    crcs: BTreeMap<(String, String), u32>,
 }
 
 impl Lists {
-    /// Reads the lists and checks the files with the names in them. A file also has the name that it was
-    /// posted with. `volumes` are the PAR2 volumes that are published.
-    pub(super) async fn read(
-        context: &Phase<'_>,
-        files: &BTreeMap<String, Artifact>,
-        volumes: &[Artifact],
-        downloads: &Downloads,
-        described: &[Described],
-    ) -> Result<Self> {
-        let mut lists = Self {
+    pub(super) fn new() -> Self {
+        Self {
             proven: BTreeSet::new(),
             unmet: Vec::new(),
             conflict: false,
             budget: MAX_RANGE_SCAN_BYTES,
-        };
-        let volumes = volumes.iter().map(|volume| (&volume.name, volume));
-        let files: Vec<_> = files.iter().chain(volumes).collect();
+            md5s: BTreeMap::new(),
+            crcs: BTreeMap::new(),
+        }
+    }
+
+    /// Reads the lists and checks the files with the names in them. A file also has the name that it was
+    /// posted with. `volumes` are the PAR2 volumes that are published. `copies` are files that have the
+    /// content of another file. A copy has only its own name, and no other file counts for that name.
+    ///
+    /// A later call with more copies replaces what the lists say, and reads no file again.
+    pub(super) async fn read(
+        mut self,
+        context: &Phase<'_>,
+        files: &BTreeMap<String, Artifact>,
+        volumes: &[Artifact],
+        copies: &[Artifact],
+        downloads: &Downloads,
+        described: &[Described],
+    ) -> Result<Self> {
+        let lists = &mut self;
+        lists.unmet.clear();
+        lists.conflict = false;
+        let first_copy = files.len() + volumes.len();
+        let copied: BTreeSet<_> = copies.iter().map(|copy| &copy.name).collect();
+        let others = volumes.iter().chain(copies).map(|file| (&file.name, file));
+        let files: Vec<_> = files.iter().chain(others).collect();
         let mut names = Vec::new();
         let mut texts = Vec::new();
         for (number, &(name, file)) in files.iter().enumerate() {
-            let posted = file.download(downloads).map(|download| &download.name);
+            let posted = file
+                .download(downloads)
+                .filter(|_| number < first_copy)
+                .map(|download| &download.name);
             for name in [Some(name), posted.filter(|posted| *posted != name)]
                 .into_iter()
                 .flatten()
             {
-                names.push((name.as_str(), number));
+                if number >= first_copy || !copied.contains(name) {
+                    names.push((name.as_str(), number));
+                }
                 if let Some(kind) = ListKind::of(name) {
                     if file.complete && (1..=MAX_LIST_BYTES).contains(&file.bytes) {
                         texts.push((number, kind, file));
@@ -509,7 +532,7 @@ impl Lists {
         }
         let Ok(claims) = claims.finish() else {
             lists.conflict = true;
-            return Ok(lists);
+            return Ok(self);
         };
         for claim in claims {
             let mut unmet = Vec::new();
@@ -530,7 +553,7 @@ impl Lists {
                 lists.unmet.push((unmet, claim.checksums));
             }
         }
-        Ok(lists)
+        Ok(self)
     }
 
     /// Fails if a file is not the one that a list names. `dropped` are the downloads that were left out,
@@ -571,8 +594,10 @@ impl Lists {
         checksums: &[Checksum],
     ) -> Result<bool> {
         let known = described.iter().find(|known| known.name == *name);
+        let object = (file.scope.clone(), file.key.clone());
         if let [Checksum::Md5(_), ..] = checksums {
             let recorded = file.digest.as_ref().map(|digest| digest.full);
+            let recorded = recorded.or(self.md5s.get(&object).copied());
             let md5 = match known.map(|known| known.md5).or(recorded) {
                 Some(md5) => md5,
                 None => {
@@ -580,9 +605,11 @@ impl Lists {
                     let service = context.env.service("PAR2")?;
                     let executor = ServiceExecutor(service, crate::meter::service_call);
                     let staged = context.open(file).await?;
-                    nzb_par2::file_md5(&executor, &staged, &context.cancel)
+                    let md5 = nzb_par2::file_md5(&executor, &staged, &context.cancel)
                         .await
-                        .map_err(|err| error(err.to_string()))?
+                        .map_err(|err| error(err.to_string()))?;
+                    self.md5s.insert(object, md5);
+                    md5
                 }
             };
             return Ok(checksums.contains(&Checksum::Md5(md5)));
@@ -593,7 +620,11 @@ impl Lists {
                 return Ok(true);
             }
         }
-        let crc = sfv_crc(context, file, Some(self)).await?;
+        let crc = match self.crcs.get(&object) {
+            Some(&crc) => crc,
+            None => sfv_crc(context, file, Some(self)).await?,
+        };
+        self.crcs.insert(object, crc);
         Ok(checksums.contains(&Checksum::Crc32(crc)))
     }
 

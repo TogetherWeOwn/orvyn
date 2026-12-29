@@ -133,7 +133,8 @@ impl Pipeline {
                 .chain(&joined)
                 .map(|file| (file.name.clone(), file.clone()))
                 .collect();
-            Lists::read(context, &named, &[], &BTreeMap::new(), &[])
+            Lists::new()
+                .read(context, &named, &[], &[], &BTreeMap::new(), &[])
                 .await?
                 .settle(context, &named, &[], &[])
                 .await?;

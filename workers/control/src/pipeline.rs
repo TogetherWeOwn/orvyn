@@ -2389,8 +2389,11 @@ impl Pipeline {
                 !left_out
             });
             // A list can prove a download that PAR2 takes for a damaged copy of another file.
-            let mut lists =
-                checks::Lists::read(context, &files, &retained, &origins, &described).await?;
+            let mut lists = checks::Lists::new()
+                .read(context, &files, &retained, &[], &origins, &described)
+                .await?;
+            // The files that the lists were compared with, if copies can follow.
+            let compared = (!skipped.is_empty()).then(|| files.clone());
             let mut lent = Vec::new();
             for (name, identical) in lenders {
                 if !identical {
@@ -2401,7 +2404,7 @@ impl Pipeline {
                     files.remove(&name);
                 }
             }
-            let dropped = stand_in::retire(
+            let mut dropped = stand_in::retire(
                 context,
                 &described,
                 stand_in::Evidence {
@@ -2418,9 +2421,18 @@ impl Pipeline {
             )
             .await?;
             // A set that is not used can still name a file that never arrived.
-            let all_there = arrivals
+            let copies = arrivals
                 .account(context, &origins, &skipped, &mut covered, &mut files)
                 .await?;
+            let all_there = copies.is_some();
+            // The lists also say what a copy must be, and a copy can be a list.
+            let copies = copies.unwrap_or_default();
+            if let Some(compared) = compared.filter(|_| !copies.is_empty()) {
+                lists = lists
+                    .read(context, &compared, &retained, &copies, &origins, &described)
+                    .await?;
+                dropped.retain(|(name, _)| copies.iter().all(|copy| copy.name != *name));
+            }
             let mut listed = std::mem::take(&mut lists.proven);
             // A set that is not used proves a file by its whole checksum, like a list.
             let whole = files.iter().filter(|(_, file)| arrivals.is_proven(file));
