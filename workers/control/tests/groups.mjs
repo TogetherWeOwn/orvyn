@@ -1,5 +1,5 @@
 // The groups of the workerd smoke. ops/workerd-smoke.sh runs each one in a process of its own, in this
-// order: the longest come first. A group that is not in this list fails the smoke.
+// order: the longest come first. The smoke fails if a group is missing here or if no group calls a test.
 export const groups = [
   "promised-bytes",
   "archives",

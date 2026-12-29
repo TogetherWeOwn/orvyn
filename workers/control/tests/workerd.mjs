@@ -1,3 +1,4 @@
+import "./ran.mjs";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
@@ -9508,10 +9509,6 @@ try {
   // `paused` ends before this.
   assert.deepEqual([...Object.keys(run), "paused"].toSorted(), groups.toSorted(), "groups.mjs lists every group");
   assert.deepEqual(Object.keys(runPart).toSorted(), Object.keys(groupParts).toSorted(), "groups.mjs lists every part");
-  const source = await readFile(new URL(import.meta.url), "utf8");
-  for (const [, name] of source.matchAll(/^(?:async )?function (\w+Smoke)\(/gm)) {
-    assert.ok(source.match(new RegExp(`\\b${name}\\b`, "g")).length > 1, `no group runs ${name}`);
-  }
   if (shard === "doctor" || shard === "client") await clientSmoke(bucket);
   else if (shard === "sample-manual" || shard === "sample-app") await sampleSmoke(bucket, staging);
   else if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);

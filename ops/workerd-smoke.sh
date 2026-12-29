@@ -43,6 +43,9 @@ npx --yes --prefer-offline --package=wrangler@4.169.0 -- bash -c '
     exec node "$test" "$wrangler" "$1"
   fi
   # Each group runs in a process of its own. xargs runs all of them, also after a failure, and then fails.
+  # Each one writes down which tests it called. ran.mjs then fails if a test or a group is missing there.
+  export SMOKE_RAN=$(mktemp -d)
+  trap "rm -rf \"$SMOKE_RAN\"" EXIT
   groups=$(node -e "import(\"./workers/control/tests/groups.mjs\").then(({ groups }) => console.log(groups.join(\"\\n\")))")
   xargs -P "${SMOKE_PROCESSES:-6}" -I GROUP bash -c "
     SECONDS=0
@@ -52,4 +55,5 @@ npx --yes --prefer-offline --package=wrangler@4.169.0 -- bash -c '
       echo \"workerd smoke failed (GROUP)\" >&2
       exit 1
     fi" <<< "$groups"
+  node workers/control/tests/ran.mjs
 ' workerd-smoke "$mode"
