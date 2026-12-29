@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-orvyn-354-lost-cooldowns-r1-a1-3244866141b0",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-orvyn-354-lost-cooldowns-r1",
+  "repo": "TogetherWeOwn/orvyn",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "74f4f816567d53d6fad60f2736c456337e2f1cf2",
+  "setup": "full",
+  "start_by": 1798533548,
+  "task": "job-orvyn-354-lost-cooldowns-r1",
+  "timeout_seconds": 3600
+}
