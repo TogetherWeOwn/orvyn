@@ -27,11 +27,10 @@ impl FileChecksum {
 
     /// Whether a whole file with this length and CRC-32 is the described file.
     pub fn matches(&self, length: u64, crc32: u32) -> bool {
-        let mut checksum = crc32fast::Hasher::new_with_initial_len(crc32, length);
-        for zeros in zeros(self.padding) {
-            checksum.update(zeros);
-        }
-        self.length == length && self.padded_crc32 == checksum.finalize()
+        // CRC-32 inverts its state at both ends. Without that, appending zeros only shifts it.
+        let mut state = crc32fast::Hasher::new_with_initial(!crc32);
+        state.combine(&crc32fast::Hasher::new_with_initial_len(0, self.padding));
+        self.length == length && self.padded_crc32 == !state.finalize()
     }
 }
 
@@ -87,9 +86,9 @@ impl RecoverySet<'_> {
             let mut owners = targets.iter().copied().filter(|&target| {
                 let file = &self.files()[target];
                 file.length == length
-                    && file
-                        .slices
-                        .get(block as usize)
+                    && usize::try_from(block)
+                        .ok()
+                        .and_then(|block| file.slices.get(block))
                         .is_some_and(|slice| slice.md5 == found)
             });
             if let (Some(owner), None) = (owners.next(), owners.next()) {
