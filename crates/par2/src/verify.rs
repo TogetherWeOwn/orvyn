@@ -9,7 +9,6 @@ use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, M
 
 use crate::{Error, RecoverySet, Result, Window};
 
-const MAX_BLOCK_BYTES: u64 = 512 * 1024 * 1024;
 const PREFIX_BYTES: u64 = 16 * 1024;
 const ZEROS: [u8; 8192] = [0; 8192];
 
@@ -58,9 +57,6 @@ impl RecoverySet<'_> {
         mut artifact_for: impl FnMut(&[u8]) -> Option<&'a StagedArtifact>,
         cancel: &CancellationToken,
     ) -> Result<Verification<'a>> {
-        if self.block_size() > MAX_BLOCK_BYTES {
-            return Err(Error::Limit("block size"));
-        }
         let mut files = Vec::with_capacity(self.files().len());
         for (index, file) in self.files().iter().enumerate() {
             if cancel.is_cancelled() {
