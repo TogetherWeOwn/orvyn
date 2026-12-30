@@ -18,6 +18,7 @@ const MAX_CREATOR: usize = 4096;
 const DEFERRED_BLOCK_SIZE: u64 = 1024 * 1024;
 const RUN_BATCH: u64 = 16;
 const MAX_ALTERNATES: usize = 2;
+const MAX_BLOCK_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Identify a set from the first packet header. Full packet checksums
 /// must still be verified by `RecoverySet::read`.
@@ -521,6 +522,9 @@ impl Index {
         let files = body[12..].as_chunks::<16>().0.to_vec();
         if block_size == 0 || !block_size.is_multiple_of(4) || recoverable > files.len() {
             return Err(Error::Invalid("main packet layout"));
+        }
+        if block_size > MAX_BLOCK_BYTES {
+            return Err(Error::Limit("block size"));
         }
         if files.iter().collect::<BTreeSet<_>>().len() != files.len() {
             return Err(Error::Invalid("duplicate file ID in main packet"));
