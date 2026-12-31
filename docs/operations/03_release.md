@@ -237,7 +237,7 @@ Use the same target throughout. The commands default to production. For staging,
          --worker "nzb-par2$suffix" --worker "nzb-control$suffix" "${known[@]}" \
          --d1 "workers/control/migrations/=$database" -- node .github/scripts/check-migrations.cjs '{base}' &&
        bookmark=$(wrangler d1 time-travel info DB -c "$control" ${env:+"--env=$env"} --json |
-         jq -ser 'select(length == 1) | .[0].bookmark | select(type == "string" and test("^[^[:space:][:cntrl:]]+$"))') &&
+         jq -ser 'select(length == 1) | .[0].bookmark | select(type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not))') &&
        test -n "$bookmark" &&
        printf 'D1 bookmark for %s before migrations (attempt %s): %s\n' "$database" "$attempt" "$bookmark" &&
        wrangler d1 migrations apply DB --remote -c "$control" ${env:+"--env=$env"} &&

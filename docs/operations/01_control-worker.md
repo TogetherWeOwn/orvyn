@@ -142,7 +142,7 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
     { [ "${#live_workers[@]}" -eq 0 ] || scripts/shared-check live-base "${live_workers[@]}" \
       --d1 "workers/control/migrations/=$database" -- node .github/scripts/check-migrations.cjs '{base}'; } &&
     bookmark=$(wrangler d1 time-travel info DB -c "$control" ${env:+"--env=$env"} --json |
-      jq -ser 'select(length == 1) | .[0].bookmark | select(type == "string" and test("^[^[:space:][:cntrl:]]+$"))') &&
+      jq -ser 'select(length == 1) | .[0].bookmark | select(type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not))') &&
     test -n "$bookmark" &&
     printf 'D1 bookmark for %s before migrations (attempt %s): %s\n' "$database" "$attempt" "$bookmark" &&
     wrangler d1 migrations apply DB --remote -c "$control" ${env:+"--env=$env"} &&
