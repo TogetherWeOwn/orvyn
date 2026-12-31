@@ -709,6 +709,7 @@ class FakeWorld:
         self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
         self.outage, self.revision, self.in_flight = None, 1, None
         self.tag, self.migrated, self.window_fault, self.waiting, self.started = None, True, None, [], {}
+        self.pause_owner, self.pause_migrated = None, True
         self.elapsed = 0
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
@@ -773,13 +774,21 @@ class FakeWorld:
             db.execute("INSERT INTO queue_control (id, paused) VALUES (1, ?)", (self.paused,))
             if self.migrated:
                 db.execute("UPDATE queue_control SET dispatch_tag = ?", (self.tag,))
-            fault = self.window_fault if query.startswith("UPDATE") else None
+                if self.pause_migrated:
+                    db.executescript(
+                        (deployment.REPO / "workers/control/migrations/0035_proof_pause_owner.sql").read_text())
+                    db.execute("UPDATE queue_control SET proof_pause_owner = ?", (self.pause_owner,))
+            fault = self.window_fault if query.startswith("UPDATE queue_control SET dispatch_tag") else None
             if fault == "not applied":
                 self.elapsed += 60
                 raise ConnectionError("POST /query: TimeoutError")
             rows = [dict(row) for row in db.execute(query, params)]
             if self.migrated:
-                self.tag = db.execute("SELECT dispatch_tag FROM queue_control").fetchone()[0]
+                self.tag, self.paused = db.execute("SELECT dispatch_tag, paused FROM queue_control").fetchone()
+                if self.pause_migrated:
+                    self.pause_owner = db.execute("SELECT proof_pause_owner FROM queue_control").fetchone()[0]
+            if "SET paused = 0" in query and rows:
+                self.calls.append(("release-proof-pause", None))
             if fault:
                 raise ConnectionError("POST /query: response lost")
             return rows
@@ -849,6 +858,7 @@ class FakeWorld:
             return {"queue": {"slots": self.waiting}}
         if mode in ("pause", "resume"):
             self.paused = int(mode == "pause")
+            self.pause_owner = None
         if mode in ("pause", "resume", "rss_now"):
             self.dispatch()
         if mode == "history" and params.get("name") == "delete":
@@ -1278,7 +1288,7 @@ class RecoveryJournalTest(unittest.TestCase):
                         self.assertEqual(world.paused, 0)
                         self.assertTrue(world.jobs[run.jobs["zip"]]["history_removed"])
                 self.assertEqual(world.calls.count(("settings", ["real"])), 1)
-                self.assertEqual(world.calls.count(("resume", None)), 1)
+                self.assertEqual(world.calls.count(("release-proof-pause", None)), 1)
                 self.assertEqual(world.calls.count(("history", "delete")), 1)
                 self.assertEqual(world.calls.count(("revoke", f"proof {run.tag}")), 2)
                 self.assertEqual(world.r2_grant.call_count, 2)
@@ -1651,7 +1661,7 @@ class RoundThreeTest(RunTest):
         self.assertEqual(receipt["failure"]["step"], "configure")
         self.assertTrue(any(s["host"].startswith("fixture") for s in world.config["servers"]))
         self.assertEqual(world.paused, 1)
-        self.assertNotIn(("resume", None), world.calls)
+        self.assertNotIn(("release-proof-pause", None), world.calls)
         self.assertTrue(any("queue left paused" in e for e in receipt["cleanup_errors"]))
 
     def test_recover_resumes_only_after_readback_proves_restoration(self):
@@ -1678,14 +1688,14 @@ class RoundThreeTest(RunTest):
                         receipt = new_run().recover()
                         self.assertFalse(receipt["ok"])
                         self.assertEqual(world.paused, 1)
-                        self.assertNotIn(("resume", None), world.calls)
+                        self.assertNotIn(("release-proof-pause", None), world.calls)
 
                     world.outage = None
                     receipt = new_run().recover()
                     self.assertTrue(receipt["ok"], receipt.get("failure"))
                     self.assertEqual(world.settings()[0], baseline)
                     self.assertEqual(world.paused, 0)
-                    self.assertEqual(world.calls.count(("resume", None)), 1)
+                    self.assertEqual(world.calls.count(("release-proof-pause", None)), 1)
 
     def test_a_configure_write_still_in_flight_cannot_land_after_the_queue_resumes(self):
         world = FakeWorld(deployment.load("staging"))
@@ -1815,7 +1825,7 @@ class SingleJournalWriteFailureTest(unittest.TestCase):
                     runner.run_proof(world)
                 except OSError:
                     pass
-                return world.paused, world.calls.count(("resume", None))
+                return world.paused, world.calls.count(("release-proof-pause", None))
             finally:
                 runner.doCleanups()
 
@@ -1841,10 +1851,10 @@ class SingleJournalWriteFailureTest(unittest.TestCase):
                             helper.recover("cli", crashed, world)
                         except OSError:
                             pass
-                    resumed_on_first = world.calls.count(("resume", None))
+                    resumed_on_first = world.calls.count(("release-proof-pause", None))
                     world.mode("pause", "POST")
                     rc2, _ = helper.recover("cli", crashed, world)
-                    return resumed_on_first, rc2, world.paused, world.calls.count(("resume", None))
+                    return resumed_on_first, rc2, world.paused, world.calls.count(("release-proof-pause", None))
             finally:
                 helper.doCleanups()
 
