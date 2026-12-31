@@ -24,8 +24,10 @@ JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_obje
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
+OPEN_TIMEOUT = 10
 JOB_NAME_CHARS = 80
 READBACK_STREAMS = 4
+GRANT_SECONDS, GRANT_SECONDS_PER_JOB = 1200, 600  # A job may take 300 s to stop and 300 s to be removed.
 
 
 class ProofFailure(Exception):
@@ -134,12 +136,23 @@ class Run:
         return self.state["jobs"]
 
     def journal(self, **changes):
-        self.state.update(changes)
+        updated = {**self.state, **changes}
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.directory / "state.json"
         pending = path.with_suffix(".pending")
-        pending.write_text(json.dumps(self.state, indent=2) + "\n")
+        pending.write_text(json.dumps(updated, indent=2) + "\n")
         pending.replace(path)
+        self.state.update(changes)
+
+    def record_fact(self, **changes):
+        """Record an already-confirmed external fact in memory before attempting disk persistence."""
+        self.state.update(changes)
+        self.journal()
+
+    @staticmethod
+    def grant_seconds(jobs, keys):
+        # Reserve ten minutes for fixed work and one second per listing (objects and uploads).
+        return GRANT_SECONDS_PER_JOB * jobs + max(GRANT_SECONDS, 600 + 2 * keys)
 
     def settings_unproven(self):
         return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
@@ -173,6 +186,51 @@ class Run:
     def queue_control(self):
         rows = self.cloud.sql(self.database, "SELECT paused, pause_until FROM queue_control WHERE id = 1")
         return rows[0] if rows else {"paused": 0, "pause_until": None}
+
+    def dispatch_window(self):
+        [row] = self.cloud.sql(self.database, """
+            SELECT dispatch_tag, paused, unixepoch() AS now FROM queue_control WHERE id = 1""")
+        return row
+
+    def open_window(self):
+        """Only jobs named after this run can start from here on, Force jobs included."""
+        # Bound delivery of the request on the database clock. An installed tag never expires.
+        deadline = self.dispatch_window()["now"] + OPEN_TIMEOUT
+        self.journal(dispatch_tag=True, open_before=deadline)
+        self.cloud.sql(self.database, """UPDATE queue_control SET dispatch_tag = ?
+            WHERE id = 1 AND dispatch_tag IS NULL AND paused = 1 AND pause_until IS NULL
+            AND unixepoch() < ?""", self.tag, deadline)
+        check(self.dispatch_window()["dispatch_tag"] == self.tag, "configure", "the dispatch window did not open")
+        self.journal(open_before=None, window_start_ms=int(time.time() * 1000))
+
+    def close_window(self):
+        if deadline := self.state.get("open_before"):
+            # A missing tag is inconclusive while the opening request can still land.
+            def settled():
+                row = self.dispatch_window()
+                return row["dispatch_tag"] == self.tag or row["now"] >= deadline
+            check(wait(settled, OPEN_TIMEOUT + 1, interval=1), "restore", "dispatch request still pending")
+
+        failure = None
+        try:
+            self.cloud.sql(self.database, """UPDATE queue_control SET dispatch_tag = NULL
+                WHERE id = 1 AND dispatch_tag = ?""", self.tag)
+        except Exception as error:  # noqa: BLE001 - read back even if we lost the response
+            failure = error
+        row = self.dispatch_window()
+        if row["dispatch_tag"] == self.tag:
+            errors = self.receipt["cleanup_errors"]
+            prefix = "queue left paused because the " if row["paused"] else ""
+            errors.append(prefix + "dispatch window is still open; run recover")
+            if failure:
+                errors.append(redact(f"dispatch window: {type(failure).__name__}: {failure}"))
+            return
+        if failure and row["dispatch_tag"] is not None:
+            raise failure
+        if not self.state.get("paused_by_run"):
+            # PollFeeds wakes Control without writing the queue pause. Proof targets have no feeds.
+            self.target.mode("rss_now", "POST")
+        self.journal(dispatch_tag=False, open_before=None)
 
     def held(self):
         control = self.queue_control()
@@ -249,6 +307,11 @@ class Run:
         baseline, _ = self.target.settings()
         problems = self.unsafe(baseline)
         check(not problems, "preflight", "; ".join(problems))
+        check(self.cloud.sql(self.database, """SELECT 1 FROM sqlite_master WHERE type = 'table'
+            AND name = 'queue_control' AND instr(sql, 'dispatch_tag')"""), "preflight",
+              "the database has no queue_control.dispatch_tag; deploy migration 0033 first")
+        check((tag := self.dispatch_window()["dispatch_tag"]) is None, "preflight",
+              f"the dispatch window of {tag} is open; run recover for that run")
         self.idle("preflight")
         check(not self.target.json("/api/admin")["post_processing_paused"], "preflight",
               "post-processing is paused")
@@ -285,7 +348,7 @@ class Run:
             self.journal(paused_by_run=True)
             self.target.mode("pause", "POST")
             check(self.held(), "configure", "queue did not pause")
-        self.journal(window_start_ms=int(time.time() * 1000))
+        self.open_window()
         self.idle("configure")
 
     def configure(self, endpoint):
@@ -318,7 +381,7 @@ class Run:
             self.target.save_settings(edit)
         except HttpError as error:
             if 400 <= error.status < 500:
-                self.journal(settings_intent=False)
+                self.record_fact(settings_intent=False)
             raise
         self.journal(settings_applied=True, settings_intent=False)
         self.step("configure", provider=endpoint["host"], queue_paused_by_run=self.state["paused_by_run"])
@@ -332,7 +395,7 @@ class Run:
             check(JOB.fullmatch(job), "submit", f"unexpected job id {job!r}")
             pending = dict(self.state["submitting"])
             pending.pop(label)
-            self.journal(jobs={**self.jobs, label: job}, submitting=pending)
+            self.record_fact(jobs={**self.jobs, label: job}, submitting=pending)
             self.receipt["jobs"][label] = {"id": job, "submitted": int(time.time())}
         self.step("submit", jobs=dict(self.jobs))
 
@@ -457,7 +520,7 @@ class Run:
         self.step("cleanup_audit", clean=not leftovers)
         check(not leftovers, "cleanup_audit", f"leftovers {leftovers}")
 
-    def restore(self, s3):
+    def restore(self, s3, *, recovery_stack=None):
         errors = self.receipt["cleanup_errors"]
 
         def attempt(label, action):
@@ -489,8 +552,8 @@ class Run:
                     if len(found) > 1:
                         ambiguous[name] = found
                     elif found:
-                        self.journal(jobs={**self.jobs, label: found[0]})
                         self.receipt["jobs"].setdefault(label, {"id": found[0]})
+                        self.record_fact(jobs={**self.jobs, label: found[0]})
                 pending = {label: name for label, name in self.state.get("submitting", {}).items()
                            if label not in self.jobs}
                 self.journal(submitting=pending)
@@ -530,15 +593,20 @@ class Run:
                 if foreign := self.foreign_dispatch():
                     raise RuntimeError(f"jobs started while the fixture provider was configured: {foreign}")
             attempt("proof window", window)
+        if self.state.get("dispatch_tag"):
+            if self.settings_unproven():
+                errors.append("dispatch window left open because settings were not restored; run recover")
+            else:
+                attempt("dispatch window cleanup failed; run recover", self.close_window)
         if self.state.get("paused_by_run"):
             if self.settings_unproven():
                 errors.append("queue left paused because settings were not restored; run recover")
-            else:
+            elif not self.state.get("dispatch_tag"):
                 def resume():
                     self.target.mode("resume", "POST")
                     if self.queue_control()["paused"]:
                         raise RuntimeError("queue still paused")
-                    self.journal(paused_by_run=False)
+                    self.record_fact(paused_by_run=False)
                 attempt("queue resume", resume)
         if fixture := self.state.get("fixture_provider"):
             host, port = fixture.rsplit(":", 1)
@@ -556,13 +624,27 @@ class Run:
             attempt(f"quota {job}", lambda job=job: self.cloud.sql(
                 self.database, """UPDATE jobs SET quota_epoch = -1 WHERE id = ? AND substr(name, 1, ?) = ?
                                   AND history_removed = 1""", job, len(self.tag) + 1, self.tag + "-"))
+        if recovery_stack is not None:
+            # Settling interrupted jobs above may have recorded their keys for the first time.
+            try:
+                keys = sum(len(self.state.get("observed_keys", {}).get(job, [])) for job in self.jobs.values())
+                s3 = recovery_stack.enter_context(self.cloud.r2_grant(
+                    (self.deployment.staging_bucket, self.deployment.completed_bucket),
+                    f"proof {self.tag} recovery", self.grant_seconds(len(self.jobs), keys)))
+            except Exception as error:  # noqa: BLE001 - index deletion uses independent account access
+                errors.append(redact(f"R2 access: {type(error).__name__}: {error}"))
         for label, job in self.jobs.items():
             entry = self.receipt["jobs"][label]
+
+            def history_index(job=job):
+                bucket, key = self.deployment.completed_bucket, f"_indexes/{job}.nzb"
+                self.cloud.delete_object(bucket, key)
+                if s3 is not None and s3.list(bucket, key):
+                    raise RuntimeError("the object remains")
+            attempt(f"history index {job}", history_index)
             if s3 is None:
                 errors.append(f"cleanup audit {job}: R2 access unavailable, cleanup unverified")
                 continue
-            attempt(f"history index {job}", lambda job=job: s3.delete(
-                self.deployment.completed_bucket, f"_indexes/{job}.nzb"))
             if "cleanup" not in entry:
                 def audit_job(job=job, label=label, entry=entry):
                     entry["cleanup"] = self.leftovers(s3, label, job, self.state["prefixes"].get(label))
@@ -603,9 +685,10 @@ class Run:
                             current = "fixtures"
                             self.prepare()
                             current = "publish"
+                            keys = sum(len(m["members"]) for m in self.manifests.values())
                             s3 = stack.enter_context(self.cloud.r2_grant(
                                 (self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                f"proof {self.tag}"))
+                                f"proof {self.tag}", self.timeout + self.grant_seconds(len(self.indexes), keys)))
                             self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4),
                                                        socks5=self.transport == "socks5")
                             register_secret(self.endpoint["credentials"]["password"])
@@ -662,20 +745,13 @@ class Run:
                 lease = None
                 errors.append(redact(f"origin lease: {type(error).__name__}: {error}"))
             grant = f"proof {self.tag}"
-            access, s3 = None, None
+            access = ExitStack()
             try:
-                access = self.cloud.r2_grant((self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                             f"{grant} recovery")
-                s3 = access.__enter__()
-            except Exception as error:  # noqa: BLE001 - every other recovery step still runs
-                access = None
-                errors.append(redact(f"R2 access: {type(error).__name__}: {error}"))
-            try:
-                self.restore(s3)
+                self.restore(None, recovery_stack=access)
                 if lease:
                     errors += [redact(e) for e in lease.retire()]
             finally:
-                for label, action in (("R2 recovery grant", lambda: access and access.__exit__(None, None, None)),
+                for label, action in (("R2 recovery grant", access.close),
                                       ("R2 grant", lambda: self.cloud.revoke_tokens(grant))):
                     try:
                         action()

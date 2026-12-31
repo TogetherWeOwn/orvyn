@@ -1,3 +1,9 @@
+#![warn(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use md5::{Digest as _, Md5};
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
 
@@ -80,18 +86,18 @@ impl RecoverySet<'_> {
                     let slice_end = position
                         .saturating_add(self.block_size() - position % self.block_size())
                         .min(file.length);
-                    let count =
-                        (slice_end.min(end) - position).min(MAX_RANGE_BYTES as u64) as usize;
+                    let count = usize::try_from(slice_end.min(end) - position)
+                        .unwrap_or(MAX_RANGE_BYTES)
+                        .min(MAX_RANGE_BYTES);
                     let bytes = reader.at(position, count).await?;
                     if bytes.is_empty() {
                         return Err(Error::Invalid("short verification range"));
                     }
                     full.update(bytes);
-                    first.update(
-                        &bytes[..PREFIX_BYTES
-                            .saturating_sub(position)
-                            .min(bytes.len() as u64) as usize],
-                    );
+                    let prefix_count = usize::try_from(PREFIX_BYTES.saturating_sub(position))
+                        .unwrap_or(bytes.len())
+                        .min(bytes.len());
+                    first.update(&bytes[..prefix_count]);
                     position += bytes.len() as u64;
                     if let Some(expected) = checksums.get(index) {
                         md5.update(bytes);
@@ -104,7 +110,9 @@ impl RecoverySet<'_> {
                                 if cancel.is_cancelled() {
                                     return Err(StorageError::Cancelled.into());
                                 }
-                                let count = remaining.min(ZEROS.len() as u64) as usize;
+                                let count = usize::try_from(remaining)
+                                    .unwrap_or(ZEROS.len())
+                                    .min(ZEROS.len());
                                 md5.update(&ZEROS[..count]);
                                 crc.update(&ZEROS[..count]);
                                 remaining -= count as u64;

@@ -4,6 +4,8 @@ import re
 from cloud import request
 
 RULES = (
+    ("harness", "run recover for the affected proof before retrying", ("preflight", "restore"),
+     r"dispatch window.*run recover"),
     ("wait", "re-run when the other acceptance run finishes", ("lock",), r"another acceptance run"),
     ("wait", "re-run after the deploy job tags every Worker", ("preflight",), r"serves \["),
     ("wait", "re-run when the target is idle", ("preflight",), r"queue is not empty|still running|paused"),
@@ -68,3 +70,12 @@ def clef(failure, config, timeout=30):
 def classify(failure, clef_config=None):
     return rules(failure) or clef(failure, clef_config) or {
         "class": "unknown", "action": "an agent reads the receipt", "by": "none"}
+
+
+def advise(receipt, clef_config=None):
+    """Classifies a failed receipt. Unfinished cleanup comes first, because it can hold every job."""
+    run = receipt.get("proof") or receipt
+    result = classify(receipt.get("failure") or run["failure"], clef_config)
+    if "run recover" not in result["action"] and any("run recover" in e for e in run.get("cleanup_errors", [])):
+        result["action"] = f"run recover for this run first; then {result['action']}"
+    return result

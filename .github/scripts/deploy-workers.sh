@@ -27,7 +27,10 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 wrangler=(npm exec --yes --package=wrangler@4.169.0 -- wrangler)
 control=workers/control/wrangler.toml
 egress=workers/egress/wrangler.toml
-configs=("$egress" workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
+articles=workers/control/wrangler.articles.toml
+# What this Articles build understands, recorded with its version: docs/operations/03_release.md.
+lease_reports=1
+configs=("$egress" "$articles" workers/par2-repair/wrangler.toml "$control")
 run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-local}"
 secrets=$(umask 077 && mktemp)
 status_error=
@@ -49,11 +52,22 @@ for config in "${configs[@]}"; do
     previous=$(jq -er '.versions | map("\(.version_id) (\(.percentage)%)") | select(length > 0) | join(", ")' <<< "$status")
   elif [[ $(<"$status_error") == *"This Worker does not exist on your account. [code: 10007]"* ]]; then
     previous="none (first deploy)"
+    status=
   else
     cat "$status_error" >&2
     exit 1
   fi
   printf -- '- Previous versions for %s · %s\n' "$config" "$previous" >> "$summary"
+  # This version's lane objects send reports that only a compatible original object records.
+  if [[ $config == "$articles" && -n $status ]]; then
+    live=$(jq -r '.versions | if length == 1 and .[0].percentage == 100 then .[0].version_id else empty end' <<< "$status")
+    if [[ -z $live ]] || ! "${wrangler[@]}" versions view "$live" --config "$config" "${env_args[@]}" --json |
+      jq -e --arg reports "lease-reports=$lease_reports" '.annotations | (.["workers/tag"] // "" | test("^[0-9a-f]{40}$"))
+        and (.["workers/message"] // "" | split(" ")[0] == $reports)' > /dev/null; then
+      echo "::error::Articles must run one version at 100% that takes lease reports $lease_reports. See Lease reports in docs/operations/03_release.md. Nothing was changed."
+      exit 1
+    fi
+  fi
 done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" "${env_args[@]}" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$summary"
@@ -63,10 +77,16 @@ printf -- '- D1 migrations applied or already current\n' >> "$summary"
 
 for config in "${configs[@]}"; do
   extra=()
+  message=$run_url
+  if [[ $config == "$articles" ]]; then
+    message="lease-reports=$lease_reports $run_url"
+  fi
   if [[ $config == "$control" ]]; then
     extra=(--secrets-file "$secrets")
   fi
-  "${wrangler[@]}" deploy --config "$config" "${env_args[@]}" --keep-vars "${extra[@]}" --tag "$sha" --message "$run_url"
+  # The next deploy asks Cloudflare for both marks (scripts/shared-check live-base). A changed secret keeps only the variable.
+  "${wrangler[@]}" deploy --config "$config" "${env_args[@]}" --keep-vars "${extra[@]}" \
+    --var "RELEASE_SHA:$sha" --tag "$sha" --message "$message"
   version=$("${wrangler[@]}" deployments status --config "$config" "${env_args[@]}" --json |
     jq -er '.versions[] | select(.percentage == 100) | .version_id')
   "${wrangler[@]}" versions view "$version" --config "$config" "${env_args[@]}" --json |

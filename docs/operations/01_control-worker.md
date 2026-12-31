@@ -36,18 +36,83 @@ For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the
 
 ## Deploys
 
-The default Wrangler targets are the production services, and every merge to `main` deploys them ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
+The default Wrangler targets are the production services, and a maintainer deploys them from `main` ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
 
-To deploy by hand in an emergency, build first and then, with Wrangler 4.169.0 (add `--env staging` and the staging names to target a staging copy):
+To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Take a commit of `main`, because the next normal deploy [stops](./03_release.md#when-the-check-stops-a-deploy) when a Worker serves any other one. Then use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commands check the live Articles version again, except when there is none and `first` is `yes`.
+
+Set three values at the top of the commands:
+
+- `commit` is the full SHA of the reviewed commit.
+- `env` stays empty for production. For a staging copy, set it to `staging` and use the staging names.
+- `first` stays `no`. Set it to `yes` only when you know that the account does not have all of these Workers yet.
+
+Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles as [03 · Release](./03_release.md#lease-reports) says. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
+
+Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit.
 
 ```sh
-bash .github/scripts/build-workers.sh
-export WRANGLER_BUILD_PREBUILT=1
-wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml
-wrangler deploy -c workers/egress/wrangler.toml
-wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml
-wrangler deploy --keep-vars -c workers/par2-repair/wrangler.toml
-wrangler deploy --keep-vars -c workers/control/wrangler.toml
+(
+  commit='<commit>'
+  env=''
+  first=no
+  egress=workers/egress/wrangler.toml
+  articles=workers/control/wrangler.articles.toml
+  par2=workers/par2-repair/wrangler.toml
+  control=workers/control/wrangler.toml
+  run="by hand $(date +%s)"
+  live() {
+    wrangler deployments status -c "$1" ${env:+"--env=$env"} --json |
+      jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id'
+  }
+  missing() {
+    if answer=$(wrangler deployments status -c "$1" ${env:+"--env=$env"} --json 2>&1); then
+      return 1
+    fi
+    case $answer in
+      *'This Worker does not exist on your account. [code: 10007]'*) ;;
+      *) return 1 ;;
+    esac
+  }
+  marked() {
+    wrangler versions view "$1" -c "$articles" ${env:+"--env=$env"} --json |
+      jq -e '.annotations | (.["workers/message"] // "" | split(" ")[0]) == "lease-reports=1"
+        and (.["workers/tag"] // "" | test("^[0-9a-f]{40}$"))'
+  }
+  ready() {
+    for config in "$egress" "$articles" "$par2" "$control"; do
+      if version=$(live "$config"); then
+        [ "$config" != "$articles" ] || marked "$version" || return 1
+      else
+        [ "$first" = yes ] && missing "$config" || return 1
+      fi
+    done
+  }
+  put() {
+    config=$1 message=$2
+    shift 2
+    wrangler deploy "$@" -c "$config" ${env:+"--env=$env"} \
+      --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
+      version=$(live "$config") &&
+      wrangler versions view "$version" -c "$config" ${env:+"--env=$env"} --json |
+        jq -e --arg tag "$commit" --arg message "$message" \
+          '.annotations | .["workers/tag"] == $tag and .["workers/message"] == $message'
+  }
+  test "$(git rev-parse HEAD)" = "${commit:?}" &&
+    changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+    grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
+    ready &&
+    bash .github/scripts/build-workers.sh &&
+    changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+    ready &&
+    export WRANGLER_BUILD_PREBUILT=1 &&
+    wrangler d1 migrations apply DB --remote -c "$control" ${env:+"--env=$env"} &&
+    wrangler d1 migrations list DB --remote -c "$control" ${env:+"--env=$env"} | grep 'No migrations to apply' &&
+    put "$egress" "$run" &&
+    put "$articles" "lease-reports=1 $run" --keep-vars &&
+    put "$par2" "$run" --keep-vars &&
+    put "$control" "$run" --keep-vars &&
+    echo "all Workers run $commit"
+)
 ```
 
 From an Access client, verify the dashboard and authenticated API respond, and run the synthetic benchmark for a write/read/cleanup smoke test. With composed publication on, publish a single-volume stored ZIP holding a 32 MiB member to R2 (archives whose volumes are all 5 MiB or smaller are never composed); once it completes, confirm the completed bucket shows `UploadPartCopy` operations in its R2 metrics for that minute and that control logged no `copying` warning. After a release passes its health check, post `{"kind":"service_ready","release":"<full SHA>"}` to `/api/notifications/event` with Access and the full API key to announce it once per notification destination.
@@ -64,10 +129,11 @@ tools/obs-watch.py --from 2026-12-04T20:20:00Z --to 2026-12-04T20:55:00Z \
 
 ### Rolling back
 
-For a failed or partial deployment, use the run summary and Cloudflare's Deployments tab to identify the services that changed. If the previous Worker versions support the current schema, use Cloudflare version rollback on the affected services and verify authenticated health. Then:
+For a failed or partial deployment, use the run summary and Cloudflare's Deployments tab to identify the services that changed. If the previous Worker versions support the current schema, use Cloudflare version rollback on the affected services and verify authenticated health. Name each version yourself. Then:
 
 - Roll control back before the PAR2 service: control copies stored ZIP members through the PAR2 service's `/publish` route, so an older PAR2 version under a newer control fails those publications.
-- Deploy the corresponding control and articles versions together, except when you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix).
+- Do not take Articles below its [rollback floor](./03_release.md#lease-reports), even when the previous version supports the current schema. [Check](./03_release.md#checking-an-articles-target) each Articles version before you make it live. This holds for every rollback below as well.
+- Deploy the corresponding control and articles versions together, except when that Articles version fails the check or you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix). Then only control goes back. No check in CI covers that pair, so download a test job afterwards.
 - Across a dictionary checkpoint layout change (4 KiB rows or the version 3 column layout), an active large RAR5 extraction using the newer layout fails its next slice. Retry that job after the rollback.
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
@@ -137,6 +203,10 @@ python3 ops/prodproof/prodproof.py compare before/receipt.json after/receipt.jso
 `<label>.<zone>` and every name under it are reserved for prodproof: no other ACME client may request certificates for them, because a run removes the challenge TXT records its own request leaves at `_acme-challenge.<label>.<zone>`. The shared wildcard certificate is reused because the CA limits new certificates per registered domain each week.
 
 The grouped fetch proof can set `PROVIDER_LANE_SOCKET=1`, `PROVIDER_SHARD_ZONE=<label>.<zone>` and `DOWNLOAD_LANES=4` on Control. Run it only within the acceptance harness's exclusive proof window, with the temporary proof host as the only enabled provider, and keep the fixture provider and the lane count fixed while it runs.
+
+`queue_control.dispatch_tag` makes the proof window exclusive. It is `NULL` by default. While it holds a tag, only jobs named `<tag>-…` start, and every other job waits, including Force jobs. The harness sets it after it pauses the queue and before it changes providers. The harness clears the tag only after it verifies the restored settings. It resumes the queue only if it paused the queue. Otherwise, it wakes the coordinator for held Force jobs without changing the queue pause.
+
+The tag never expires. Resuming the queue does not clear it. If a run dies or reports a dispatch window cleanup failure, run `recover` for that run. If `preflight` finds an open window, it identifies the run by its tag, even when jobs are waiting.
 
 With `--transport socks5`, the relay port is open to any source and the per-run relay password travels before TLS, so an on-path observer can reuse it during the run; that reaches only the fixture origin, which needs its own NNTP login. Sustained scanning can fill the relay's session slots, and the receipt counts the rejected connections.
 
@@ -422,6 +492,8 @@ These settings do not change how an app imports. A Servarr app moves the file ei
 | `article_batch_failed` | Control could not use the reply, for example because it was cut short. |
 
 An `article_batch_outcome` event with `provider_errors` and none of these classes means that the connection opened and reading failed, or that another download held the connection. An article counts as missing only when a provider says so. A failed connection says nothing about the article, so the step fails and the Workflow retries it.
+
+**Connection limit.** `The provider refused logins over its connection limit. Lower Connections for this server` means that the provider accepted no connection at all, so the download paused for a minute at a time until its retries ran out. Another client may use the account, or the plan may allow fewer connections. While the provider accepts some, the download goes on with those and tries the others again every minute. Set **Connections** to what the plan allows to avoid the refused logins.
 
 **CPU per job.** Workers cannot read their own CPU time, so stage receipts carry no CPU figures. Join them with Cloudflare analytics: control CPU per job comes from the Workflow instance, and service and Durable Object CPU from the job's time window, because only one job runs at a time. A step that the runtime stops at the CPU limit cannot record itself.
 

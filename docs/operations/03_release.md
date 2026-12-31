@@ -1,25 +1,49 @@
 # Release runbook
 
-How Orvyn ships. Every merge to `main` deploys production, with no approval step, unless it changes only the files that the deploy workflow lists in `paths-ignore`, mainly tests. The flow lives in `.github/workflows/deploy-production.yml`; version tags are in `release.yml`. Operator detail for the Workers is in [01 · Control Worker](./01_control-worker.md#deploys).
+How Orvyn ships. A merge to `main` changes nothing in production; a maintainer starts each deploy by hand. The flow lives in `.github/workflows/deploy-production.yml`; version tags are in `release.yml`. Operator detail for the Workers is in [01 · Control Worker](./01_control-worker.md#deploys).
 
-## What a merge does
+## Deploying
 
-A pull request merges only when the required `Check` is green and review is done. The push to `main` runs `deploy-production.yml` (its header and `.github/scripts/deploy-workers.sh` say what it does), which posts the `deploy / production` commit status the version tags follow and alerts `OPS_ALERT_WEBHOOK` when it fails. Run it again for `main` with `gh workflow run deploy-production.yml --ref main`.
+A pull request merges only when the required `Check` is green and review is done. Start a deploy of the head of `main` once its own `Check` is green:
+
+```sh
+gh workflow run deploy-production.yml --ref main
+```
+
+Nothing else starts `deploy-production.yml`. Before it changes anything, the run makes two checks:
+
+1. `.github/scripts/release-gate.sh` runs before the job reads a secret. It stops the run when `main` has moved on or its `Check` has not passed. Start a new run then, because a re-run keeps the old commit.
+2. `scripts/shared-check live-base` asks Cloudflare which commit each Worker serves, also after a rollback by hand, and asks D1 which migrations it has. A deploy ships every merge since the live release, so all migrations that production lacks have to work with the serving code and with the new code.
+
+Then `.github/scripts/deploy-workers.sh` migrates and uploads. It marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. The run posts the `deploy / production` commit status the version tags follow and alerts `OPS_ALERT_WEBHOOK` when it fails. To undo a deploy, see [Recovering](#recovering).
 
 Pull requests preview as test sites instead of a shared staging deploy ([00 · Development](./00_development.md#test-sites)).
 
 ## Migrations
 
-Production deploys the moment a PR merges, so the previous release must keep working against the new schema. Ship a D1 change in two releases:
+A deploy migrates before the new version is live, so the previous release must keep working against the new schema. Ship a D1 change in two releases:
 
 1. **Expand.** Add tables, nullable columns and indexes. Give each new `NOT NULL` column a non-null default so the previous release can still insert rows. Release the code that uses them.
-2. **Contract.** Once no live code mentions a column or table, drop or rename it in its own PR.
+2. **Contract.** Once no live code mentions a column or table, drop or rename it in its own PR. Deploy the release that stopped using it before you merge that PR. Otherwise the next deploy finds the old code still live and refuses the drop.
 
-The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) catches the mechanical violations.
+The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) compares with `main` and fails a pull request that breaks these rules. `main` can be ahead of production, so the deploy runs the same check against production.
+
+A migration on `main` stays as it is: put a change in a new file.
+
+### When the check stops a deploy
+
+Nothing has changed in production. The log names the reason:
+
+- **A migration drops or renames something that the code still uses.** The drop was merged before the release that stopped using it was live, or a Worker was rolled back since. After a rollback, [put the newer version live again](#recovering) and start a new run. Otherwise the drop has to come out of its file. The `Migrations` check refuses every edit, so this needs a reviewed change to the check for that one file. That review runs the new code's inserts on the schema that keeps the column or table.
+- **A pending `CREATE` creates nothing.** Production already has something with that name, so D1 would skip the statement. This needs a reviewed change to the check too.
+- **A Worker serves a version that no deploy marked, or a commit that is not on `main`.** Somebody uploaded it or changed a variable by hand. [Roll back](#recovering) to a version from a deploy, then start again. Articles stays above its [rollback floor](#lease-reports).
+- **A migration had more than one text on `main`.** D1 records only the name of a migration, and the serving code lacks this one because a deploy stopped halfway. Compare the production schema and data with each text (`git log -p -- FILE`). Then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`.
+- **Production has a migration that this commit lacks.** Put the file back as it was.
+- **Cloudflare gave no answer.** Start a new run.
 
 ## Version tags
 
-`release.yml` only labels what is live; it never deploys. Its header and inputs describe the nightly, stable and preview channels. Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies.
+`release.yml` only labels a commit; it never deploys. Its header and inputs describe the nightly, stable and preview channels. Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies.
 
 ## One-time setup
 
@@ -83,21 +107,146 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 
 ## Recovering
 
-- A failed deploy is never cancelled by a newer run. Fix the cause, then re-run the failed job or run `deploy-production.yml` again on `main`.
-- The deploy summary records each Worker's previous version and the D1 Time Travel bookmark taken before migrations. Roll a Worker back with `wrangler rollback <version> -c <config>`, and D1 with `wrangler d1 time-travel restore DB --bookmark <bookmark>` only when a migration must be undone. Rollback-safe migrations make the Worker rollback enough.
-- Or merge a revert; it deploys like any other change.
+- A failed deploy is never cancelled by a newer run. Fix the cause, then start `deploy-production.yml` again on `main`. A re-run keeps its old commit, so it stops when `main` has moved on. Either way, first [check the commit](#checking-an-articles-target) that it deploys.
+- The deploy summary records each Worker's previous version and the D1 Time Travel bookmark taken before migrations. Roll a Worker back with `wrangler rollback <version> -c <config>`, and D1 with `wrangler d1 time-travel restore DB --bookmark <bookmark>` only when a migration must be undone. Rollback-safe migrations make the Worker rollback enough. Always name the version, because Wrangler otherwise picks one itself.
+- After `wrangler rollback` or `wrangler versions deploy`, run `wrangler deployments status -c <config>` and go on only when it shows the version you named, alone at 100%. Wrangler can end with success after you decline its prompt, with nothing changed.
+- Before you roll Articles back, [check](#checking-an-articles-target) the live side as well as the target. Neither `Previous versions` nor `Deployed` shows that a version is above the rollback floor. `wrangler deployments status -c workers/control/wrangler.articles.toml` lists every live version with its share.
+  - **Every live version passes.** Roll back to a target that passes.
+  - **A live version fails, whatever its share.** Do not roll back to the target yet, even if it passes. [Get back to a marked version](#getting-back-to-a-marked-version) first, which puts a bridge live. If only a variable or secret edit removed the message, follow [that case](#lease-reports) instead.
+- Or merge a revert and deploy it. Check the resulting commit first, and do not merge a revert that fails. A revert of the change that made deploys manual (#417) brings back the deploy on every merge, so first run `gh workflow disable deploy-production.yml`.
 - `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
-- Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Between versions that have it, any order is safe.
+- Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Articles has a [rollback floor](#lease-reports): do not take it back to a version without `lease-reports=1`.
 - `wrangler rollback` does not change the `deploy / production` status, so version tags keep following the last successful deploy until the next one; hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.
+
+### Lease reports
+
+A lane object reports a failed login to the provider's original object, which may run another version. It names a refused login or connection limit in `refused`, because original objects from before that field could charge them to an account that did not fail. Those ignore the field, so they start no cooldown.
+
+`deploy-workers.sh` starts the message of each Articles version with `lease-reports=1` when its original objects read `refused`. Before it changes anything, the script requires the live Articles Worker to run one such version at 100%, with a release tag. A first deploy passes.
+
+**Land the bridge on its own.** The first commit with `lease-reports=1` reads `refused`, but its lane objects do not send it. Merge that commit in its own PR, without the change that sends `refused`. Merge that change only after the first commit's Articles version is live at 100% and passes the [check](#checking-an-articles-target). If one merge or squash holds both, `main` has no bridge to deploy, and the script stops the deploy because the live version is unmarked.
+
+When `deploy-workers.sh` stops a deploy for this reason:
+
+- **The live version is older.** [Get back to a marked version](#getting-back-to-a-marked-version), then run the deploy again.
+- **The deployment is split.** [Check](#checking-an-articles-target) both versions. If both pass, move the deployment to one of them with `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml`, and [check that it is live](#recovering) before you go on. If either fails, get back to a marked version, even when the other one passes.
+- **A variable or secret edit made a version without the message.** Check the commit that was running, from the last run's summary. If it passes, its original objects read `refused`. Deploy its Articles with [the commands for a commit](#getting-back-to-a-marked-version), without their `refused: None,` line. This records the message again. If it fails, or if someone edited the code, get back to a marked version. Do not copy the message onto a build that you have not checked.
+
+**Rollback floor.** Do not take Articles back to a version whose message does not start with `lease-reports=1`, by rollback, by revert or by hand. That includes the `Previous versions` ID of the run that first shipped the message. A step through the first such version does not make it safe. Its lane objects still name a refused login in `failure`, and an older original object can charge that to the login that replaced the refused one, or hold back every account after a connection limit. Newer lane objects name it in `refused`, which the older original object drops, so it starts no cooldown. If a version with the message is broken, fix it forward, or go back to another one that passes the [check](#checking-an-articles-target).
+
+A deployment at 100% says which version new objects start, not which version each running object has. Lane objects and original objects change version separately, and nothing reports which one an object still runs. An original object from before the message can therefore remain:
+
+- **While the first version with the message rolls out,** it can still hold back an account that did not fail, whether the lane object that reports to it is old or new. Original objects that did change still cannot place every report from an older lane object, and then start no cooldown.
+- **After the check passed,** it starts no cooldown for the refused logins that newer lane objects report, so the account can be tried again with each batch. For a lane object that still names them in `failure`, it can hold back an account that did not fail. Both last until it restarts.
+
+The check also cannot see a deploy or rollback that someone makes while the script runs, and it does not cover previews, staging or deploys by hand.
+
+### Checking an Articles target
+
+Check every version that you are about to make live, whichever list or summary it comes from. `wrangler versions list -c workers/control/wrangler.articles.toml` shows the ones that can still be deployed. Run this in an up-to-date clone:
+
+```sh
+(
+  version='<version>'
+  tag=$(wrangler versions view "${version:?}" -c workers/control/wrangler.articles.toml --json |
+    jq -er '.annotations | select((.["workers/message"] // "" | split(" ")[0]) == "lease-reports=1")
+      | .["workers/tag"] // "" | select(test("^[0-9a-f]{40}$"))') &&
+    commit=$(git rev-parse --verify --quiet "${tag:?}^{commit}") &&
+    echo "commit $commit" &&
+    git show "${commit:?}:.github/scripts/deploy-workers.sh" | grep -x 'lease_reports=1'
+)
+```
+
+The version passes only when this prints its commit and `lease_reports=1`. To check a commit instead, such as one that a run is about to deploy:
+
+```sh
+(
+  tag='<commit>'
+  commit=$(git rev-parse --verify --quiet "${tag:?}^{commit}") &&
+    echo "commit $commit" &&
+    git show "${commit:?}:.github/scripts/deploy-workers.sh" | grep -x 'lease_reports=1' &&
+    if git grep -qF 'refused: None,' "${commit:?}" -- workers/control/src/download.rs; then
+      echo bridge
+    else
+      echo 'not a bridge'
+    fi
+)
+```
+
+It passes only when this prints `lease_reports=1`. The last line matters only for [getting back to a marked version](#getting-back-to-a-marked-version). Run both checks from the repository root. Do not shorten them: without a commit, `git show` reads the files in your index and can pass.
+
+The lane fix is no substitute. Versions from between the `/lane-articles` route and `lease-reports=1` have the fix and are below the floor.
+
+### Getting back to a marked version
+
+Use this when an Articles version that fails the [check](#checking-an-articles-target) has any share of the traffic. Its original objects do not read `refused`, so the next version must be a **bridge**: one that passes the check and whose lane objects do not send `refused` yet. The first version with `lease-reports=1` is one. A newer version is not, and neither is `origin/main` once its lane objects send `refused`, even though both pass the check. The bridge must also be another version than the live one, or no object restarts.
+
+1. **An uploaded bridge exists.** Take the newest version that passes, whose commit prints `bridge`, and that ran with the live Control or the Control before it. Run `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml`, then go to step 3.
+2. **There is none.** Deploy Articles from a commit that passes and prints `bridge`:
+   - `origin/main`, if it does.
+   - Otherwise the last bridge on `main`, if only the commit that ended it has changed `workers` or `crates` since. This prints that bridge and then those changes:
+
+     ```sh
+     (
+       git fetch origin main &&
+         ended=$(git log --first-parent -1 --format=%H -S'refused: None,' origin/main -- workers/control/src/download.rs) &&
+         bridge=$(git rev-parse --verify --quiet "${ended:?}^{commit}^") &&
+         echo "bridge $bridge" &&
+         git log --oneline "$bridge..origin/main" -- workers crates
+     )
+     ```
+   - Otherwise nobody has tested that old build with the live Control and D1. Make a branch from `main`, without any revert that took it below the floor, whose lane objects name a refused login in `failure` again and leave `refused: None,`. Have it reviewed and checked, and merge it, because the next normal deploy stops when Articles runs a commit that is not on `main`. Then deploy that commit of `main`.
+
+   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Migrations go first, as in every deploy. The commands stop at the first failure, and before any change when the commit is no bridge.
+
+   The live deployment can be split here. Wrangler then asks whether to deploy the new version globally, and you answer `y`. It can end with success after you decline a prompt, so the commands also stop unless every migration is applied and Articles runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too.
+
+   ```sh
+   (
+     commit='<commit>'
+     articles=workers/control/wrangler.articles.toml
+     message="lease-reports=1 by hand $(date +%s)"
+     test "$(git rev-parse HEAD)" = "${commit:?}" &&
+       changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+       grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
+       grep 'refused: None,' workers/control/src/download.rs &&
+       bash .github/scripts/build-workers.sh &&
+       changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+       export WRANGLER_BUILD_PREBUILT=1 &&
+       wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml &&
+       wrangler d1 migrations list DB --remote -c workers/control/wrangler.toml | grep 'No migrations to apply' &&
+       wrangler deploy --keep-vars -c "$articles" --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
+       live=$(wrangler deployments status -c "$articles" --json |
+         jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id') &&
+       wrangler versions view "$live" -c "$articles" --json |
+         jq -e --arg tag "$commit" --arg message "$message" \
+           '.annotations | .["workers/tag"] == $tag and .["workers/message"] == $message' &&
+       echo "Articles runs $commit"
+   )
+   ```
+
+   Until there is a bridge, leave Articles as it is. No older version and no newer one is a safe substitute.
+3. Whatever Wrangler's exit status was, `wrangler deployments status -c workers/control/wrangler.articles.toml` must show the version you meant to deploy, alone at 100%, and that version must pass the check. Only then run `deploy-production.yml`, and only for a `main` that passes. Otherwise stop here.
+
+This does not undo what unmarked objects do until they restart, as [above](#lease-reports): they can still hold back an account that did not fail, or start no cooldown.
 
 ### Going back past the lane fix
 
 Before the `/lane-articles` route in `workers/control/src/download.rs`, a job could stay at `Downloading` for good: three download lanes in one isolate block each other, and the provider object keeps counting a batch that an aborted lane never read.
 
-First set a speed limit above your line speed on the dashboard, such as `1000000` (KiB/s), and keep it for as long as the older version runs. With any limit a job downloads with one reader and no lanes, in every version. Then:
+First set a speed limit above your line speed on the dashboard, such as `1000000` (KiB/s), and keep it for as long as the older version runs. With any limit a job downloads with one reader and no lanes, in every version. Articles stays at or above its [rollback floor](#lease-reports), so only Control goes back:
 
-- **By hand.** Run `wrangler rollback <version> -c workers/control/wrangler.toml` with the `Previous versions` ID from the `deploy-production.yml` run that shipped the change you are leaving. Leave Articles as it is, because the newer one serves an older Control. If Articles has to go back as well, the order does not matter.
-- **With a merged revert.** Nothing more to do. The run uploads Articles first, and it refuses the newer lanes until they are replaced or hand their step back to the Workflow. That takes three minutes for each attempt per article, so six by default.
-- **When that run stops between Articles and Control.** Finish it with `gh run rerun <run-id> --failed`. To drop the revert instead, roll Articles back to the `Previous versions` ID of the run's first attempt, which is the version with the fix. A later attempt lists the reverted version there. Until one of the two is done, a job without a speed limit waits and then fails with a provider error; retry it afterwards.
-- **When a job already stands still on the older version.** Only a different version frees it, so go forward: roll Articles and then Control to the `Deployed` IDs of the run that shipped the fix, with `--durable-objects-code-update-mode immediate`. It takes both, because the old lanes hold on to their places as well. This brings the change you left back.
+- **By hand.** Run `wrangler rollback <version> -c workers/control/wrangler.toml` with the `Previous versions` ID of Control from the `deploy-production.yml` run that shipped the change you are leaving. Leave Articles as it is if the live version passes the [check](#checking-an-articles-target); otherwise [get back to a marked version](#getting-back-to-a-marked-version) first. No check in CI covers this pair of versions, so download a test job afterwards.
+- **Not with a merged revert.** Its deploy takes Articles below the floor as well, and the reverted script has no check that stops it.
+- **When such a revert was merged anyway,** do not deploy it. Merge a PR that undoes it, and check that commit. If a run already deployed the revert, wherever it stopped:
+  1. Do not re-run it, and do not start `deploy-production.yml` while the revert is on `main`.
+  2. Merge the PR that undoes the revert. This changes nothing in production yet.
+  3. Check the live Articles version. If it fails or the deployment is split, [get back to a marked version](#getting-back-to-a-marked-version). The new `main` is no bridge if its lane objects send `refused`. `Previous versions` of the run's first attempt is only a candidate to check. A later attempt lists the reverted version there.
+  4. Start `deploy-production.yml` on `main`. Its run deploys all Workers.
+
+  While Articles lacks the route and Control has it, a job without a speed limit waits and then fails with a provider error; retry it afterwards.
+- **When a job already stands still on the older Control.** Only a different version frees it, so go forward. This brings the change you left back.
+  1. Check the live Articles version. If it fails or the deployment is split, get back to a marked version.
+  2. Roll Control forward with `wrangler rollback <version> -c workers/control/wrangler.toml --durable-objects-code-update-mode immediate`. Use the version that was live before you went back. It must differ from the live one, and its `workers/tag` must be a commit with the lane fix: `git grep -F '"/lane-articles"' '<commit>^{commit}' -- workers/control/src/download.rs` must print the route. If no such version is left, run `deploy-production.yml` on `main`, if `main` passes.
+  3. If the job still stands still, a provider object may hold its places too, so Articles needs a different version as well. Use another one that passes, or deploy Articles from the commit of the live one again with [the commands for a commit](#getting-back-to-a-marked-version), without their `refused: None,` line: each upload makes a new version. Naming the live ID again changes nothing.
