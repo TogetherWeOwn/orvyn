@@ -326,7 +326,7 @@ pub fn article_batch_outcome(env: &Env, outcome: ArticleBatchOutcome) {
             .map(|version| version.tag());
         let mut event = context.event(
             200,
-            Some("article_batch_outcome"),
+            Some(super::ARTICLE_BATCH_OUTCOME),
             context.job_ref.as_ref(),
             None,
         );

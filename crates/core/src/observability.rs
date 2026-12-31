@@ -152,13 +152,18 @@ struct Event<'a> {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+const ARTICLE_BATCH_OUTCOME: &str = "article_batch_outcome";
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn dispatch_log(
     error_class: Option<&str>,
     batch: Option<&ArticleBatchOutcome>,
     log: impl FnOnce(),
     error: impl FnOnce(),
 ) {
-    if error_class.is_some() && batch.is_none_or(|outcome| outcome.provider_errors != 0) {
+    let ordinary_batch = error_class == Some(ARTICLE_BATCH_OUTCOME)
+        && batch.is_some_and(|outcome| outcome.provider_errors == 0);
+    if error_class.is_some() && !ordinary_batch {
         error();
     } else {
         log();
@@ -201,12 +206,16 @@ mod tests {
             );
             logged.get()
         }
-        for (missing, rejected_yenc, provider_errors, expected) in [
-            (1, 0, 0, false),
-            (0, 1, 0, false),
-            (1, 1, 0, false),
-            (0, 0, 1, true),
-            (1, 1, 1, true),
+        let batch = Some(ARTICLE_BATCH_OUTCOME);
+        for (class, missing, rejected_yenc, provider_errors, expected) in [
+            (batch, 0, 0, 0, "log"),
+            (batch, 1, 0, 0, "log"),
+            (batch, 0, 1, 0, "log"),
+            (batch, 1, 1, 0, "log"),
+            (batch, 0, 0, 1, "error"),
+            (batch, 1, 1, 1, "error"),
+            (Some("rate_limited"), 1, 0, 0, "error"),
+            (Some("internal"), 0, 1, 0, "error"),
         ] {
             let outcome = ArticleBatchOutcome {
                 missing,
@@ -214,11 +223,12 @@ mod tests {
                 provider_errors,
             };
             assert_eq!(
-                level(Some("article_batch_outcome"), Some(&outcome)),
-                Some(if expected { "error" } else { "log" }),
-                "missing={missing}, rejected_yenc={rejected_yenc}, provider_errors={provider_errors}"
+                level(class, Some(&outcome)),
+                Some(expected),
+                "class={class:?}, missing={missing}, rejected_yenc={rejected_yenc}, provider_errors={provider_errors}"
             );
         }
+        assert_eq!(level(batch, None), Some("error"));
         assert_eq!(level(error_class(429), None), Some("error"));
         assert_eq!(level(error_class(500), None), Some("error"));
         assert_eq!(level(error_class(200), None), Some("log"));
