@@ -14,6 +14,17 @@ globalThis.Date = class extends RealDate {
   }
 };
 
+// Let the test release a reader only once its successor is waiting for capacity.
+let watchPoll = false;
+const { setTimeout } = globalThis;
+globalThis.setTimeout = (run, delay, ...args) => {
+  if (watchPoll && delay === 20) {
+    watchPoll = false;
+    void tell("waiting", {});
+  }
+  return setTimeout(run, delay, ...args);
+};
+
 const connects = {};
 /// For each object, whether the marker was set at each settings read that the test made fail.
 const faults = {};
@@ -39,6 +50,7 @@ export function connect({ hostname }) {
   let answers = say("200 ready\r\n").catch(() => {});
   let pending = "";
   const close = async () => {
+    if (hostname.startsWith("original-closing-")) await tell("closing", { hostname });
     await wire.close().catch(() => {});
     closed.resolve();
   };
@@ -137,6 +149,7 @@ export default {
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/advance") clock += Number(await request.text());
+    if (pathname === "/watch-poll") watchPoll = true;
     return Response.json({ connects, faults });
   },
 };

@@ -109,12 +109,13 @@ export async function assertSocketMarker(wrangler) {
     };
 
     /// A provider of its own, read through its original object or through a lane object.
-    const provider = async (route, name) => {
+    const provider = async (route, name, connections = 4) => {
       const host = `${route}-${name}.example.net`;
-      const sealed = seal({ servers: [{
-        host, port: 563, connections: 4, login: { username: "user", password: "password" },
+      const server = {
+        host, port: 563, connections, login: { username: "user", password: "password" },
         transport: { mode: "direct_tls" }, policy: { reuse_connections: true },
-      }] });
+      };
+      const sealed = seal({ servers: [server] });
       const id = providers.idFromName(route === "lane" ? `${host}#1` : host);
       const call = (path, body) => within((async () => {
         const response = await providers.get(id).fetch(`https://provider.internal/${path}`, { method: "POST", body });
@@ -126,8 +127,8 @@ export async function assertSocketMarker(wrangler) {
       // An object keeps the sockets only of a provider that is still saved.
       await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(sealed).run();
       await run();
-      const request = () => call(route, JSON.stringify({
-        job: "a", server: 0, ids: [`<${route}-${name}-${sent += 1}>`], lanes: 1,
+      const request = (count = 1) => call(route, JSON.stringify({
+        job: "a", server: 0, ids: Array.from({ length: count }, () => `<${route}-${name}-${sent += 1}>`), lanes: 1,
         snapshot: createHash("sha256").update(sealed).digest("hex").slice(0, 32),
         ...(route === "lane" && { shard: 1, shards: 2 }),
       }));
@@ -135,7 +136,9 @@ export async function assertSocketMarker(wrangler) {
         object: id.toString(),
         run,
         request,
-        send: async () => (await request()).status,
+        send: async (count) => (await request(count)).status,
+        save: (policy) => db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1")
+          .bind(seal({ servers: [{ ...server, policy: { ...server.policy, ...policy } }] })).run(),
         checks: () => checks.get(id.toString()) ?? 0,
         faults: async () => (await fixture("")).faults[id.toString()] ?? [],
         marked: async () => JSON.parse((await call("fixture-marked")).body),
@@ -203,6 +206,68 @@ export async function assertSocketMarker(wrangler) {
       statuses.push(await target.send());
       check(`${label}, batches after the restart`, statuses, [429, 429, 200]);
     };
+
+    // The first wait refreshes the live policy. The socket left by the reader
+    // has a different timeout, so the next batch must also wait for its close.
+    for (const revert of [false, true]) {
+      const label = revert ? "changed again during close" : "stable after refresh";
+      const target = await provider("original", `closing-refresh-${revert}`, 1);
+      const reader = await read(target);
+      await target.save({ timeout_seconds: 10 });
+      const waiting = gate();
+      on.waiting = waiting.resolve;
+      await fixture("watch-poll");
+      const late = target.send();
+      await reach(waiting.promise, late, label);
+      delete on.waiting;
+      await target.save({ timeout_seconds: 20 });
+      const closing = gate();
+      on.closing = async () => {
+        delete on.closing;
+        closing.resolve();
+        if (revert) await target.save({ timeout_seconds: 10 });
+      };
+      reader.go();
+      check(`${label}, reader`, await reader.answer, 200);
+      await reach(closing.promise, late, label);
+      check(`${label}, status and total dials`, [await late, await target.connects()],
+        revert ? [409, 1] : [200, 2]);
+    }
+
+    // Both lanes find expired sockets. Keep each close pending independently.
+    for (const [action, expected] of Object.entries({
+      cancel: [409, 0, 0],
+      change: [409, 0, 0],
+      busy: [429, 0, 0],
+      one: [200, 1, 1],
+    })) {
+      const target = await provider("original", `closing-${action}`, 2);
+      check(`${action}, prime`, [await target.send(2), await target.connects()], [200, 2]);
+      await advance(30_000);
+      const closing = [gate(), gate()];
+      let count = 0;
+      const both = gate();
+      on.closing = () => {
+        const close = closing[count++];
+        if (count === 2) both.resolve();
+        return close.promise;
+      };
+      const reading = gate();
+      let bodies = 0;
+      on.body = () => { bodies++; reading.resolve(); };
+      const late = target.send(2);
+      await reach(both.promise, late, action);
+      if (action === "cancel") await stop();
+      if (action === "change") await target.save({ timeout_seconds: 10 });
+      if (action !== "busy") closing[0].resolve();
+      if (action === "one") await reach(reading.promise, late, action);
+      if (action === "busy" || action === "one") await advance(10_000);
+      const status = await late;
+      closing.forEach(({ resolve }) => resolve());
+      delete on.closing;
+      delete on.body;
+      check(`${action}, status, new dials and bodies`, [status, await target.connects() - 2, bodies], expected);
+    }
 
     for (const route of ["original", "lane"]) {
       // The refusals below hold a batch at its last check in these four states.
@@ -289,6 +354,7 @@ export async function assertSocketMarker(wrangler) {
       check(`${route}, batch that ends after the refusal`, await reading.answer, 200);
       check(`${route}, marker while its socket is kept`, await target.marked(), true);
       check(`${route}, alarm and marker after it`, [await target.alarm(), await target.marked()], [true, false]);
+      check(`${route}, no alarm after the last close`, await target.alarm(), false);
 
       // Only a kept socket is left.
       target = await provider(route, "idle");

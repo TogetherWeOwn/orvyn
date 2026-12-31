@@ -825,10 +825,8 @@ impl ProviderConnections {
         let Some((snapshot, current)) = settings.await? else {
             return job_stopped();
         };
-        let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
-        let server = server.as_ref();
-        let saved = current.saved_server(server);
-        let live = saved.unwrap_or(server);
+        let server = provider(&snapshot, batch.server)?;
+        let live = current.saved_server(server).unwrap_or(server);
         let now = worker::Date::now().as_millis();
         if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
             self.close_idle(server);
@@ -952,27 +950,28 @@ impl ProviderConnections {
             Delay::from(Duration::from_millis(poll)).await;
         };
         let reservation = InFlight::new(self.in_flight.clone(), count);
-        let fresh = if waited {
+        // Use the same live settings for the route, reuse and any later socket-close check.
+        let current = if waited {
             let settings =
                 config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
             let Some((_, fresh)) = settings.await? else {
                 return job_stopped();
             };
-            Some(fresh)
+            fresh
         } else {
-            None
+            current
         };
-        let live = match &fresh {
-            Some(fresh) => fresh.saved_server(server).unwrap_or(server),
-            None => live,
-        };
+        let server = server.with_proxy(current.outbound_proxy.as_ref());
+        let server = server.as_ref();
+        let saved = current.saved_server(server);
+        let live = saved.unwrap_or(server);
         let now = worker::Date::now().as_millis();
         if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
             self.close_idle(server);
             return Ok(Response::empty()?.with_status(204));
         }
-        if let Some(fresh) = &fresh {
-            let now_cap = server.connection_cap(snapshot.servers.iter().chain(&fresh.servers));
+        if waited {
+            let now_cap = server.connection_cap(snapshot.servers.iter().chain(&current.servers));
             if usize::from(now_cap) < limit.maximum() {
                 drop(promise);
                 let Some(picked) = pick(now_cap) else {
