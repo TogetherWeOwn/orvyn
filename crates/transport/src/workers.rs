@@ -146,6 +146,25 @@ impl ConnectionLimit {
         self.cap
     }
 
+    /// Wait for a closing socket to release capacity. Returns whether the caller waited.
+    pub async fn wait_for_slot(
+        &self,
+        deadline: u64,
+        poll_ms: u64,
+        halted: &dyn Fn() -> bool,
+    ) -> bool {
+        let mut waited = false;
+        while self.occupancy() >= self.cap && !halted() {
+            let remaining = deadline.saturating_sub(worker::Date::now().as_millis());
+            if remaining == 0 {
+                break;
+            }
+            Delay::from(Duration::from_millis(poll_ms.min(remaining))).await;
+            waited = true;
+        }
+        waited
+    }
+
     fn acquire(&self) -> Result<OwnedSemaphorePermit, nntp::Error> {
         let in_use = self.occupancy();
         if in_use >= self.cap {
@@ -614,6 +633,36 @@ mod tests {
         });
         Delay::from(Duration::from_millis(1)).await;
         assert!(limit.acquire().is_ok());
+    }
+
+    #[wasm_bindgen_test]
+    async fn replacement_waits_for_the_only_socket_to_finish_closing() {
+        let raw: worker::worker_sys::Socket = js_sys::Function::new_no_args(
+            "return {
+                readable: new ReadableStream(), writable: new WritableStream(),
+                close: () => new Promise(resolve => setTimeout(resolve, 25)),
+            };",
+        )
+        .call0(&JsValue::NULL)
+        .unwrap()
+        .unchecked_into();
+        let limit = ConnectionLimit::new(NonZeroU16::MIN);
+        drop(OwnedSocket {
+            socket: Some((Socket::from(raw), limit.acquire().unwrap())),
+            reader: None,
+        });
+        assert_eq!(
+            limit.acquire().err(),
+            Some(nntp::Error::LocalConnectionLimit)
+        );
+        let deadline = worker::Date::now().as_millis() + 1_000;
+        assert!(limit.wait_for_slot(deadline, 5, &|| false).await);
+        let replacement = limit.acquire().unwrap();
+        let now = worker::Date::now().as_millis();
+        assert!(!limit.wait_for_slot(now, 5, &|| false).await);
+        assert!(!limit.wait_for_slot(now + 1_000, 5, &|| true).await);
+        assert_eq!(limit.occupancy(), 1);
+        drop(replacement);
     }
 
     #[wasm_bindgen_test]

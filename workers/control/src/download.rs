@@ -1043,6 +1043,29 @@ impl ProviderConnections {
                     let reused = client.is_some();
                     if reused {
                         reused_peak.set(reused_peak.get().max(limit.occupancy()));
+                    } else if limit
+                        .wait_for_slot(patience, CAPACITY_POLL_MS, halted)
+                        .await
+                        && !halted()
+                    {
+                        // take_idle may have retired an expired client whose socket is still closing.
+                        let mut expected = batch.snapshot.clone();
+                        match config::ArticleSettings::for_batch(
+                            &self.env,
+                            db,
+                            &batch.job,
+                            &mut expected,
+                        )
+                        .await
+                        {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                ended.borrow_mut().get_or_insert_with(job_stopped);
+                            }
+                            Err(err) => {
+                                ended.borrow_mut().get_or_insert(Err(err));
+                            }
+                        }
                     }
                     let first = read_articles(
                         server, ids, batch.stat, limit, charged, client, keep, halted,
@@ -2174,6 +2197,7 @@ async fn read_articles(
     let mut idle = None;
     let connected = match client {
         Some(client) => Ok(client),
+        None if halted() => Err(ConnectError::Nntp(NntpError::LocalConnectionLimit)),
         None => {
             Client::connect(
                 &origin,
