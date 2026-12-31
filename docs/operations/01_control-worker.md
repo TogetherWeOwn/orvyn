@@ -48,10 +48,13 @@ Set three values at the top of the commands:
 
 Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles as [03 · Release](./03_release.md#lease-reports) says. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
 
+Before migrations, the commands check pending changes against every serving commit and the target D1 schema. An initial deploy with no serving Workers has no live commits to compare. Keep the D1 bookmark printed before the migration in the operator's recovery record.
+
 Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit.
 
 ```sh
 (
+  set -o pipefail
   commit='<commit>'
   env=''
   first=no
@@ -59,6 +62,9 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
   articles=workers/control/wrangler.articles.toml
   par2=workers/par2-repair/wrangler.toml
   control=workers/control/wrangler.toml
+  configs=("$egress" "$articles" "$par2" "$control")
+  names=(nzb-egress nzb-articles nzb-par2 nzb-control)
+  suffix=${env:+-$env}
   run="by hand $(date +%s)"
   live() {
     wrangler deployments status -c "$1" ${env:+"--env=$env"} --json |
@@ -79,9 +85,13 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
         and (.["workers/tag"] // "" | test("^[0-9a-f]{40}$"))'
   }
   ready() {
-    for config in "$egress" "$articles" "$par2" "$control"; do
+    local index config version
+    live_workers=()
+    for index in "${!configs[@]}"; do
+      config=${configs[index]}
       if version=$(live "$config"); then
         [ "$config" != "$articles" ] || marked "$version" || return 1
+        live_workers+=(--worker "${names[index]}$suffix")
       else
         [ "$first" = yes ] && missing "$config" || return 1
       fi
@@ -97,6 +107,7 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
         jq -e --arg tag "$commit" --arg message "$message" \
           '.annotations | .["workers/tag"] == $tag and .["workers/message"] == $message'
   }
+  { [ -z "$env" ] || [ "$env" = staging ]; } &&
   test "$(git rev-parse HEAD)" = "${commit:?}" &&
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
     grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
@@ -105,6 +116,13 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
     ready &&
     export WRANGLER_BUILD_PREBUILT=1 &&
+    database=$(wrangler d1 info DB -c "$control" ${env:+"--env=$env"} --json |
+      jq -er --arg name "nzb-control$suffix" 'select(.name == $name) | .uuid | select(type == "string" and length > 0)') &&
+    { [ "${#live_workers[@]}" -eq 0 ] || scripts/shared-check live-base "${live_workers[@]}" \
+      --d1 "workers/control/migrations/=$database" -- node .github/scripts/check-migrations.cjs '{base}'; } &&
+    bookmark=$(wrangler d1 time-travel info DB -c "$control" ${env:+"--env=$env"} --json |
+      jq -er '.bookmark | select(type == "string" and length > 0)') &&
+    printf 'D1 bookmark for %s before migrations: %s\n' "$database" "$bookmark" &&
     wrangler d1 migrations apply DB --remote -c "$control" ${env:+"--env=$env"} &&
     wrangler d1 migrations list DB --remote -c "$control" ${env:+"--env=$env"} | grep 'No migrations to apply' &&
     put "$egress" "$run" &&
