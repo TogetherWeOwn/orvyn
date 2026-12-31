@@ -17,8 +17,9 @@ run-name: codex ${{ inputs.job_id }}
 #      configures it. There is no auth.json on the runner.
 #
 # Set GH_OFFLOAD_CODEX_REPO_ID to this repository’s numeric ID after setup.
-# Start it with scripts/gh-offload-codex. Workflow inputs are public on a
-# public repository, so the prompt, the job id and the results are public.
+# Start with the installed CLI, replacing OWNER/NAME with this repository.
+# gh-offload agent --provider codex --public --repo OWNER/NAME -- "Review the tests"
+# The prompt, job ID and results are public. Use only trusted commits and tasks.
 # Secrets of the codex-live environment:
 #   NETBIRD_MANAGEMENT_URL  management server for the runner network
 #   NETBIRD_SETUP_KEY       reusable, ephemeral NetBird key for the `ci` group
@@ -39,37 +40,27 @@ on:
         required: true
         type: string
       ref:
-        description: Branch, tag or commit to check out (default branch when empty)
+        description: Full commit for reproducible work, branch or tag (dispatch commit when empty)
         required: false
-        default: ""
         type: string
       model:
         description: Codex model (Codex's default when empty)
         required: false
-        default: ""
         type: string
       effort:
         description: Codex reasoning effort (low, medium, high, xhigh, max, ultra or persistent; the model's default when empty)
         required: false
-        default: ""
         type: string
       timeout_minutes:
-        description: Job time limit in minutes (5 to 300)
+        description: Task budget in whole minutes including setup and result capture (5 to 300, default 60)
         required: false
-        default: "60"
         type: string
 
 permissions:
   contents: read
 
 env:
-  SWITCHER_HOST: ${{ vars.SWITCHER_HOST || '100.110.61.134' }}
-  NETBIRD_VERSION: 0.86.1
-  NETBIRD_SHA256: c9a4aa27aaa67e0a01f0c2f09f9e6936256860a0c2d829c979424f5af7a36180
-  SWITCHER_VERSION: 1.55.0
-  SWITCHER_SHA256: 4fc591c932e2a535b55ef7e4886197987cb73ba4772a8e421f23907e36de4d46
-  CODEX_VERSION: 0.180.0
-  CODEX_SHA256: 2cb8bcc392ab7d5a18e767bbd7350fbd88d499ada25d6ba7baaf33dc10b70cb2
+  SWITCHER_HOST: ${{ vars.SWITCHER_HOST }}
 
 jobs:
   codex:
@@ -81,7 +72,7 @@ jobs:
       github.event.repository.private == false
     runs-on: ubuntu-24.04
     environment: codex-live
-    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    timeout-minutes: 300
     steps:
       - name: Check the inputs
         shell: bash
@@ -91,21 +82,25 @@ jobs:
           TARGET_REF: ${{ inputs.ref }}
           MODEL: ${{ inputs.model }}
           EFFORT: ${{ inputs.effort }}
-          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes || '60' }}
           # The job's read-only token, only to check that the target is public.
           GH_READ_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]] || fail "Reconnect to the first attempt instead of rerunning it."
+          [[ "$SWITCHER_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || fail "Set SWITCHER_HOST to the Switcher host name or IPv4 address."
           [[ "$JOB_ID" =~ ^[A-Za-z0-9._-]{8,80}$ ]] || fail "job_id must be 8 to 80 letters, digits, dots, dashes or underscores."
           [[ "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "repo must look like owner/name."
           [[ "${TARGET_REPO,,}" == "${GITHUB_REPOSITORY,,}" ]] || fail "Codex must run in the target repository."
           [[ -z "$TARGET_REF" || "$TARGET_REF" =~ ^[A-Za-z0-9._/@-]{1,200}$ ]] || fail "ref has characters a Git ref cannot use here."
           [[ -z "$MODEL" || "$MODEL" =~ ^[A-Za-z0-9._:-]{1,80}$ ]] || fail "model has unexpected characters."
           [[ -z "$EFFORT" || "$EFFORT" =~ ^(low|medium|high|xhigh|max|ultra|persistent)$ ]] || fail "effort must be low, medium, high, xhigh, max, ultra or persistent."
-          if ! [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || (( TIMEOUT_MINUTES < 5 || TIMEOUT_MINUTES > 300 )); then
+          if ! [[ "$TIMEOUT_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]] || (( TIMEOUT_MINUTES < 5 || TIMEOUT_MINUTES > 300 )); then
             fail "timeout_minutes must be a whole number from 5 to 300."
           fi
+          # Leave time for the patch, receipt, upload and cleanup even on timeout.
+          echo "CODEX_DEADLINE=$(( $(date +%s) + TIMEOUT_MINUTES * 60 - 90 ))" >> "$GITHUB_ENV"
           private=$(curl --disable --silent --show-error --fail --max-time 30 \
             -H "Authorization: Bearer $GH_READ_TOKEN" \
             "https://api.github.com/repos/$TARGET_REPO" | jq -r '.private') || fail "Could not read $TARGET_REPO."
@@ -113,14 +108,23 @@ jobs:
           echo "Job $JOB_ID: Codex in $TARGET_REPO${TARGET_REF:+ at $TARGET_REF}."
 
       - name: Check out the target repository
+        timeout-minutes: 3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           path: work
           persist-credentials: false
 
       - name: Fetch and verify NetBird, Switcher and Codex
         shell: bash
+        timeout-minutes: 3
+        env:
+          NETBIRD_VERSION: 0.86.1
+          NETBIRD_SHA256: c9a4aa27aaa67e0a01f0c2f09f9e6936256860a0c2d829c979424f5af7a36180
+          SWITCHER_VERSION: 1.55.0
+          SWITCHER_SHA256: 4fc591c932e2a535b55ef7e4886197987cb73ba4772a8e421f23907e36de4d46
+          CODEX_VERSION: 0.180.0
+          CODEX_SHA256: 2cb8bcc392ab7d5a18e767bbd7350fbd88d499ada25d6ba7baaf33dc10b70cb2
         run: |
           set -euo pipefail
           tools=$(mktemp -d /var/tmp/tools.XXXXXXXX)
@@ -142,6 +146,7 @@ jobs:
 
       - name: Join the NetBird network as a temporary ci peer
         shell: bash
+        timeout-minutes: 3
         env:
           NETBIRD_MANAGEMENT_URL: ${{ secrets.NETBIRD_MANAGEMENT_URL }}
           NETBIRD_SETUP_KEY: ${{ secrets.NETBIRD_SETUP_KEY }}
@@ -154,9 +159,10 @@ jobs:
           trap 'shred -u "$key"' EXIT
           printf '%s' "$NETBIRD_SETUP_KEY" > "$key"
           unset NETBIRD_SETUP_KEY
-          sudo "$TOOLS/netbird" service install > /dev/null
-          sudo "$TOOLS/netbird" service start > /dev/null
-          if ! sudo "$TOOLS/netbird" up --management-url "$NETBIRD_MANAGEMENT_URL" \
+          sudo install -o root -g root -m 0755 "$TOOLS/netbird" /usr/local/bin/netbird
+          sudo /usr/local/bin/netbird service install > /dev/null
+          sudo /usr/local/bin/netbird service start > /dev/null
+          if ! sudo /usr/local/bin/netbird up --management-url "$NETBIRD_MANAGEMENT_URL" \
             --setup-key-file "$key" --disable-dns \
             --hostname "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > /dev/null 2>&1; then
             echo "::error::Could not join the NetBird network."
@@ -164,8 +170,9 @@ jobs:
           fi
           shred -u "$key"
           trap - EXIT
-          for _ in $(seq 1 90); do
-            if timeout 2 bash -c "</dev/tcp/$SWITCHER_HOST/8788" 2> /dev/null; then
+          until_time=$((SECONDS + 90))
+          while (( SECONDS < until_time )); do
+            if timeout 2 python3 -I -c 'import socket, sys; socket.create_connection((sys.argv[1], 8788), 1).close()' "$SWITCHER_HOST" 2> /dev/null; then
               echo "Reached the server's Switcher over NetBird."
               exit 0
             fi
@@ -176,33 +183,47 @@ jobs:
 
       - name: Use the server's Switcher
         shell: bash
+        timeout-minutes: 2
         env:
           SWITCHER_CLIENT_JSON: ${{ secrets.SWITCHER_CLIENT_JSON }}
         run: |
           set -euo pipefail
           [[ -n "${SWITCHER_CLIENT_JSON:-}" ]] || { echo "::error::SWITCHER_CLIENT_JSON is missing."; exit 1; }
           umask 077
-          mkdir -p "$HOME/.switcher/remote"
-          # Reach the host at its current NetBird address.
+          service=offload-switcher
+          home=/run/offload-switcher
+          remote="$home/.switcher/remote"
+          sudo useradd --system --user-group --home-dir "$home" --no-create-home --shell /usr/sbin/nologin "$service"
+          sudo install -d -o "$service" -g "$service" -m 0700 "$home" "$home/.switcher"
+          sudo install -d -o root -g "$service" -m 0750 "$remote"
+          sudo install -m 0755 "$TOOLS/switcher" /usr/local/bin/offload-switcher
+          trap 'sudo rm -f "$remote/client.json"' EXIT
           printf '%s' "$SWITCHER_CLIENT_JSON" | base64 --decode |
-            jq --arg host "$SWITCHER_HOST" '.addresses = [$host]' > "$HOME/.switcher/remote/client.json"
+            jq -e --arg host "$SWITCHER_HOST" 'select(.token | type == "string" and length > 0) | .addresses = [$host]' |
+            sudo install -o root -g "$service" -m 0640 /dev/stdin "$remote/client.json"
           unset SWITCHER_CLIENT_JSON
-          token=$(jq -r '.token // empty' "$HOME/.switcher/remote/client.json")
-          [[ -n "$token" ]] || { echo "::error::SWITCHER_CLIENT_JSON has no pairing token."; exit 1; }
+          token=$(sudo jq -er '.token' "$remote/client.json")
           echo "::add-mask::$token"
           unset token
-          nohup "$TOOLS/switcher" > "$RUNNER_TEMP/switcher.log" 2>&1 &
-          for _ in $(seq 1 60); do
-            accounts=$("$TOOLS/switcher" status --json 2> /dev/null |
+          # Switcher loads the pairing on startup. A read-only directory prevents
+          # address refreshes from persisting it again after we unlink it.
+          sudo systemd-run --unit="$service" --uid="$service" --setenv="HOME=$home" \
+            --property="ReadOnlyPaths=$remote" --property=UMask=0077 \
+            --property=StandardOutput=null --property=StandardError=null /usr/local/bin/offload-switcher
+          until_time=$((SECONDS + 60))
+          while (( SECONDS < until_time )); do
+            accounts=$(timeout --kill-after=1 4 sudo -Hu "$service" /usr/local/bin/offload-switcher status --json 2> /dev/null |
               jq '[.accounts[]? | select(.provider == "codex")] | length' 2> /dev/null || echo 0)
-            if [[ "$accounts" -gt 0 ]]; then
+            if [[ "$accounts" =~ ^[1-9][0-9]*$ ]]; then
+              sudo rm -f "$remote/client.json"
+              sudo test ! -e "$remote/client.json"
+              trap - EXIT
               echo "Using the server's Switcher: $accounts Codex accounts."
               exit 0
             fi
             sleep 1
           done
           echo "::error::The local Switcher did not reach the server's accounts."
-          tail -n 20 "$RUNNER_TEMP/switcher.log" || true
           exit 1
 
       - name: Run Codex
@@ -231,36 +252,75 @@ jobs:
           base=$(git rev-parse HEAD)
           args=(exec --ephemeral --skip-git-repo-check --sandbox danger-full-access
                 --output-last-message "$out/reply.md")
-          [[ -n "$MODEL" ]] && args+=(--model "$MODEL")
+          [[ -n "$MODEL" ]] && args+=("--model=$MODEL")
           [[ -n "$EFFORT" ]] && args+=(-c "model_reasoning_effort=\"$EFFORT\"")
           started=$(date -u +%s)
-          code=$(CODEX_HOME="$home" python3 -I - "$out" "$TOOLS/codex/bin/codex" "${args[@]}" "$PROMPT" <<'PYTHON'
+          code=$(CODEX_HOME="$home" python3 -I - "$out" "$TOOLS/codex/bin/codex" "${args[@]}" -- - <<'PYTHON'
+          import os
+          import signal
           import subprocess
           import sys
+          import time
           from pathlib import Path
 
           out = Path(sys.argv[1])
+          prompt = os.environb.pop(b"PROMPT")
+          remaining = int(os.environ["CODEX_DEADLINE"]) - time.time()
+          status = 124
           with (out / "transcript.txt").open("wb") as stdout, (out / "stderr.txt").open("wb") as stderr:
-              result = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
-          status = result.returncode
+              if remaining > 0:
+                  with subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
+                                        start_new_session=True) as child:
+                      try:
+                          child.communicate(input=prompt, timeout=remaining)
+                          status = child.returncode
+                      except subprocess.TimeoutExpired:
+                          try:
+                              os.killpg(child.pid, signal.SIGKILL)
+                          except ProcessLookupError:
+                              pass
+                          child.wait()
+                          stderr.write(b"Codex exceeded its task budget.\n")
+              else:
+                  stderr.write(b"Setup consumed the task budget before Codex could start.\n")
           print(status if status >= 0 else 128 - status)
           PYTHON
           )
           finished=$(date -u +%s)
-          git add -A > /dev/null 2>&1
-          git diff --cached --binary "$base" > "$out/changes.patch"
-          changed=$(git diff --cached --name-only "$base" | wc -l)
+          printf 'exit=%s\n' "$code" >> "$GITHUB_OUTPUT"
+          changed=null
+          if git add -A 2>> "$out/stderr.txt" &&
+             git diff --cached --binary "$base" > "$RUNNER_TEMP/changes.tmp" 2>> "$out/stderr.txt" &&
+             count=$(git diff --cached --name-only "$base" | wc -l) &&
+             mv "$RUNNER_TEMP/changes.tmp" "$out/changes.patch"; then
+            changed=$count
+          fi
           jq -n --arg job_id "$JOB_ID" --arg repo "$TARGET_REPO" --arg base "$base" \
             --arg run_id "$GITHUB_RUN_ID" --argjson exit "$code" --argjson changed "$changed" \
             --argjson seconds "$((finished - started))" \
             '{job_id: $job_id, repo: $repo, base_sha: $base, run_id: $run_id,
               codex_exit: $exit, changed_files: $changed, seconds: $seconds}' > "$out/result.json"
-          printf 'exit=%s\n' "$code" >> "$GITHUB_OUTPUT"
+          if [[ "$changed" == null ]]; then
+            echo "::error::Failed to capture the patch. Codex exited with code $code."
+            exit 1
+          fi
           echo "Codex exit code: $code. Changed files: $changed. Seconds: $((finished - started))."
           if (( code == 0 )); then
             echo "Codex reply:"
             cat "$out/reply.md" 2> /dev/null || echo "(none)"
           fi
+
+      - name: Leave the network
+        if: always()
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          sudo systemctl stop offload-switcher.service || true
+          sudo rm -rf /run/offload-switcher
+          if [[ -x /usr/local/bin/netbird ]]; then
+            sudo /usr/local/bin/netbird down > /dev/null 2>&1 || true
+          fi
+          rm -rf "$RUNNER_TEMP/codex-home"
 
       - name: Upload the result
         if: always()
@@ -270,15 +330,6 @@ jobs:
           path: ${{ runner.temp }}/result
           if-no-files-found: warn
           retention-days: 7
-
-      - name: Leave the network
-        if: always()
-        shell: bash
-        run: |
-          pkill -f "$TOOLS/switcher" > /dev/null 2>&1 || true
-          sudo "$TOOLS/netbird" down > /dev/null 2>&1 || true
-          rm -rf "$HOME/.switcher" "$RUNNER_TEMP/codex-home"
-          echo "Left the network and removed the pairing from this machine."
 
       - name: Report Codex's exit
         if: steps.codex.outputs.exit != '0'
