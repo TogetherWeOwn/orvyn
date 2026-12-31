@@ -151,6 +151,11 @@ struct Event<'a> {
     feed_preview_degradation: Option<FeedPreviewDegradation>,
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn logs_as_error(error_class: Option<&str>, batch: Option<&ArticleBatchOutcome>) -> bool {
+    error_class.is_some() && batch.is_none_or(|outcome| outcome.provider_errors != 0)
+}
+
 pub fn error_class(status: u16) -> Option<&'static str> {
     Some(match status {
         0..=399 => return None,
@@ -174,6 +179,31 @@ pub use workers::*;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn article_batch_reports_only_provider_errors_at_error_level() {
+        for (missing, rejected_yenc, provider_errors, expected) in [
+            (1, 0, 0, false),
+            (0, 1, 0, false),
+            (1, 1, 0, false),
+            (0, 0, 1, true),
+            (1, 1, 1, true),
+        ] {
+            let outcome = ArticleBatchOutcome {
+                missing,
+                rejected_yenc,
+                provider_errors,
+            };
+            assert_eq!(
+                logs_as_error(Some("article_batch_outcome"), Some(&outcome)),
+                expected,
+                "missing={missing}, rejected_yenc={rejected_yenc}, provider_errors={provider_errors}"
+            );
+        }
+        assert!(logs_as_error(error_class(429), None));
+        assert!(logs_as_error(error_class(500), None));
+        assert!(!logs_as_error(error_class(200), None));
+    }
 
     #[test]
     fn accepts_ray_ids_and_bounded_internal_references() {
