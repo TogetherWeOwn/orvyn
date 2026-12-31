@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { delimiter, join } = require("node:path");
 const test = require("node:test");
@@ -63,18 +63,31 @@ if (args[0] === "deployments") {
 function deploy(t, state, runId = 1) {
   const directory = mkdtempSync(join(tmpdir(), "deploy-workers-"));
   t.after(() => rmSync(directory, { recursive: true }));
-  writeFileSync(join(directory, "npm"), stub);
-  chmodSync(join(directory, "npm"), 0o755);
+  writeFileSync(join(directory, "npm"), stub, { mode: 0o755 });
   writeFileSync(join(directory, "state.json"), JSON.stringify(state));
   const output = join(directory, "github-output");
   const atFirstWrite = join(directory, "output-at-first-write");
-  writeFileSync(output, "");
+  writeFileSync(output, state.priorOutput ?? "");
   writeFileSync(atFirstWrite, "");
+  const env = {};
+  if (state.interrupt === "SIGTERM" || state.interrupt === "refusal") {
+    // Stop immediately before Bash runs the migration, without racing npm.
+    env.BASH_ENV = join(directory, "interrupt.sh");
+    writeFileSync(env.BASH_ENV, `
+      trap '
+        if [[ $BASH_COMMAND == *"d1 migrations apply"* ]]; then
+          trap - DEBUG
+          cat "$GITHUB_OUTPUT" > "$STUB/at-interrupt"
+          ${state.interrupt === "SIGTERM" ? 'kill -TERM "$DEPLOY_PID"' : "exit 42"}
+        fi
+      ' DEBUG
+    `);
+  }
   // The bookmark runs in a pipeline, so its parent need not be the deploy shell.
   const command = ["-c", 'export DEPLOY_PID=$$; exec bash "$@"', "bash", join(__dirname, "deploy-workers.sh"), "production", sha];
   const { status, signal, stderr } = spawnSync("bash", command, {
     cwd: root, encoding: "utf8", env: {
-      GITHUB_OUTPUT: output, PATH: `${directory}${delimiter}${process.env.PATH}`, HOME: directory, STUB: directory, TMPDIR: directory,
+      ...env, GITHUB_OUTPUT: output, PATH: `${directory}${delimiter}${process.env.PATH}`, HOME: directory, STUB: directory, TMPDIR: directory,
       CLOUDFLARE_ACCOUNT_ID: "synthetic", CLOUDFLARE_API_TOKEN: "synthetic",
       R2_S3_ACCESS_KEY_ID: "synthetic", R2_S3_SECRET_ACCESS_KEY: "synthetic",
       WEB_ANALYTICS_SITE_TOKEN: "0".repeat(32), GITHUB_REPOSITORY: "example/orvyn", GITHUB_RUN_ID: String(runId),
@@ -170,6 +183,22 @@ test("a failed bookmark leaves the live commit's deployment status alone", async
   assert.deepEqual(client.writes, []);
   assert.equal(await client.live(), sha);
 });
+
+for (const interrupt of ["SIGTERM", "refusal"]) {
+  test(`${interrupt} after the marker but before migration preserves the live commit`, async (t) => {
+    const priorOutput = "other=keep\n";
+    const result = deploy(t, { ...running(known), priorOutput, interrupt });
+    if (interrupt === "SIGTERM") assert.equal(result.signal, "SIGTERM", result.stderr);
+    else assert.equal(result.status, 42, result.stderr);
+    assert.equal(result.outputAtInterrupt, priorOutput + "started=true\n");
+    assert.deepEqual(result.changes, []);
+    const client = production();
+    await client.finish(result);
+    assert.deepEqual(client.writes, []);
+    assert.equal(await client.live(), sha);
+    assert.equal(result.output, priorOutput);
+  });
+}
 
 test("a deployment can report failure once it attempts its first remote change", async (t) => {
   const result = deploy(t, { ...running(known), migrationError: true });

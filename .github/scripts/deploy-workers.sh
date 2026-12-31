@@ -34,7 +34,15 @@ configs=("$egress" "$articles" workers/par2-repair/wrangler.toml "$control")
 run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-local}"
 secrets=$(umask 077 && mktemp)
 status_error=
-trap 'rm -f -- "$secrets" "${status_error:-}"' EXIT
+pending_marker=
+cleanup() {
+  if [[ -s $pending_marker ]]; then
+    truncate -s "$(<"$pending_marker")" -- "$GITHUB_OUTPUT" ||
+      echo "::error::Could not retract the deployment marker" >&2
+  fi
+  rm -f -- "$secrets" "$status_error" "$pending_marker"
+}
+trap cleanup EXIT
 status_error=$(mktemp)
 R2_S3_ACCESS_KEY_ID="$compose_s3_access_key_id" R2_S3_SECRET_ACCESS_KEY="$compose_s3_secret_access_key" \
   WEB_ANALYTICS_SITE_TOKEN="$rum_site_token" \
@@ -72,9 +80,16 @@ done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" "${env_args[@]}" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$summary"
 
-# From here on a failed or interrupted command may have changed production.
-printf 'started=true\n' >> "${GITHUB_OUTPUT:-/dev/null}"
-"${wrangler[@]}" d1 migrations apply DB --config "$control" "${env_args[@]}" --remote
+# Save the previous output length so an early exit can retract just our marker.
+pending_marker=$(mktemp)
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+  : >> "$GITHUB_OUTPUT"
+  wc -c < "$GITHUB_OUTPUT" > "$pending_marker"
+  printf 'started=true\n' >> "$GITHUB_OUTPUT"
+fi
+# Bash clears the saved length at launch, then closes fd 3 before exec. A failure
+# or signal from here on counts as an attempt, even in the gap before exec.
+"${wrangler[@]}" d1 migrations apply DB --config "$control" "${env_args[@]}" --remote 3>"$pending_marker" 3>&-
 printf -- '- D1 migrations applied or already current\n' >> "$summary"
 
 for config in "${configs[@]}"; do
