@@ -257,14 +257,21 @@ class Run:
         control = self.queue_control()
         return bool(control["paused"]) and control["pause_until"] is None
 
-    def foreign_dispatch(self):
-        if "window_start_ms" not in self.state:
+    def foreign_dispatch(self, *, final=False):
+        # A recorded list (including an empty one) ends the check before clearing
+        # the database tag can let unrelated Force jobs start.
+        if "window_foreign" in self.state:
+            return self.state["window_foreign"]
+        if "window_start_ms" not in self.state or self.state.get("dispatch_tag") is False:
             return []
         ours = list(self.jobs.values()) or [""]
         rows = self.cloud.sql(self.database, f"""
             SELECT id FROM jobs WHERE started_at_ms >= ? AND id NOT IN ({','.join('?' * len(ours))})
             LIMIT 5""", self.state["window_start_ms"], *ours)
-        return [row["id"] for row in rows]
+        foreign = [row["id"] for row in rows]
+        if foreign or final:
+            self.journal(window_foreign=foreign)
+        return foreign
 
     def guard(self, step):
         foreign = self.foreign_dispatch()
@@ -611,14 +618,15 @@ class Run:
                     self.delete_history(job, row, root)
             attempt(f"job {job}", settle_job)
 
-        if "window_start_ms" in self.state and self.state.get("dispatch_tag") is not False:
-            def window():
-                if foreign := self.foreign_dispatch():
-                    raise RuntimeError(f"jobs started while the fixture provider was configured: {foreign}")
-            attempt("proof window", window)
+        def window():
+            if foreign := self.foreign_dispatch(final=not self.settings_unproven()):
+                errors.append(redact(f"proof window: jobs started while the fixture provider was configured: {foreign}"))
+        checked = attempt("proof window", window)
         if self.state.get("dispatch_tag"):
             if self.settings_unproven():
                 errors.append("dispatch window left open because settings were not restored; run recover")
+            elif not checked:
+                errors.append("dispatch window left open because the check was not recorded; run recover")
             else:
                 attempt("dispatch window cleanup failed; run recover", self.close_window)
         if self.state.get("paused_by_run"):

@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import signal
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from test_prodproof import FakeLease, FakeWorld
 
 class WindowTest(unittest.TestCase):
     OUTSIDE = "job-" + "f" * 22
+    IN_WINDOW = "job-" + "b" * 22
 
     def setUp(self):
         self.addCleanup(os.umask, os.umask(0o077))
@@ -46,10 +48,85 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(self.world.paused, 1)
         self.assertEqual(self.world.started, {})
 
+    def assert_clean_recoveries(self, paused=0):
+        for _ in range(2):
+            receipt = self.new_run().recover()
+            self.assertTrue(receipt["ok"], receipt.get("failure"))
+            self.assert_window_closed(paused)
+
     def test_an_unrelated_force_job_waits_and_then_runs_with_the_production_settings(self):
         receipt = self.new_run(["zip"]).execute()
         self.assertTrue(receipt["ok"], receipt.get("failure"))
         self.assert_window_closed()
+
+    def test_foreign_job_survives_interruption_after_tag_journal_before_receipt(self):
+        run = self.new_run()
+        run.preflight()
+        run.hold_queue()
+        run.configure(FakeLease(None, None, None).open({}, 1))
+        self.world.foreign.append(self.IN_WINDOW)
+        with patch.object(run, "release_pause", side_effect=proof.Interrupted), self.assertRaises(proof.Interrupted):
+            run.restore(None)
+        self.assertFalse(proof.read_recovery_journal(run.directory)["dispatch_tag"])
+        self.assertIsNone(self.world.tag)
+        self.assertFalse((run.directory / "receipt.json").exists())
+        self.world.foreign.clear()
+        for _ in range(2):
+            receipt = self.new_run().recover()
+            self.assertFalse(receipt["ok"])
+            self.assertIn(self.IN_WINDOW, receipt["failure"]["reason"])
+            self.assertNotIn(self.OUTSIDE, receipt["failure"]["reason"])
+            self.assert_window_closed()
+        self.assertEqual(self.world.calls.count(("release-proof-pause", None)), 1)
+
+    def test_force_after_database_clear_before_tag_journal_is_outside_the_window(self):
+        run = self.new_run(["zip"])
+        sql = self.world.sql
+
+        def interrupt_after_clear(database, query, *params):
+            rows = sql(database, query, *params)
+            if "SET dispatch_tag = NULL" in query:
+                self.world.dispatch()
+                raise proof.Interrupted
+            return rows
+
+        with patch.object(self.world, "sql", interrupt_after_clear), self.assertRaises(proof.Interrupted):
+            run.execute()
+        self.assertTrue(proof.read_recovery_journal(run.directory)["dispatch_tag"])
+        self.assertFalse((run.directory / "receipt.json").exists())
+        self.assert_window_closed(paused=1)
+        self.assertEqual(self.world.pause_owner, run.tag)
+        self.assert_clean_recoveries()
+        self.assertEqual(self.world.calls.count(("release-proof-pause", None)), 1)
+
+    def test_cancellation_does_not_make_later_force_work_a_proof_failure(self):
+        self.world.on_readback = lambda: signal.raise_signal(signal.SIGTERM)
+        receipt = self.new_run(["zip"]).execute()
+        self.assertIn("SIGTERM", receipt["failure"]["reason"])
+        self.assertEqual(receipt["cleanup_errors"], [])
+        self.assert_window_closed()
+        self.world.mode("pause", "POST")
+        self.assert_clean_recoveries(paused=1)
+        self.assertEqual(self.world.calls.count(("release-proof-pause", None)), 1)
+
+    def test_failed_window_journal_holds_the_tag_until_recovery(self):
+        run = self.new_run(["zip"])
+        journal = run.journal
+
+        def fail_check_write(**changes):
+            if "window_foreign" in changes:
+                raise OSError("disk full")
+            journal(**changes)
+
+        with patch.object(run, "journal", fail_check_write):
+            receipt = run.execute()
+        self.assert_window_open(receipt)
+        self.assertIn("disk full", receipt["failure"]["reason"])
+        self.assertEqual(self.world.pause_owner, run.tag)
+        self.arrange_pause_before_release()
+        self.assert_clean_recoveries(paused=1)
+        self.assertEqual(self.world.calls.count(("attempt-proof-pause-release", None)), 1)
+        self.assertNotIn(("release-proof-pause", None), self.world.calls)
 
     def test_a_held_force_job_is_woken_when_the_operator_had_paused_the_queue(self):
         self.world.paused = 1
@@ -256,8 +333,7 @@ class WindowTest(unittest.TestCase):
                                      0 if initially_paused else 1)
                 self.assertNotIn(("release-proof-pause", None), self.world.calls)
 
-
-    def test_operator_pause_between_readback_and_release_is_preserved(self):
+    def arrange_pause_before_release(self):
         sql = self.world.sql
 
         def pause_before_release(database, query, *params):
@@ -268,6 +344,9 @@ class WindowTest(unittest.TestCase):
             return sql(database, query, *params)
 
         self.world.sql = pause_before_release
+
+    def test_operator_pause_between_readback_and_release_is_preserved(self):
+        self.arrange_pause_before_release()
         receipt = self.new_run(["zip"]).execute()
         self.assertTrue(receipt["ok"], receipt.get("failure"))
         self.assert_window_closed(paused=1)
