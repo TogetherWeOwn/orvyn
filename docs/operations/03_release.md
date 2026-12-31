@@ -200,7 +200,7 @@ Use the same target throughout. The commands default to production. For staging,
      ```
    - Otherwise nobody has tested that old build with the live Control and D1. Make a branch from `main`, without any revert that took it below the floor, whose lane objects name a refused login in `failure` again and leave `refused: None,`. Have it reviewed and checked, and merge it, because the next normal deploy stops when Articles runs a commit that is not on `main`. Then deploy that commit of `main`.
 
-   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses. If you cannot prove a serving version's commit, stop before migrating. Keep the printed D1 bookmark in the operator's recovery record.
+   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses. If you cannot prove a serving version's commit, stop before migrating. Keep the printed D1 bookmark in the operator's recovery record. Confirm the production UUID in this example matches the reviewed Control config. For staging, set `env` to `staging` and `staging_database` to the UUID from that environment's provisioning record. Stop if the record is unavailable. Use an independent record for this comparison.
 
    The live deployment can be split here. Wrangler then asks whether to deploy the new version globally, and you answer `y`. It can end with success after you decline a prompt, so the commands also stop unless every migration is applied and Articles runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too.
 
@@ -209,6 +209,10 @@ Use the same target throughout. The commands default to production. For staging,
      set -o pipefail
      commit='<commit>'
      env=''
+     staging_database=''
+     production_database='9f8bcee6-65c1-462f-91d6-0ceed0bc4cc5'
+     expected=$production_database
+     if [ "$env" = staging ]; then expected=$staging_database; fi
      known=(--known '<version-id>=<verified-commit>')
      suffix=${env:+-$env}
      control=workers/control/wrangler.toml
@@ -222,8 +226,11 @@ Use the same target throughout. The commands default to production. For staging,
        bash .github/scripts/build-workers.sh &&
        changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
        export WRANGLER_BUILD_PREBUILT=1 &&
+       [[ "$expected" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
+       { [ -z "$env" ] || [ "$expected" != "$production_database" ]; } &&
        database=$(wrangler d1 info DB -c "$control" ${env:+"--env=$env"} --json |
-         jq -er --arg name "nzb-control$suffix" 'select(.name == $name) | .uuid | select(type == "string" and length > 0)') &&
+         jq -ser --arg name "nzb-control$suffix" --arg expected "$expected" '
+           select(length == 1) | .[0] | select(.name == $name and .uuid == $expected) | .uuid') &&
        scripts/shared-check live-base --worker "nzb-egress$suffix" --worker "nzb-articles$suffix" \
          --worker "nzb-par2$suffix" --worker "nzb-control$suffix" "${known[@]}" \
          --d1 "workers/control/migrations/=$database" -- node .github/scripts/check-migrations.cjs '{base}' &&

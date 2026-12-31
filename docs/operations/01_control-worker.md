@@ -40,13 +40,25 @@ The default Wrangler targets are the production services, and a maintainer deplo
 
 To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Take a commit of `main`, because the next normal deploy [stops](./03_release.md#when-the-check-stops-a-deploy) when a Worker serves any other one. Then use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commands check the live Articles version again, except when there is none and `first` is `yes`.
 
-Set three values at the top of the commands:
+Set the following values before running the commands.
 
 - `commit` is the full SHA of the reviewed commit.
 - `env` stays empty for production. For a staging copy, set it to `staging` and use the staging names.
+- Check the production UUID below against `DB` in the reviewed `workers/control/wrangler.toml`. For staging, set `staging_database` to the UUID in the staging provisioning record. Stop if that record is missing or disagrees with the target. Never copy the UUID from the command you are checking.
 - `first` stays `no`. Set it to `yes` only when you know that the account does not have all of these Workers yet.
 
-Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles as [03 · Release](./03_release.md#lease-reports) says. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
+Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else deploys, rolls back or edits a variable or secret until they finish.
+
+If traffic is split, use the affected Worker's config and the row for its running environment. Keep separate production and staging recovery records. For each serving version and any rollback target, record the Worker, version ID and full commit SHA from that environment's verified deployment or rollback evidence. Stop if any mapping is missing. For Articles, [check all live versions and the target](./03_release.md#lease-reports) first.
+
+Get operator approval for the environment, Worker and exact version. Choose **one** action. Move traffic to a serving version, or follow [Rolling back](#rolling-back) to restore a named, schema-compatible previous version from that environment's deploy summary.
+
+| Running environment | Move traffic | Roll back | Check before and after |
+| --- | --- | --- | --- |
+| Production (default) | `wrangler versions deploy <prod-live>@100% -c <config>` | `wrangler rollback <prod-previous> -c <config>` | `wrangler deployments status -c <config>` |
+| Staging | `wrangler versions deploy <staging-live>@100% -c <config> --env=staging` | `wrangler rollback <staging-previous> -c <config> --env=staging` | `wrangler deployments status -c <config> --env=staging` |
+
+Keep `--env=staging` on every staging command, including checks in linked procedures. Record both status results and [verify the approved version alone serves 100%](./03_release.md#recovering) regardless of exit status. Verify authenticated health, then restart the checks for the same environment.
 
 Before migrations, the commands check pending changes against every serving commit and the target D1 schema. An initial deploy with no serving Workers has no live commits to compare. Keep the D1 bookmark printed before the migration in the operator's recovery record.
 
@@ -57,6 +69,10 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
   set -o pipefail
   commit='<commit>'
   env=''
+  staging_database=''
+  production_database='9f8bcee6-65c1-462f-91d6-0ceed0bc4cc5'
+  expected=$production_database
+  if [ "$env" = staging ]; then expected=$staging_database; fi
   first=no
   egress=workers/egress/wrangler.toml
   articles=workers/control/wrangler.articles.toml
@@ -116,8 +132,11 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
     ready &&
     export WRANGLER_BUILD_PREBUILT=1 &&
+    [[ "$expected" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
+    { [ -z "$env" ] || [ "$expected" != "$production_database" ]; } &&
     database=$(wrangler d1 info DB -c "$control" ${env:+"--env=$env"} --json |
-      jq -er --arg name "nzb-control$suffix" 'select(.name == $name) | .uuid | select(type == "string" and length > 0)') &&
+      jq -ser --arg name "nzb-control$suffix" --arg expected "$expected" '
+        select(length == 1) | .[0] | select(.name == $name and .uuid == $expected) | .uuid') &&
     { [ "${#live_workers[@]}" -eq 0 ] || scripts/shared-check live-base "${live_workers[@]}" \
       --d1 "workers/control/migrations/=$database" -- node .github/scripts/check-migrations.cjs '{base}'; } &&
     bookmark=$(wrangler d1 time-travel info DB -c "$control" ${env:+"--env=$env"} --json |
