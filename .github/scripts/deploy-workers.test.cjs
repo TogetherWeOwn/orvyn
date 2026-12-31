@@ -137,6 +137,24 @@ test("a compatible Articles version lets this release and the next one deploy", 
   assert.equal(next.status, 0, next.stderr);
 });
 
+function stepOutputs(output) {
+  const outputs = Object.create(null);
+  const lines = output.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i]) continue;
+    const [, name, separator, value] = /^(.+?)(=|<<)(.*)$/su.exec(lines[i]);
+    if (separator === "=") {
+      outputs[name] = value;
+    } else {
+      const end = lines.indexOf(value, i + 1);
+      assert.notEqual(end, -1, "Missing output delimiter " + value);
+      outputs[name] = lines.slice(i + 1, end).join("\n");
+      i = end;
+    }
+  }
+  return outputs;
+}
+
 // Exercise the workflow's publisher and the nightly release's reader against the same newest-first history.
 function production() {
   const workflow = readFileSync(join(__dirname, "../workflows/deploy-production.yml"), "utf8");
@@ -162,7 +180,7 @@ function production() {
     live: () => resolveLiveCommit({ github, context, core: { info() {} } }),
     async finish({ output, status, signal, runId }) {
       const outcome = signal ? "cancelled" : status === 0 ? "success" : "failure";
-      const outputs = output ? Object.fromEntries(output.trim().split("\n").map((line) => line.split("="))) : {};
+      const outputs = stepOutputs(output);
       // Both the old outcome check and the marker check are valid JS expressions.
       if (!runInNewContext(condition, { always: () => true, steps: { deploy: { outputs, outcome } } })) return;
       await runInNewContext(`(async () => {\n${script}\n})()`, {
@@ -170,6 +188,22 @@ function production() {
       });
     },
   };
+}
+
+const notes = "notes<<END\nstarted=true\nEND\n";
+for (const [name, output, started] of [
+  ["marker inside notes only", notes, false],
+  ["explicit marker after notes", notes + "started=true\n", true],
+  ["several CRLF values", "a=✓=1\r\nb<<STOP\r\n雪\r\nstarted=true\r\nSTOP\r\nc=x=y\r\n", false],
+  ["extra equals in the marker value", "started=true=more\n", false],
+  ["CRLF marker before another value", "started=true\r\nother=✓\r\n", true],
+]) {
+  test("deployment step outputs: " + name, async () => {
+    const client = production();
+    await client.finish({ output, status: 1, runId: 1 });
+    assert.deepEqual(client.writes.map((post) => post.state), started ? ["failure"] : []);
+    assert.equal(await client.live(), started ? "older" : sha);
+  });
 }
 
 test("a failed bookmark leaves the live commit's deployment status alone", async (t) => {
