@@ -200,9 +200,9 @@ Use the same target throughout. The commands default to production. For staging,
      ```
    - Otherwise nobody has tested that old build with the live Control and D1. Make a branch from `main`, without any revert that took it below the floor, whose lane objects name a refused login in `failure` again and leave `refused: None,`. Have it reviewed and checked, and merge it, because the next normal deploy stops when Articles runs a commit that is not on `main`. Then deploy that commit of `main`.
 
-   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses. If you cannot prove a serving version's commit, stop before migrating. Keep the printed D1 bookmark in the operator's recovery record. Confirm the production UUID in this example matches the reviewed Control config. For staging, set `env` to `staging` and `staging_database` to the UUID from that environment's provisioning record. Stop if the record is unavailable. Use an independent record for this comparison.
+   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses. If you cannot prove a serving version's commit, stop before migrating. Append the printed D1 bookmark and attempt ID to the operator's recovery record; never overwrite earlier records from an interrupted run. Confirm the production UUID in this example matches the reviewed Control config. For staging, set `env` to `staging` and `staging_database` to the UUID from that environment's provisioning record. Stop if the record is unavailable. Use an independent record for this comparison.
 
-   The live deployment can be split here. Wrangler then asks whether to deploy the new version globally, and you answer `y`. It can end with success after you decline a prompt, so the commands also stop unless every migration is applied and Articles runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too.
+   The live deployment can be split here. Wrangler then asks whether to deploy the new version globally, and you answer `y`. It can end with success after you decline a prompt, so the commands also stop unless every migration is applied and Articles runs the version from this run at 100% with this invocation's unique attempt ID. At the migration prompt, Ctrl-C stops them too. To resume after a partial stop, keep the earlier bookmark and attempt record intact, inspect `wrangler deployments status` (with `--env=staging` in staging), and start a fresh invocation so a new unique attempt ID verifies the retry.
 
    ```sh
    (
@@ -217,8 +217,10 @@ Use the same target throughout. The commands default to production. For staging,
      suffix=${env:+-$env}
      control=workers/control/wrangler.toml
      articles=workers/control/wrangler.articles.toml
-     message="lease-reports=1 by hand $(date +%s)"
      { [ -z "$env" ] || [ "$env" = staging ]; } &&
+       attempt=$(node -e 'console.log(require("node:crypto").randomUUID())') &&
+       [[ "$attempt" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
+       message="lease-reports=1 by hand $attempt" &&
        test "$(git rev-parse HEAD)" = "${commit:?}" &&
        changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
        grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
@@ -235,8 +237,9 @@ Use the same target throughout. The commands default to production. For staging,
          --worker "nzb-par2$suffix" --worker "nzb-control$suffix" "${known[@]}" \
          --d1 "workers/control/migrations/=$database" -- node .github/scripts/check-migrations.cjs '{base}' &&
        bookmark=$(wrangler d1 time-travel info DB -c "$control" ${env:+"--env=$env"} --json |
-         jq -er '.bookmark | select(type == "string" and length > 0)') &&
-       printf 'D1 bookmark for %s before migrations: %s\n' "$database" "$bookmark" &&
+         jq -ser 'select(length == 1) | .[0].bookmark | select(type == "string" and test("^[^[:space:][:cntrl:]]+$"))') &&
+       test -n "$bookmark" &&
+       printf 'D1 bookmark for %s before migrations (attempt %s): %s\n' "$database" "$attempt" "$bookmark" &&
        wrangler d1 migrations apply DB --remote -c "$control" ${env:+"--env=$env"} &&
        wrangler d1 migrations list DB --remote -c "$control" ${env:+"--env=$env"} | grep 'No migrations to apply' &&
        wrangler deploy --keep-vars -c "$articles" ${env:+"--env=$env"} --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
@@ -250,7 +253,7 @@ Use the same target throughout. The commands default to production. For staging,
    ```
 
    Until there is a bridge, leave Articles as it is. No older version and no newer one is a safe substitute.
-3. Whatever Wrangler's exit status was, `wrangler deployments status -c workers/control/wrangler.articles.toml` must show the version you meant to deploy, alone at 100%, and that version must pass the check. In production, continue with `deploy-production.yml` only for a `main` that passes. In staging, continue with the [hand deploy in staging](./01_control-worker.md#deploys). Otherwise stop here.
+3. Whatever Wrangler's exit status was, `wrangler deployments status -c workers/control/wrangler.articles.toml` (add `--env=staging` in staging) must show the version you meant to deploy, alone at 100%, and that version must pass the check. In production, continue with `deploy-production.yml` only for a `main` that passes. In staging, continue with the [hand deploy in staging](./01_control-worker.md#deploys). Otherwise stop here.
 
 This does not undo what unmarked objects do until they restart, as [above](#lease-reports): they can still hold back an account that did not fail, or start no cooldown.
 

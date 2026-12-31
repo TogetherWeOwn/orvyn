@@ -60,9 +60,9 @@ Get operator approval for the environment, Worker and exact version. Choose **on
 
 Keep `--env=staging` on every staging command, including checks in linked procedures. Record both status results and [verify the approved version alone serves 100%](./03_release.md#recovering) regardless of exit status. Verify authenticated health, then restart the checks for the same environment.
 
-Before migrations, the commands check pending changes against every serving commit and the target D1 schema. An initial deploy with no serving Workers has no live commits to compare. Keep the D1 bookmark printed before the migration in the operator's recovery record.
+Before migrations, the commands check pending changes against every serving commit and the target D1 schema. An initial deploy with no serving Workers has no live commits to compare. Append the D1 bookmark and attempt ID printed before migrations to the operator's recovery record; never overwrite earlier records from an interrupted run.
 
-Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit.
+Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100% with this invocation's unique attempt ID. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit. To resume after a partial stop, check `wrangler deployments status` for each Worker (with `--env=staging` in staging), restore any split Worker to a single 100% version using the table above, keep the earlier bookmark and attempt record intact, and start a fresh invocation so a new unique attempt ID verifies the retry.
 
 ```sh
 (
@@ -81,7 +81,6 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
   configs=("$egress" "$articles" "$par2" "$control")
   names=(nzb-egress nzb-articles nzb-par2 nzb-control)
   suffix=${env:+-$env}
-  run="by hand $(date +%s)"
   live() {
     wrangler deployments status -c "$1" ${env:+"--env=$env"} --json |
       jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id'
@@ -124,6 +123,9 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
           '.annotations | .["workers/tag"] == $tag and .["workers/message"] == $message'
   }
   { [ -z "$env" ] || [ "$env" = staging ]; } &&
+  attempt=$(node -e 'console.log(require("node:crypto").randomUUID())') &&
+  [[ "$attempt" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
+  run="by hand $attempt" &&
   test "$(git rev-parse HEAD)" = "${commit:?}" &&
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
     grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
@@ -140,8 +142,9 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
     { [ "${#live_workers[@]}" -eq 0 ] || scripts/shared-check live-base "${live_workers[@]}" \
       --d1 "workers/control/migrations/=$database" -- node .github/scripts/check-migrations.cjs '{base}'; } &&
     bookmark=$(wrangler d1 time-travel info DB -c "$control" ${env:+"--env=$env"} --json |
-      jq -er '.bookmark | select(type == "string" and length > 0)') &&
-    printf 'D1 bookmark for %s before migrations: %s\n' "$database" "$bookmark" &&
+      jq -ser 'select(length == 1) | .[0].bookmark | select(type == "string" and test("^[^[:space:][:cntrl:]]+$"))') &&
+    test -n "$bookmark" &&
+    printf 'D1 bookmark for %s before migrations (attempt %s): %s\n' "$database" "$attempt" "$bookmark" &&
     wrangler d1 migrations apply DB --remote -c "$control" ${env:+"--env=$env"} &&
     wrangler d1 migrations list DB --remote -c "$control" ${env:+"--env=$env"} | grep 'No migrations to apply' &&
     put "$egress" "$run" &&
