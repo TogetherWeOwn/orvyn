@@ -4,6 +4,8 @@ const { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require(
 const { tmpdir } = require("node:os");
 const { delimiter, join } = require("node:path");
 const test = require("node:test");
+const { runInNewContext } = require("node:vm");
+const { resolveLiveCommit } = require("./check-nightly-release.cjs");
 
 const root = join(__dirname, "../..");
 const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
@@ -17,6 +19,12 @@ const args = process.argv.slice(process.argv.indexOf("wrangler") + 1);
 const option = (name) => args[args.indexOf(name) + 1];
 const state = JSON.parse(readFileSync(STUB + "/state.json", "utf8"));
 appendFileSync(STUB + "/calls", JSON.stringify(args) + "\\n");
+function interrupt(phase) {
+  if (state.interrupt !== phase) return;
+  writeFileSync(STUB + "/at-interrupt", readFileSync(process.env.GITHUB_OUTPUT));
+  process.kill(Number(process.env.DEPLOY_PID), "SIGTERM");
+  process.exit(1);
+}
 const live = state.live[option("--config")];
 if (args[0] === "deployments") {
   if (live === undefined) {
@@ -31,12 +39,19 @@ if (args[0] === "deployments") {
 } else if (args[0] === "versions") {
   console.log(JSON.stringify({ id: args[2], annotations: state.versions[args[2]] }));
 } else if (args[0] === "d1" && args[1] === "time-travel") {
-  if (state.bookmarkError) process.exit(1);
+  interrupt("bookmark");
+  if (state.bookmarkError) {
+    console.error("D1 bookmark unavailable");
+    process.exit(1);
+  }
   console.log('{"bookmark":"bookmark"}');
 } else if (args[0] === "d1" && args[1] === "migrations") {
   appendFileSync(STUB + "/output-at-first-write", readFileSync(process.env.GITHUB_OUTPUT));
+  interrupt("migration");
   if (state.migrationError) process.exit(1);
 } else if (args[0] === "deploy" && !args.includes("--dry-run")) {
+  interrupt(option("--config"));
+  if (state.uploadError === option("--config")) process.exit(1);
   const version = "new-" + option("--config");
   state.live[option("--config")] = [{ version_id: version, percentage: 100 }];
   state.versions[version] = { "workers/tag": option("--tag"), "workers/message": option("--message") };
@@ -45,7 +60,7 @@ if (args[0] === "deployments") {
 `;
 
 /// Runs the deploy script against Workers in this state, and returns how it ended.
-function deploy(t, state) {
+function deploy(t, state, runId = 1) {
   const directory = mkdtempSync(join(tmpdir(), "deploy-workers-"));
   t.after(() => rmSync(directory, { recursive: true }));
   writeFileSync(join(directory, "npm"), stub);
@@ -55,19 +70,22 @@ function deploy(t, state) {
   const atFirstWrite = join(directory, "output-at-first-write");
   writeFileSync(output, "");
   writeFileSync(atFirstWrite, "");
-  const { status, stderr } = spawnSync("bash", [join(__dirname, "deploy-workers.sh"), "production", sha], {
+  // The bookmark runs in a pipeline, so its parent need not be the deploy shell.
+  const command = ["-c", 'export DEPLOY_PID=$$; exec bash "$@"', "bash", join(__dirname, "deploy-workers.sh"), "production", sha];
+  const { status, signal, stderr } = spawnSync("bash", command, {
     cwd: root, encoding: "utf8", env: {
-      GITHUB_OUTPUT: output, PATH: `${directory}${delimiter}${process.env.PATH}`, HOME: directory, STUB: directory,
+      GITHUB_OUTPUT: output, PATH: `${directory}${delimiter}${process.env.PATH}`, HOME: directory, STUB: directory, TMPDIR: directory,
       CLOUDFLARE_ACCOUNT_ID: "synthetic", CLOUDFLARE_API_TOKEN: "synthetic",
       R2_S3_ACCESS_KEY_ID: "synthetic", R2_S3_SECRET_ACCESS_KEY: "synthetic",
-      WEB_ANALYTICS_SITE_TOKEN: "0".repeat(32), GITHUB_REPOSITORY: "example/orvyn", GITHUB_RUN_ID: "1",
+      WEB_ANALYTICS_SITE_TOKEN: "0".repeat(32), GITHUB_REPOSITORY: "example/orvyn", GITHUB_RUN_ID: String(runId),
     },
   });
   const calls = readFileSync(join(directory, "calls"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
   const changes = calls.filter((args) => !args.includes("--dry-run") &&
     (args[0] === "deploy" || args.slice(0, 2).join(" ") === "d1 migrations"));
   return {
-    status, stderr, changes, output: readFileSync(output, "utf8"),
+    runId, status, signal, stderr, changes, output: readFileSync(output, "utf8"),
+    outputAtInterrupt: state.interrupt && readFileSync(join(directory, "at-interrupt"), "utf8"),
     outputAtFirstWrite: readFileSync(atFirstWrite, "utf8"),
     state: JSON.parse(readFileSync(join(directory, "state.json"), "utf8")),
   };
@@ -106,19 +124,124 @@ test("a compatible Articles version lets this release and the next one deploy", 
   assert.equal(next.status, 0, next.stderr);
 });
 
-test("a failed bookmark leaves the live commit's deployment status alone", (t) => {
+// Exercise the workflow's publisher and the nightly release's reader against the same newest-first history.
+function production() {
+  const workflow = readFileSync(join(__dirname, "../workflows/deploy-production.yml"), "utf8");
+  const step = workflow.split(/^      - /m).find((text) => text.includes("createCommitStatus"));
+  const condition = /^        if: (.+)$/m.exec(step)[1];
+  const script = /^          script: \|\n((?: {12}.*\n?)+)/m.exec(step)[1];
+  const context = {
+    repo: { owner: "example", repo: "orvyn" }, sha, serverUrl: "https://example.invalid",
+    payload: { repository: { default_branch: "main" } },
+  };
+  const success = { context: "deploy / production", state: "success" };
+  const writes = [];
+  const repos = {
+    async createCommitStatus(status) { writes.unshift({ ...status }); },
+    async listCommits() { return { data: [{ sha }, { sha: "older" }] }; },
+    async listCommitStatusesForRef({ ref }) {
+      return { data: [...writes.filter((status) => status.sha === ref), success] };
+    },
+  };
+  const github = { rest: { repos } };
+  return {
+    writes,
+    live: () => resolveLiveCommit({ github, context, core: { info() {} } }),
+    async finish({ output, status, signal, runId }) {
+      const outcome = signal ? "cancelled" : status === 0 ? "success" : "failure";
+      const outputs = output ? Object.fromEntries(output.trim().split("\n").map((line) => line.split("="))) : {};
+      // Both the old outcome check and the marker check are valid JS expressions.
+      if (!runInNewContext(condition, { always: () => true, steps: { deploy: { outputs, outcome } } })) return;
+      await runInNewContext(`(async () => {\n${script}\n})()`, {
+        github, context: { ...context, runId }, process: { env: { JOB_STATUS: outcome } },
+      });
+    },
+  };
+}
+
+test("a failed bookmark leaves the live commit's deployment status alone", async (t) => {
   const result = deploy(t, { ...running(known), bookmarkError: true });
   assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /D1 bookmark unavailable/);
   assert.deepEqual(result.changes, []);
   assert.equal(result.output, "");
+  const client = production();
+  await client.finish(result);
+  assert.deepEqual(client.writes, []);
+  assert.equal(await client.live(), sha);
 });
 
-test("a deployment can report failure once it attempts its first remote change", (t) => {
+test("a deployment can report failure once it attempts its first remote change", async (t) => {
   const result = deploy(t, { ...running(known), migrationError: true });
   assert.notEqual(result.status, 0);
   assert.equal(result.changes.length, 1);
   assert.deepEqual(result.changes[0].slice(0, 3), ["d1", "migrations", "apply"]);
   assert.equal(result.outputAtFirstWrite, "started=true\n");
+  assert.equal(result.output, "started=true\n");
+  const client = production();
+  await client.finish(result);
+  assert.deepEqual(client.writes.map((post) => post.state), ["failure"]);
+  assert.equal(await client.live(), "older");
+});
+
+for (const [phase, commands] of [
+  ["bookmark", []],
+  ["migration", ["d1"]],
+  [articles, ["d1", "deploy", "deploy"]],
+]) {
+  test(`SIGTERM during ${phase} publishes an error only if a write was attempted`, async (t) => {
+    const result = deploy(t, { ...running(known), interrupt: phase });
+    assert.equal(result.signal, "SIGTERM", result.stderr);
+    assert.deepEqual(result.changes.map(([command]) => command), commands);
+    const started = phase !== "bookmark";
+    const marker = started ? "started=true\n" : "";
+    assert.equal(result.outputAtInterrupt, marker);
+    assert.equal(result.outputAtFirstWrite, marker);
+    assert.equal(result.output, marker);
+    const client = production();
+    await client.finish(result);
+    assert.deepEqual(client.writes.map((post) => post.state), started ? ["error"] : []);
+    assert.equal(await client.live(), started ? "older" : sha);
+  });
+}
+
+test("replaying a completion preserves the live commit unless the same run posts a conflicting status", async (t) => {
+  const client = production();
+  const completed = deploy(t, running(known));
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.equal(completed.output, "started=true\n");
+  await client.finish(completed);
+  await client.finish(completed);
+  assert.equal(client.writes.length, 2);
+  assert.deepEqual(client.writes[0], client.writes[1]);
+  assert.deepEqual(client.writes[0], {
+    owner: "example", repo: "orvyn", sha, state: "success", context: "deploy / production",
+    description: "Production deploy completed.", target_url: "https://example.invalid/example/orvyn/actions/runs/1",
+  });
+  assert.equal(await client.live(), sha);
+
+  // The reader sees the latest status even when the run URL is unchanged.
+  await client.finish({ ...completed, status: 1 });
+  assert.equal(client.writes.length, 3);
+  assert.equal(client.writes[0].target_url, client.writes[1].target_url);
+  assert.equal(client.writes[0].state, "failure");
+  assert.equal(await client.live(), "older");
+});
+
+test("a new deployment of the same commit reports a genuine Worker upload failure", async (t) => {
+  const client = production();
+  const first = deploy(t, running(known));
+  assert.equal(first.status, 0, first.stderr);
+  await client.finish(first);
+  const failed = deploy(t, { ...first.state, uploadError: articles }, 2);
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(failed.output, "started=true\n");
+  assert.deepEqual(failed.changes.map(([command]) => command), ["d1", "deploy", "deploy"]);
+  await client.finish(failed);
+  assert.deepEqual(client.writes.map((post) => post.state), ["failure", "success"]);
+  assert.equal(client.writes[0].target_url, "https://example.invalid/example/orvyn/actions/runs/2");
+  assert.notEqual(client.writes[1].target_url, client.writes[0].target_url);
+  assert.equal(await client.live(), "older");
 });
 
 const { "workers/tag": tag, "workers/message": message } = known;
@@ -134,8 +257,9 @@ for (const [name, state] of Object.entries({
   "with an unreadable status": running(known, null),
 })) {
   test(`an Articles deployment ${name} stops the deploy before any change`, (t) => {
-    const { status, changes, output } = deploy(t, state);
+    const { status, changes, output, stderr } = deploy(t, state);
     assert.notEqual(status, 0);
+    if (state.live[articles] === null) assert.match(stderr, /Authentication error \[code: 10000\]/);
     assert.deepEqual(changes, []);
     assert.equal(output, "");
   });

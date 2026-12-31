@@ -172,7 +172,8 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
 test("a run that stops before it deploys leaves the production status of its commit alone", () => {
   const publish = jobs(workflow("deploy-production.yml"));
   const step = steps(publish["deploy_production"]).find((text) => text.includes("createCommitStatus"));
-  assert.match(step, /^ {8}if: .*always\(\).*steps\.deploy\.outputs\.started == 'true'/m);
+  assert.match(step, /^ {8}if: always\(\) && steps\.deploy\.outputs\.started == 'true'$/m);
+  assert.match(step, /^ {10}JOB_STATUS: \$\{\{ job\.status \}\}$/m);
   assert.ok(steps(publish["deploy_production"]).some((text) => /^(?: {8})?id: deploy$/m.test(text)));
 });
 
