@@ -72,6 +72,8 @@ class FakeControlService:
         self.queue = sqlite3.connect(":memory:")
         self.queue.row_factory = sqlite3.Row
         self.queue.execute("CREATE TABLE queue_control (id INTEGER, paused INTEGER, pause_until INTEGER, dispatch_tag TEXT)")
+        self.queue.executescript(
+            (deployment.REPO / "workers/control/migrations/0035_proof_pause_owner.sql").read_text())
         self.queue.execute("INSERT INTO queue_control (id, paused) VALUES (1, ?)", (operator_paused,))
         self.settings_locked = False
         self.advance_revision_on_noop = True
@@ -310,6 +312,22 @@ class FakeControlService:
         pass
 
     def sql(self, database, query, *params):
+        if "SET paused = 0" in query and "proof_pause_owner" in query:
+            if self.on_before_resume:
+                callback = self.on_before_resume
+                self.on_before_resume = None
+                callback()
+            fault = self._next_fault(self.resume_faults)
+            if fault == "drop":
+                raise ConnectionError("queue release: connection dropped")
+            if fault == "stuck_paused":
+                return []
+            rows = [dict(row) for row in self.queue.execute(query, params)]
+            self.resumes += len(rows)
+            self._check_safety("release proof pause")
+            if fault == "commit_lost":
+                raise ConnectionError("queue release: response lost after commit")
+            return rows
         if "queue_control" in query:
             return [dict(row) for row in self.queue.execute(query, params)]
         return []
