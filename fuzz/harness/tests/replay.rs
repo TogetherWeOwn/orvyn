@@ -18,6 +18,21 @@ static ALLOC: CountingAlloc = CountingAlloc;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
+fn replay_saved_inputs(
+    corpus_root: &Path,
+    regressions_root: &Path,
+    name: &str,
+    func: impl FnMut(&[u8]),
+) -> usize {
+    let bundle = corpus_root.join(format!("{name}.zip"));
+    assert!(
+        bundle.is_file(),
+        "required saved corpus bundle is missing: {}",
+        bundle.display()
+    );
+    corpus::for_each_input(corpus_root, regressions_root, name, func)
+}
+
 fn replay_target(name: &str, func: fn(&[u8])) {
     // CountingAlloc tracks process-wide live heap bytes, so serialize target replays
     // to measure each target's peak memory against the Worker limit without cross-talk.
@@ -29,7 +44,7 @@ fn replay_target(name: &str, func: fn(&[u8])) {
         .parent()
         .unwrap_or_else(|| panic!("missing fuzz dir"));
     let started = Instant::now();
-    let count = corpus::for_each_input(
+    let count = replay_saved_inputs(
         &fuzz_dir.join("corpus"),
         &fuzz_dir.join("regressions"),
         name,
@@ -187,4 +202,44 @@ fn unpack_rejects_entries_that_share_a_file_name() {
         .success());
     let kept = fs::read(dest.join("nzb/seed")).unwrap_or_else(|e| panic!("read seed: {e}"));
     assert_eq!(kept, b"a/seed", "the second entry replaced the first");
+}
+
+#[test]
+fn repository_replay_requires_each_saved_bundle() {
+    let dir = scratch_dir("required-saved-bundles");
+    let corpus_root = dir.join("corpus");
+    let regressions_root = dir.join("regressions");
+    let targets = [
+        "nzb", "yenc", "nntp", "par2", "rar", "sevenz", "zip", "tar", "pipeline",
+    ];
+    for target in targets {
+        let loose = corpus_root.join(target);
+        let regressions = regressions_root.join(target);
+        fs::create_dir_all(&loose).expect("prepare corpus replay fixture");
+        fs::create_dir_all(&regressions).expect("prepare corpus replay fixture");
+        fs::write(loose.join("input"), b"loose").expect("prepare corpus replay fixture");
+        fs::write(regressions.join("input"), b"regression").expect("prepare corpus replay fixture");
+        write_bundle(&corpus_root.join(format!("{target}.zip")), &["seed"]);
+        let mut inputs = Vec::new();
+        replay_saved_inputs(&corpus_root, &regressions_root, target, |input| {
+            inputs.push(input.to_vec());
+        });
+        inputs.sort();
+        assert_eq!(
+            inputs,
+            [b"loose".to_vec(), b"regression".to_vec(), b"seed".to_vec()]
+        );
+    }
+    for target in targets {
+        let bundle = corpus_root.join(format!("{target}.zip"));
+        let held = bundle.with_extension("held");
+        fs::rename(&bundle, &held).expect("prepare corpus replay fixture");
+        let result = std::panic::catch_unwind(|| {
+            replay_saved_inputs(&corpus_root, &regressions_root, target, |_| {});
+        });
+        fs::rename(&held, &bundle).expect("prepare corpus replay fixture");
+        let error = result.expect_err("replay passed without its saved bundle");
+        let message = error.downcast_ref::<String>().expect("a path diagnostic");
+        assert!(message.contains(&bundle.display().to_string()), "{message}");
+    }
 }
