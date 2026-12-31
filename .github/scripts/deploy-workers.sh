@@ -80,11 +80,17 @@ done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" "${env_args[@]}" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$summary"
 
-# Save the previous output length so an early exit can retract just our marker.
+# Save the byte count before adding either the separator or the marker.
 pending_marker=$(mktemp)
 if [[ -n ${GITHUB_OUTPUT:-} ]]; then
   : >> "$GITHUB_OUTPUT"
   wc -c < "$GITHUB_OUTPUT" > "$pending_marker"
+  if [[ -s $GITHUB_OUTPUT ]]; then
+    newlines=$(tail -c 1 -- "$GITHUB_OUTPUT" | wc -l)
+    if (( newlines == 0 )); then
+      printf '\n' >> "$GITHUB_OUTPUT"
+    fi
+  fi
   printf 'started=true\n' >> "$GITHUB_OUTPUT"
 fi
 # Bash clears the saved length at launch, then closes fd 3 before exec. A failure

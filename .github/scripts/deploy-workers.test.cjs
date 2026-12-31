@@ -200,6 +200,36 @@ for (const interrupt of ["SIGTERM", "refusal"]) {
   });
 }
 
+test("a failed migration reports failure after an unterminated step output", async (t) => {
+  const result = deploy(t, { ...running(known), priorOutput: "other=keep", migrationError: true });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.changes.length, 1);
+  assert.equal(result.outputAtFirstWrite, "other=keep\nstarted=true\n");
+  assert.equal(result.output, result.outputAtFirstWrite);
+  const client = production();
+  await client.finish(result);
+  assert.deepEqual(client.writes.map((post) => post.state), ["failure"]);
+});
+
+test("an interrupted retry restores its own outputs and leaves the first success alone", async (t) => {
+  const client = production();
+  const priorOutput = "notes<<END\nfirst\nsecond ✓\nEND\nother=keep";
+  const first = deploy(t, { ...running(known), priorOutput });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.outputAtFirstWrite, priorOutput + "\nstarted=true\n");
+  assert.equal(first.output, first.outputAtFirstWrite);
+  await client.finish(first);
+
+  const retry = deploy(t, { ...first.state, priorOutput, interrupt: "refusal" }, 2);
+  assert.equal(retry.status, 42, retry.stderr);
+  assert.deepEqual(retry.changes, []);
+  assert.equal(retry.outputAtInterrupt, first.output);
+  assert.equal(retry.output, priorOutput);
+  await client.finish(retry);
+  assert.deepEqual(client.writes.map((post) => post.state), ["success"]);
+  assert.equal(await client.live(), sha);
+});
+
 test("a deployment can report failure once it attempts its first remote change", async (t) => {
   const result = deploy(t, { ...running(known), migrationError: true });
   assert.notEqual(result.status, 0);
