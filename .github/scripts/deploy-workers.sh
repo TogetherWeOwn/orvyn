@@ -72,6 +72,8 @@ done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" "${env_args[@]}" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$summary"
 
+# From here on a failed or interrupted command may have changed production.
+printf 'started=true\n' >> "${GITHUB_OUTPUT:-/dev/null}"
 "${wrangler[@]}" d1 migrations apply DB --config "$control" "${env_args[@]}" --remote
 printf -- '- D1 migrations applied or already current\n' >> "$summary"
 

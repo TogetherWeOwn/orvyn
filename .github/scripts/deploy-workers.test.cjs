@@ -31,7 +31,11 @@ if (args[0] === "deployments") {
 } else if (args[0] === "versions") {
   console.log(JSON.stringify({ id: args[2], annotations: state.versions[args[2]] }));
 } else if (args[0] === "d1" && args[1] === "time-travel") {
+  if (state.bookmarkError) process.exit(1);
   console.log('{"bookmark":"bookmark"}');
+} else if (args[0] === "d1" && args[1] === "migrations") {
+  appendFileSync(STUB + "/output-at-first-write", readFileSync(process.env.GITHUB_OUTPUT));
+  if (state.migrationError) process.exit(1);
 } else if (args[0] === "deploy" && !args.includes("--dry-run")) {
   const version = "new-" + option("--config");
   state.live[option("--config")] = [{ version_id: version, percentage: 100 }];
@@ -47,9 +51,13 @@ function deploy(t, state) {
   writeFileSync(join(directory, "npm"), stub);
   chmodSync(join(directory, "npm"), 0o755);
   writeFileSync(join(directory, "state.json"), JSON.stringify(state));
+  const output = join(directory, "github-output");
+  const atFirstWrite = join(directory, "output-at-first-write");
+  writeFileSync(output, "");
+  writeFileSync(atFirstWrite, "");
   const { status, stderr } = spawnSync("bash", [join(__dirname, "deploy-workers.sh"), "production", sha], {
     cwd: root, encoding: "utf8", env: {
-      PATH: `${directory}${delimiter}${process.env.PATH}`, HOME: directory, STUB: directory,
+      GITHUB_OUTPUT: output, PATH: `${directory}${delimiter}${process.env.PATH}`, HOME: directory, STUB: directory,
       CLOUDFLARE_ACCOUNT_ID: "synthetic", CLOUDFLARE_API_TOKEN: "synthetic",
       R2_S3_ACCESS_KEY_ID: "synthetic", R2_S3_SECRET_ACCESS_KEY: "synthetic",
       WEB_ANALYTICS_SITE_TOKEN: "0".repeat(32), GITHUB_REPOSITORY: "example/orvyn", GITHUB_RUN_ID: "1",
@@ -58,7 +66,11 @@ function deploy(t, state) {
   const calls = readFileSync(join(directory, "calls"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
   const changes = calls.filter((args) => !args.includes("--dry-run") &&
     (args[0] === "deploy" || args.slice(0, 2).join(" ") === "d1 migrations"));
-  return { status, stderr, changes, state: JSON.parse(readFileSync(join(directory, "state.json"), "utf8")) };
+  return {
+    status, stderr, changes, output: readFileSync(output, "utf8"),
+    outputAtFirstWrite: readFileSync(atFirstWrite, "utf8"),
+    state: JSON.parse(readFileSync(join(directory, "state.json"), "utf8")),
+  };
 }
 
 test("a deploy records with Articles, and with no other Worker, which lease reports it understands", (t) => {
@@ -94,6 +106,21 @@ test("a compatible Articles version lets this release and the next one deploy", 
   assert.equal(next.status, 0, next.stderr);
 });
 
+test("a failed bookmark leaves the live commit's deployment status alone", (t) => {
+  const result = deploy(t, { ...running(known), bookmarkError: true });
+  assert.notEqual(result.status, 0);
+  assert.deepEqual(result.changes, []);
+  assert.equal(result.output, "");
+});
+
+test("a deployment can report failure once it attempts its first remote change", (t) => {
+  const result = deploy(t, { ...running(known), migrationError: true });
+  assert.notEqual(result.status, 0);
+  assert.equal(result.changes.length, 1);
+  assert.deepEqual(result.changes[0].slice(0, 3), ["d1", "migrations", "apply"]);
+  assert.equal(result.outputAtFirstWrite, "started=true\n");
+});
+
 const { "workers/tag": tag, "workers/message": message } = known;
 for (const [name, state] of Object.entries({
   "from before the stamp": running({ "workers/tag": tag, "workers/message": "https://example.com/run" }),
@@ -107,9 +134,10 @@ for (const [name, state] of Object.entries({
   "with an unreadable status": running(known, null),
 })) {
   test(`an Articles deployment ${name} stops the deploy before any change`, (t) => {
-    const { status, changes } = deploy(t, state);
+    const { status, changes, output } = deploy(t, state);
     assert.notEqual(status, 0);
     assert.deepEqual(changes, []);
+    assert.equal(output, "");
   });
 }
 

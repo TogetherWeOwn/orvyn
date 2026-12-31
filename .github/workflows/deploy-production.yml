@@ -98,7 +98,7 @@ jobs:
 
       # A run that stopped before the deploy changed nothing: the status of a live commit stays.
       - name: Publish production deploy commit status
-        if: always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'
+        if: always() && steps.deploy.outputs.started == 'true'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
         env:
           JOB_STATUS: ${{ job.status }}
