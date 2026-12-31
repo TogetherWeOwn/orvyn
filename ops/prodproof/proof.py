@@ -334,8 +334,12 @@ class Run:
         check(self.cloud.sql(self.database, """SELECT 1 FROM sqlite_master WHERE type = 'table'
             AND name = 'queue_control' AND instr(sql, 'proof_pause_owner')"""), "preflight",
               "the database has no queue_control.proof_pause_owner; deploy migration 0035 first")
-        check((tag := self.dispatch_window()["dispatch_tag"]) is None, "preflight",
+        [control] = self.cloud.sql(self.database, """
+            SELECT dispatch_tag, proof_pause_owner FROM queue_control WHERE id = 1""")
+        check((tag := control["dispatch_tag"]) is None, "preflight",
               f"the dispatch window of {tag} is open; run recover for that run")
+        check((owner := control["proof_pause_owner"]) is None, "preflight",
+              f"the queue pause of {owner} is still owned by that proof; run recover for that run")
         self.idle("preflight")
         check(not self.target.json("/api/admin")["post_processing_paused"], "preflight",
               "post-processing is paused")

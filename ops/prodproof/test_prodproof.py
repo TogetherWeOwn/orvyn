@@ -857,8 +857,8 @@ class FakeWorld:
         if mode == "queue" and params.get("name") is None:
             return {"queue": {"slots": self.waiting}}
         if mode in ("pause", "resume"):
-            self.paused = int(mode == "pause")
-            self.pause_owner = None
+            self.queue_control("UPDATE queue_control SET paused = ?, pause_until = NULL WHERE id = 1",
+                               (int(mode == "pause"),))
         if mode in ("pause", "resume", "rss_now"):
             self.dispatch()
         if mode == "history" and params.get("name") == "delete":
@@ -1717,6 +1717,17 @@ class RoundThreeTest(RunTest):
                 self.assertEqual(receipt["failure"]["step"], "configure")
                 self.assertIn(reason, receipt["failure"]["reason"])
                 self.assertFalse(any(s["host"].startswith("fixture") for s in world.config["servers"]))
+
+    def test_preflight_names_the_proof_that_still_owns_a_pause(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.paused = 1
+        world.pause_owner = "previous-proof"
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "preflight")
+        self.assertIn("previous-proof", receipt["failure"]["reason"])
+        self.assertIn("run recover", receipt["failure"]["reason"])
+        self.assertEqual(world.pause_owner, "previous-proof")
+        self.assertEqual(world.paused, 1)
 
     def test_rebound_database_is_refused(self):
         world = FakeWorld(deployment.load("staging"))
