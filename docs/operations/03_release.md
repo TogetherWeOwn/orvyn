@@ -187,7 +187,7 @@ Use the same target throughout. The commands default to production. For staging,
 1. **An uploaded bridge exists.** Take the newest version that passes, whose commit prints `bridge`, and that ran with the live Control or the Control before it. Run `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml` (add `--env=staging` in staging), then go to step 3.
 2. **There is none.** Deploy Articles from a commit that passes and prints `bridge`:
    - `origin/main`, if it does.
-   - Otherwise the last bridge on `main`, if only the commit that ended it has changed `workers` or `crates` since. This prints that bridge and then those changes:
+   - Otherwise the last bridge on `main`, if only the commit that ended it has changed `workers` or `crates` since and every currently serving Worker commit is an ancestor of that bridge (`scripts/shared-check live-base` requires every serving commit to be an ancestor of the checked-out `HEAD`, and `--known` does not bypass that check; if any Worker serves a newer commit, use the forward-bridge branch below instead). This prints that bridge and then those changes:
 
      ```sh
      (
@@ -200,7 +200,7 @@ Use the same target throughout. The commands default to production. For staging,
      ```
    - Otherwise nobody has tested that old build with the live Control and D1. Make a branch from `main`, without any revert that took it below the floor, whose lane objects name a refused login in `failure` again and leave `refused: None,`. Have it reviewed and checked, and merge it, because the next normal deploy stops when Articles runs a commit that is not on `main`. Then deploy that commit of `main`.
 
-   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses. If you cannot prove a serving version's commit, stop before migrating. Append the printed D1 bookmark and attempt ID to the operator's recovery record; never overwrite earlier records from an interrupted run. Confirm the production UUID in this example matches the reviewed Control config. For staging, set `env` to `staging` and `staging_database` to the UUID from that environment's provisioning record. Stop if the record is unavailable. Use an independent record for this comparison. Because checked-in `[env.staging]` omits `database_id`, the staging path renders temporary git-ignored configs under `workers/control/wrangler.preview.recovery-*.toml` with `database_id` set to `staging_database` and removes them on exit.
+   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses; if `live-base` stops because any serving Worker runs a descendant of the checked-out commit, switch to the reviewed forward-bridge branch from `main` above rather than bypassing the guard. If you cannot prove a serving version's commit, stop before migrating. Append the printed D1 bookmark and attempt ID to the operator's recovery record; never overwrite earlier records from an interrupted run. Confirm the production UUID in this example matches the reviewed Control config. For staging, set `env` to `staging` and `staging_database` to the UUID from that environment's provisioning record. Stop if the record is unavailable. Use an independent record for this comparison. Because checked-in `[env.staging]` omits `database_id`, the staging path renders temporary git-ignored configs under `workers/control/wrangler.preview.recovery-*.toml` with `database_id` set to `staging_database` and removes them on exit.
 
    The live deployment can be split here. Wrangler then asks whether to deploy the new version globally, and you answer `y`. It can end with success after you decline a prompt, so the commands also stop unless every migration is applied and Articles runs the version from this run at 100% with this invocation's unique attempt ID. At the migration prompt, Ctrl-C stops them too. To resume after a partial stop, keep the earlier bookmark and attempt record intact, inspect `wrangler deployments status` (with `--env=staging` in staging), and start a fresh invocation so a new unique attempt ID verifies the retry.
 
@@ -267,10 +267,12 @@ Use the same target throughout. The commands default to production. For staging,
        wrangler d1 migrations list DB --remote -c "$control" ${env:+"--env=$env"} | grep 'No migrations to apply' &&
        wrangler deploy --keep-vars -c "$articles" ${env:+"--env=$env"} --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
        live=$(wrangler deployments status -c "$articles" ${env:+"--env=$env"} --json |
-         jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id') &&
+         jq -ser 'select(length == 1 and (.[0] | type == "object")) | .[0].versions |
+           select(type == "array" and length == 1 and (.[0] | type == "object") and .[0].percentage == 100) |
+           .[0].version_id | select(type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not))') &&
        wrangler versions view "$live" -c "$articles" ${env:+"--env=$env"} --json |
-         jq -e --arg tag "$commit" --arg message "$message" \
-           '.annotations | .["workers/tag"] == $tag and .["workers/message"] == $message' &&
+         jq -se --arg tag "$commit" --arg message "$message" \
+           'length == 1 and (.[0] | type == "object") and (.[0].annotations | type == "object" and .["workers/tag"] == $tag and .["workers/message"] == $message)' &&
        echo "Articles runs $commit"
    )
    ```

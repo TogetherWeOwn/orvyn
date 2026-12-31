@@ -97,7 +97,9 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
   }
   live() {
     wrangler deployments status -c "$1" ${env:+"--env=$env"} --json |
-      jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id'
+      jq -ser 'select(length == 1 and (.[0] | type == "object")) | .[0].versions |
+        select(type == "array" and length == 1 and (.[0] | type == "object") and .[0].percentage == 100) |
+        .[0].version_id | select(type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not))'
   }
   missing() {
     if answer=$(wrangler deployments status -c "$1" ${env:+"--env=$env"} --json 2>&1); then
@@ -110,8 +112,9 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
   }
   marked() {
     wrangler versions view "$1" -c "$articles" ${env:+"--env=$env"} --json |
-      jq -e '.annotations | (.["workers/message"] // "" | split(" ")[0]) == "lease-reports=1"
-        and (.["workers/tag"] // "" | test("^[0-9a-f]{40}$"))'
+      jq -se 'length == 1 and (.[0] | type == "object") and (.[0].annotations | type == "object"
+        and (.["workers/message"] | type == "string" and (split(" ")[0] == "lease-reports=1"))
+        and (.["workers/tag"] | type == "string" and length == 40 and (test("[^0-9a-f]") | not)))'
   }
   ready() {
     local index config version
@@ -133,8 +136,8 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
       --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
       version=$(live "$config") &&
       wrangler versions view "$version" -c "$config" ${env:+"--env=$env"} --json |
-        jq -e --arg tag "$commit" --arg message "$message" \
-          '.annotations | .["workers/tag"] == $tag and .["workers/message"] == $message'
+        jq -se --arg tag "$commit" --arg message "$message" \
+          'length == 1 and (.[0] | type == "object") and (.[0].annotations | type == "object" and .["workers/tag"] == $tag and .["workers/message"] == $message)'
   }
   { [ -z "$env" ] || [ "$env" = staging ]; } &&
   attempt=$(node -e 'console.log(require("node:crypto").randomUUID())') &&
