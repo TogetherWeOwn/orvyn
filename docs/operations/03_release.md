@@ -182,9 +182,9 @@ The lane fix is no substitute. Versions from between the `/lane-articles` route 
 
 Use this when an Articles version that fails the [check](#checking-an-articles-target) has any share of the traffic. Its original objects do not read `refused`, so the next version must be a **bridge**: one that passes the check and whose lane objects do not send `refused` yet. The first version with `lease-reports=1` is one. A newer version is not, and neither is `origin/main` once its lane objects send `refused`, even though both pass the check. The bridge must also be another version than the live one, or no object restarts.
 
-Use the same target throughout. The commands default to production. For staging, use `--env=staging` on every Wrangler command in this procedure and set `env=staging` in the block below. Staging uses its own Workers and D1. Keep the release owner informed and stop concurrent deploys, rollbacks and environment edits until recovery is complete.
+Use the same target throughout. The commands default to production. For staging, use `--env=staging` on every Wrangler command in this procedure and set `env=staging` in the block below. Staging uses its own Workers and D1. Keep the release owner informed and stop concurrent deploys, rollbacks, D1 schema changes and environment edits until recovery is complete. Because D1 has no cross-CLI lock between the guard and `d1 migrations apply`, require exclusive D1 schema-write access across that window; if another schema change lands before migrations apply, stop and re-run the guard.
 
-1. **An uploaded bridge exists.** Take the newest version that passes, whose commit prints `bridge`, and that ran with the live Control or the Control before it. Run `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml`, then go to step 3.
+1. **An uploaded bridge exists.** Take the newest version that passes, whose commit prints `bridge`, and that ran with the live Control or the Control before it. Run `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml` (add `--env=staging` in staging), then go to step 3.
 2. **There is none.** Deploy Articles from a commit that passes and prints `bridge`:
    - `origin/main`, if it does.
    - Otherwise the last bridge on `main`, if only the commit that ended it has changed `workers` or `crates` since. This prints that bridge and then those changes:
@@ -200,7 +200,7 @@ Use the same target throughout. The commands default to production. For staging,
      ```
    - Otherwise nobody has tested that old build with the live Control and D1. Make a branch from `main`, without any revert that took it below the floor, whose lane objects name a refused login in `failure` again and leave `refused: None,`. Have it reviewed and checked, and merge it, because the next normal deploy stops when Articles runs a commit that is not on `main`. Then deploy that commit of `main`.
 
-   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses. If you cannot prove a serving version's commit, stop before migrating. Append the printed D1 bookmark and attempt ID to the operator's recovery record; never overwrite earlier records from an interrupted run. Confirm the production UUID in this example matches the reviewed Control config. For staging, set `env` to `staging` and `staging_database` to the UUID from that environment's provisioning record. Stop if the record is unavailable. Use an independent record for this comparison.
+   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses. If you cannot prove a serving version's commit, stop before migrating. Append the printed D1 bookmark and attempt ID to the operator's recovery record; never overwrite earlier records from an interrupted run. Confirm the production UUID in this example matches the reviewed Control config. For staging, set `env` to `staging` and `staging_database` to the UUID from that environment's provisioning record. Stop if the record is unavailable. Use an independent record for this comparison. Because checked-in `[env.staging]` omits `database_id`, the staging path renders temporary git-ignored configs under `workers/control/wrangler.preview.recovery-*.toml` with `database_id` set to `staging_database` and removes them on exit.
 
    The live deployment can be split here. Wrangler then asks whether to deploy the new version globally, and you answer `y`. It can end with success after you decline a prompt, so the commands also stop unless every migration is applied and Articles runs the version from this run at 100% with this invocation's unique attempt ID. At the migration prompt, Ctrl-C stops them too. To resume after a partial stop, keep the earlier bookmark and attempt record intact, inspect `wrangler deployments status` (with `--env=staging` in staging), and start a fresh invocation so a new unique attempt ID verifies the retry.
 
@@ -217,19 +217,42 @@ Use the same target throughout. The commands default to production. For staging,
      suffix=${env:+-$env}
      control=workers/control/wrangler.toml
      articles=workers/control/wrangler.articles.toml
+     staging_configs=()
+     trap 'rm -f -- ${staging_configs[@]+"${staging_configs[@]}"}' EXIT
+     with_staging_db() {
+       local src=$1 dst=$2
+       node -e '
+         const fs = require("node:fs");
+         const [src, dst, id] = process.argv.slice(1);
+         const marker = "\ndatabase_name = \"nzb-control-staging\"\n";
+         const text = fs.readFileSync(src, "utf8");
+         const parts = text.split(marker);
+         if (parts.length !== 2 || parts[1].includes("database_id =")) process.exit(1);
+         fs.writeFileSync(dst, `${parts[0]}${marker}database_id = "${id}"\n${parts[1]}`);
+       ' "$src" "$dst" "$expected"
+     }
      { [ -z "$env" ] || [ "$env" = staging ]; } &&
        attempt=$(node -e 'console.log(require("node:crypto").randomUUID())') &&
        [[ "$attempt" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
        message="lease-reports=1 by hand $attempt" &&
        test "$(git rev-parse HEAD)" = "${commit:?}" &&
        changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+       [[ "$expected" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
+       { [ -z "$env" ] || [ "$expected" != "$production_database" ]; } &&
+       if [ "$env" = staging ]; then
+         staging_control="workers/control/wrangler.preview.recovery-$attempt.toml"
+         staging_articles="workers/control/wrangler.preview.recovery-$attempt.articles.toml"
+         staging_configs=("$staging_control" "$staging_articles")
+         with_staging_db "$control" "$staging_control" &&
+           with_staging_db "$articles" "$staging_articles" &&
+           control=$staging_control &&
+           articles=$staging_articles
+       fi &&
        grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
        grep 'refused: None,' workers/control/src/download.rs &&
        bash .github/scripts/build-workers.sh &&
        changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
        export WRANGLER_BUILD_PREBUILT=1 &&
-       [[ "$expected" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
-       { [ -z "$env" ] || [ "$expected" != "$production_database" ]; } &&
        database=$(wrangler d1 info DB -c "$control" ${env:+"--env=$env"} --json |
          jq -ser --arg name "nzb-control$suffix" --arg expected "$expected" '
            select(length == 1) | .[0] | select(.name == $name and .uuid == $expected) | .uuid') &&
