@@ -152,8 +152,17 @@ struct Event<'a> {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
-fn logs_as_error(error_class: Option<&str>, batch: Option<&ArticleBatchOutcome>) -> bool {
-    error_class.is_some() && batch.is_none_or(|outcome| outcome.provider_errors != 0)
+fn dispatch_log(
+    error_class: Option<&str>,
+    batch: Option<&ArticleBatchOutcome>,
+    log: impl FnOnce(),
+    error: impl FnOnce(),
+) {
+    if error_class.is_some() && batch.is_none_or(|outcome| outcome.provider_errors != 0) {
+        error();
+    } else {
+        log();
+    }
 }
 
 pub fn error_class(status: u16) -> Option<&'static str> {
@@ -182,6 +191,16 @@ mod tests {
 
     #[test]
     fn article_batch_reports_only_provider_errors_at_error_level() {
+        fn level(class: Option<&str>, batch: Option<&ArticleBatchOutcome>) -> Option<&'static str> {
+            let logged = std::cell::Cell::new(None);
+            dispatch_log(
+                class,
+                batch,
+                || logged.set(Some("log")),
+                || logged.set(Some("error")),
+            );
+            logged.get()
+        }
         for (missing, rejected_yenc, provider_errors, expected) in [
             (1, 0, 0, false),
             (0, 1, 0, false),
@@ -195,14 +214,14 @@ mod tests {
                 provider_errors,
             };
             assert_eq!(
-                logs_as_error(Some("article_batch_outcome"), Some(&outcome)),
-                expected,
+                level(Some("article_batch_outcome"), Some(&outcome)),
+                Some(if expected { "error" } else { "log" }),
                 "missing={missing}, rejected_yenc={rejected_yenc}, provider_errors={provider_errors}"
             );
         }
-        assert!(logs_as_error(error_class(429), None));
-        assert!(logs_as_error(error_class(500), None));
-        assert!(!logs_as_error(error_class(200), None));
+        assert_eq!(level(error_class(429), None), Some("error"));
+        assert_eq!(level(error_class(500), None), Some("error"));
+        assert_eq!(level(error_class(200), None), Some("log"));
     }
 
     #[test]

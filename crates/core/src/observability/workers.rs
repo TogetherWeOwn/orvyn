@@ -8,7 +8,7 @@ use std::{
 use worker::{Date, Env, Headers, Request, Response, Result, WorkerVersionMetadata};
 
 use super::{
-    error_class, logs_as_error, ArticleBatchOutcome, Event, FeedPreviewDegradation,
+    dispatch_log, error_class, ArticleBatchOutcome, Event, FeedPreviewDegradation,
     Par2BlockVerdict, Par2RecoveryDispatch, Reference, HEADER,
 };
 
@@ -226,11 +226,12 @@ impl Observation {
 fn log(event: &Event<'_>) {
     let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
     if let Ok(value) = serde::Serialize::serialize(event, &serializer) {
-        if logs_as_error(event.error_class, event.article_batch.as_ref()) {
-            web_sys::console::error_1(&value);
-        } else {
-            web_sys::console::log_1(&value);
-        }
+        dispatch_log(
+            event.error_class,
+            event.article_batch.as_ref(),
+            || web_sys::console::log_1(&value),
+            || web_sys::console::error_1(&value),
+        );
     }
 }
 
