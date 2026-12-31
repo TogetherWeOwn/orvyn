@@ -226,7 +226,11 @@ class WindowTest(unittest.TestCase):
         self.assertTrue(receipt["ok"], receipt.get("failure"))
         self.assertEqual(self.world.paused, 1)
         self.assertIn("without verified proof ownership", receipt["queue_pause"])
-
+        self.assertNotIn(("resume", None), self.world.calls)
+        self.world.mode("resume", "POST")
+        self.assertEqual(self.world.paused, 0)
+        self.world.mode("pause", "POST")
+        self.assertEqual(self.world.paused, 1)
 
     def test_recovery_keeps_a_newer_operator_pause(self):
         for initially_paused in (0, 1):
