@@ -1373,7 +1373,7 @@ pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
     decode_settings(env, value)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct ArticleSettings {
     pub servers: Vec<Server>,

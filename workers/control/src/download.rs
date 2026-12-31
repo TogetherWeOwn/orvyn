@@ -988,16 +988,22 @@ impl ProviderConnections {
             keys: &keys,
             now: None,
         };
-        match provider_gate::recheck(&second, live.policy.quota_bytes != 0, waited).await? {
-            Some(provider_gate::Refusal::QuotaReached) => {
-                self.close_idle(server);
-                return Response::error("Provider transfer quota is reached", 423);
+        let refuse = |reason| {
+            self.close_idle(server);
+            match reason {
+                provider_gate::Refusal::QuotaReached => {
+                    Response::error("Provider transfer quota is reached", 423)
+                }
+                provider_gate::Refusal::CoolingDown => {
+                    Response::error("Provider is cooling down", 503)
+                }
+                provider_gate::Refusal::JobChanged => job_stopped(),
             }
-            Some(provider_gate::Refusal::CoolingDown) => {
-                self.close_idle(server);
-                return Response::error("Provider is cooling down", 503);
-            }
-            None => {}
+        };
+        if let Some(reason) =
+            provider_gate::recheck(&second, live.policy.quota_bytes != 0, waited).await?
+        {
+            return refuse(reason);
         }
         let session = self.session(server);
         let keep = saved.is_some_and(|live| {
@@ -1037,6 +1043,7 @@ impl ProviderConnections {
                 let ids = &batch.ids[count * lane / lanes..count * (lane + 1) / lanes];
                 let limit = &limit;
                 let reused_peak = &reused_peak;
+                let (second, current, refuse) = (&second, &current, &refuse);
                 let (db, batch, ended, halted) = (&db, &batch, &ended, &halted);
                 async move {
                     let limit = &limit.lane();
@@ -1050,18 +1057,35 @@ impl ProviderConnections {
                         && !halted()
                     {
                         // take_idle may have retired an expired client whose socket is still closing.
-                        let mut expected = batch.snapshot.clone();
-                        match config::ArticleSettings::for_batch(
-                            &self.env,
-                            db,
-                            &batch.job,
-                            &mut expected,
+                        let still_current = async {
+                            let mut expected = batch.snapshot.clone();
+                            let settings = config::ArticleSettings::for_batch(
+                                &self.env,
+                                db,
+                                &batch.job,
+                                &mut expected,
+                            )
+                            .await?;
+                            // A lane shares its batch's cap, route, and accounting.
+                            // Retry the whole batch if the live settings changed.
+                            Ok(settings.is_some_and(|(_, refreshed)| {
+                                &refreshed == current
+                                    && live.enabled
+                                    && live
+                                        .policy
+                                        .eligible(batch.posted_at, worker::Date::now().as_millis())
+                            }))
+                        };
+                        match provider_gate::after_slot(
+                            second,
+                            live.policy.quota_bytes != 0,
+                            still_current,
                         )
                         .await
                         {
-                            Ok(Some(_)) => {}
-                            Ok(None) => {
-                                ended.borrow_mut().get_or_insert_with(job_stopped);
+                            Ok(None) => {}
+                            Ok(Some(reason)) => {
+                                ended.borrow_mut().get_or_insert_with(|| refuse(reason));
                             }
                             Err(err) => {
                                 ended.borrow_mut().get_or_insert(Err(err));
@@ -1154,7 +1178,10 @@ impl ProviderConnections {
             .all(|lane| matches!(lane.failure, Some(NntpError::LocalConnectionLimit)))
         {
             usage?;
-            return Response::error("Provider is busy", 429);
+            // Halted lanes also report a local capacity failure without dialing.
+            return ended
+                .into_inner()
+                .unwrap_or_else(|| Response::error("Provider is busy", 429));
         }
         if let Some(class) = results.iter().find_map(|lane| lane.cause) {
             observability::note(class);
