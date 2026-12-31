@@ -6,21 +6,19 @@ use std::io;
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::pin::{pin, Pin};
-#[cfg(feature = "socks5")]
 use std::rc::Rc;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::future::{select, Either};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use worker::js_sys::{self, ArrayBuffer, Reflect, Uint8Array};
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::wasm_bindgen_futures::JsFuture;
 use worker::{Delay, SecureTransport, Socket};
 
+use crate::idle_slots::{Permit, Slots};
 use crate::nntp::{self, Credentials, Limits, Request, Response};
 #[cfg(feature = "socks5")]
 pub use crate::socks5::Tls13Cipher;
@@ -89,10 +87,9 @@ pub enum Route {
 /// Share one limiter across clients of the same server within the isolate.
 /// A permit covers dialing, the active session, and runtime socket close.
 pub struct ConnectionLimit {
-    slots: Arc<Semaphore>,
-    capacity: usize,
+    slots: Slots,
     cap: usize,
-    peak: Cell<usize>,
+    peak: Rc<Cell<usize>>,
     byob_reads: bool,
     #[cfg(feature = "socks5")]
     socks_fallback: Rc<RefCell<Option<(Endpoint, Endpoint)>>>,
@@ -102,10 +99,9 @@ impl ConnectionLimit {
     pub fn new(max: NonZeroU16) -> Self {
         let capacity = usize::from(max.get());
         Self {
-            slots: Arc::new(Semaphore::new(capacity)),
-            capacity,
+            slots: Slots::default(),
             cap: capacity,
-            peak: Cell::new(0),
+            peak: Rc::default(),
             byob_reads: false,
             #[cfg(feature = "socks5")]
             socks_fallback: Rc::default(),
@@ -123,10 +119,18 @@ impl ConnectionLimit {
     /// Restrict this caller while sharing the same pool with other callers.
     pub fn capped(&self, max: NonZeroU16) -> Self {
         Self {
-            slots: self.slots.clone(),
-            capacity: self.capacity,
             cap: self.cap.min(usize::from(max.get())),
-            peak: Cell::new(0),
+            peak: Rc::default(),
+            ..self.lane()
+        }
+    }
+
+    /// An independent reservation with the same cap and batch peak.
+    pub fn lane(&self) -> Self {
+        Self {
+            slots: self.slots.lane(),
+            cap: self.cap,
+            peak: self.peak.clone(),
             byob_reads: self.byob_reads,
             #[cfg(feature = "socks5")]
             socks_fallback: self.socks_fallback.clone(),
@@ -139,43 +143,38 @@ impl ConnectionLimit {
     }
 
     pub fn occupancy(&self) -> usize {
-        self.capacity - self.slots.available_permits()
+        self.slots.occupancy()
     }
 
     pub fn maximum(&self) -> usize {
         self.cap
     }
 
-    /// Wait for a closing socket to release capacity. Returns whether the caller waited.
+    /// Reserve capacity for this lane's next open, until the lane is dropped.
+    /// Returns whether the caller waited, including a timeout or cancellation.
     pub async fn wait_for_slot(
         &self,
         deadline: u64,
         poll_ms: u64,
         halted: &dyn Fn() -> bool,
     ) -> bool {
-        let mut waited = false;
-        while self.occupancy() >= self.cap && !halted() {
-            let remaining = deadline.saturating_sub(worker::Date::now().as_millis());
-            if remaining == 0 {
-                break;
-            }
-            Delay::from(Duration::from_millis(poll_ms.min(remaining))).await;
-            waited = true;
-        }
-        waited
+        self.slots
+            .wait(
+                self.cap,
+                deadline,
+                halted,
+                || worker::Date::now().as_millis(),
+                |remaining| Delay::from(Duration::from_millis(poll_ms.min(remaining))),
+            )
+            .await
     }
 
-    fn acquire(&self) -> Result<OwnedSemaphorePermit, nntp::Error> {
-        let in_use = self.occupancy();
-        if in_use >= self.cap {
-            return Err(nntp::Error::LocalConnectionLimit);
-        }
+    fn acquire(&self) -> Result<Permit, nntp::Error> {
         let permit = self
             .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| nntp::Error::LocalConnectionLimit)?;
-        self.peak.set(self.peak.get().max(in_use + 1));
+            .acquire(self.cap)
+            .ok_or(nntp::Error::LocalConnectionLimit)?;
+        self.peak.set(self.peak.get().max(self.occupancy()));
         Ok(permit)
     }
 }
@@ -362,7 +361,7 @@ trait Stream: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Stream for T {}
 
 struct OwnedSocket {
-    socket: Option<(Socket, OwnedSemaphorePermit)>,
+    socket: Option<(Socket, Permit)>,
     reader: Option<ByobReader>,
 }
 

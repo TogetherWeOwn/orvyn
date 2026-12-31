@@ -1039,6 +1039,7 @@ impl ProviderConnections {
                 let reused_peak = &reused_peak;
                 let (db, batch, ended, halted) = (&db, &batch, &ended, &halted);
                 async move {
+                    let limit = &limit.lane();
                     let client = self.take_idle(server, keep, limit.maximum());
                     let reused = client.is_some();
                     if reused {
