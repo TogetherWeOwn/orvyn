@@ -151,6 +151,25 @@ struct Event<'a> {
     feed_preview_degradation: Option<FeedPreviewDegradation>,
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+const ARTICLE_BATCH_OUTCOME: &str = "article_batch_outcome";
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn dispatch_log(
+    error_class: Option<&str>,
+    batch: Option<&ArticleBatchOutcome>,
+    log: impl FnOnce(),
+    error: impl FnOnce(),
+) {
+    let ordinary_batch = error_class == Some(ARTICLE_BATCH_OUTCOME)
+        && batch.is_some_and(|outcome| outcome.provider_errors == 0);
+    if error_class.is_some() && !ordinary_batch {
+        error();
+    } else {
+        log();
+    }
+}
+
 pub fn error_class(status: u16) -> Option<&'static str> {
     Some(match status {
         0..=399 => return None,
@@ -174,6 +193,46 @@ pub use workers::*;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn article_batch_reports_only_provider_errors_at_error_level() {
+        fn level(class: Option<&str>, batch: Option<&ArticleBatchOutcome>) -> Option<&'static str> {
+            let logged = std::cell::Cell::new(None);
+            dispatch_log(
+                class,
+                batch,
+                || logged.set(Some("log")),
+                || logged.set(Some("error")),
+            );
+            logged.get()
+        }
+        let batch = Some(ARTICLE_BATCH_OUTCOME);
+        for (class, missing, rejected_yenc, provider_errors, expected) in [
+            (batch, 0, 0, 0, "log"),
+            (batch, 1, 0, 0, "log"),
+            (batch, 0, 1, 0, "log"),
+            (batch, 1, 1, 0, "log"),
+            (batch, 0, 0, 1, "error"),
+            (batch, 1, 1, 1, "error"),
+            (Some("rate_limited"), 1, 0, 0, "error"),
+            (Some("internal"), 0, 1, 0, "error"),
+        ] {
+            let outcome = ArticleBatchOutcome {
+                missing,
+                rejected_yenc,
+                provider_errors,
+            };
+            assert_eq!(
+                level(class, Some(&outcome)),
+                Some(expected),
+                "class={class:?}, missing={missing}, rejected_yenc={rejected_yenc}, provider_errors={provider_errors}"
+            );
+        }
+        assert_eq!(level(batch, None), Some("error"));
+        assert_eq!(level(error_class(429), None), Some("error"));
+        assert_eq!(level(error_class(500), None), Some("error"));
+        assert_eq!(level(error_class(200), None), Some("log"));
+    }
 
     #[test]
     fn accepts_ray_ids_and_bounded_internal_references() {
