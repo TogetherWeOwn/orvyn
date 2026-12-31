@@ -783,13 +783,15 @@ class FakeWorld:
                 self.elapsed += 60
                 raise ConnectionError("POST /query: TimeoutError")
             rows = [dict(row) for row in db.execute(query, params)]
+            if "SET paused = 0" in query:
+                self.calls.append(("attempt-proof-pause-release", self.pause_owner))
+                if rows:
+                    self.calls.append(("release-proof-pause", None))
             [self.paused] = db.execute("SELECT paused FROM queue_control").fetchone()
             if self.migrated:
                 [self.tag] = db.execute("SELECT dispatch_tag FROM queue_control").fetchone()
                 if self.pause_migrated:
                     self.pause_owner = db.execute("SELECT proof_pause_owner FROM queue_control").fetchone()[0]
-            if "SET paused = 0" in query and rows:
-                self.calls.append(("release-proof-pause", None))
             if fault:
                 raise ConnectionError("POST /query: response lost")
             return rows

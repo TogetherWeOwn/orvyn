@@ -241,13 +241,19 @@ class WindowTest(unittest.TestCase):
                 self.world.paused = initially_paused
                 self.world.restore_conflict = True
                 self.assert_window_open(self.new_run(["zip"]).execute())
+                self.assertEqual(self.world.pause_owner, None if initially_paused else self.world.tag)
                 self.world.mode("resume", "POST")
+                self.assertEqual(self.world.paused, 0)
                 self.world.mode("pause", "POST")
+                self.assertEqual(self.world.paused, 1)
+                self.assertIsNone(self.world.pause_owner)
                 self.world.restore_conflict = False
                 for _ in range(2):
                     receipt = self.new_run().recover()
                     self.assertTrue(receipt["ok"], receipt.get("failure"))
                     self.assert_window_closed(paused=1)
+                    self.assertEqual(self.world.calls.count(("attempt-proof-pause-release", None)),
+                                     0 if initially_paused else 1)
                 self.assertNotIn(("release-proof-pause", None), self.world.calls)
 
 
@@ -256,13 +262,17 @@ class WindowTest(unittest.TestCase):
 
         def pause_before_release(database, query, *params):
             if "SET paused = 0" in query:
+                self.assertIsNotNone(self.world.pause_owner)
                 self.world.mode("pause", "POST")
+                self.assertIsNone(self.world.pause_owner)
             return sql(database, query, *params)
 
         self.world.sql = pause_before_release
         receipt = self.new_run(["zip"]).execute()
         self.assertTrue(receipt["ok"], receipt.get("failure"))
         self.assert_window_closed(paused=1)
+        self.assertIn(("pause", None), self.world.calls)
+        self.assertIn(("attempt-proof-pause-release", None), self.world.calls)
         self.assertNotIn(("release-proof-pause", None), self.world.calls)
 
 
