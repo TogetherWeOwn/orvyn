@@ -1463,6 +1463,8 @@ impl ProviderConnections {
     }
 
     async fn schedule_idle_alarm(&self, scheduled: &mut Option<u64>, due: u64) -> Result<()> {
+        // Coalesce close alarms while keeping the original per-connection expiry for reuse.
+        let due = shards::idle_close_tick(due);
         if scheduled.is_some_and(|when| when <= due) {
             return Ok(());
         }
