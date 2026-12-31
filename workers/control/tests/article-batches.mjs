@@ -117,15 +117,23 @@ export async function assertArticleBatches(wrangler) {
         .fetch("https://provider.internal/lane", { method: "POST", body }),
     };
     let sent = 0;
-    const send = async (route, job, sealed, { ids = [`<batch-${sent += 1}>`], server = 0, host = "first.example.net", lanes = 2 } = {}) => {
+    const send = async (route, job, sealed, { ids = [`<batch-${sent += 1}>`], server = 0, host = "first.example.net", lanes = 2, opaqueNames } = {}) => {
       const before = asked.length;
       const response = await routes[route](JSON.stringify({
         job, server, ids, ...(sealed && { snapshot: digest(sealed) }),
+        ...(opaqueNames && { opaque_names: true }),
         ...(route === "lane" && { shard: 1, shards: 2, lanes }),
       }), host);
       const body = Buffer.from(await response.arrayBuffer());
-      const read = response.status === 200
-        && JSON.parse(body.subarray(4, 4 + body.readUInt32LE())).articles.filter(Boolean).length;
+      let read = false;
+      if (response.status === 200) {
+        const headerEnd = 4 + body.readUInt32LE();
+        const header = JSON.parse(body.subarray(4, headerEnd));
+        const raw = response.headers.get("x-raw-articles") === "1";
+        assert.equal(raw, !opaqueNames);
+        const envelope = raw ? header.batch : header;
+        read = envelope.articles.filter(Boolean).length;
+      }
       return { status: response.status, read, asked: asked.slice(before).map((line) => line.split(" ")[0]) };
     };
     const used = async () => (await articles.fetch("https://articles.internal/fixture-used")).json();
@@ -153,6 +161,8 @@ export async function assertArticleBatches(wrangler) {
     await check("settings queries of the first and the next batch", [cold.queries, warm.queries], [2, 2]);
 
     for (const route of Object.keys(routes)) {
+      await run("a", first);
+      await check(`${route}, caller accepts opaque names`, send(route, "a", first, { opaqueNames: true }), served("first"));
       for (const [label, change] of Object.entries(stopped)) {
         await run("a", first);
         await check(`${route}, running job`, send(route, "a", first), served("first"));
