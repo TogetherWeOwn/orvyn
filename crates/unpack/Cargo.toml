@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 crc32fast = "1"
-encoding_rs = "0.8"
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 nzb-storage = { path = "../storage" }

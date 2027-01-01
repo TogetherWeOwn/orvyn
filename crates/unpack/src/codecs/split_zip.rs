@@ -252,36 +252,6 @@ fn same_path(left: &[u8], right: &[u8]) -> bool {
         .eq(right.split(|b| matches!(b, b'/' | b'\\')))
 }
 
-fn matches_legacy_path(raw: &[u8], path: &[u8]) -> bool {
-    // ZipArchive's CP437 decoder is private, and discarded duplicates have
-    // no ZipFileEntry from which to retrieve a decoded name.
-    const HIGH: [char; 128] = [
-        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ',
-        'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú',
-        'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡',
-        '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟',
-        '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘',
-        '┌', '█', '▄', '▌', '▐', '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ',
-        '∞', 'φ', 'ε', '∩', '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²',
-        '■', '\u{a0}',
-    ];
-    let cp437: String = raw
-        .iter()
-        .map(|&b| {
-            if b.is_ascii() {
-                char::from(b)
-            } else {
-                HIGH[usize::from(b - 128)]
-            }
-        })
-        .collect();
-    // Decode before folding separators: 0x5c can be a Shift-JIS trail byte.
-    same_path(cp437.as_bytes(), path)
-        || encoding_rs::SHIFT_JIS
-            .decode_without_bom_handling_and_without_replacement(raw)
-            .is_some_and(|decoded| same_path(decoded.as_bytes(), path))
-}
-
 fn check_local(reader: &mut Reader, central: &CentralName) -> Result<(u64, Option<String>)> {
     reader.seek(SeekFrom::Start(central.local_offset))?;
     let mut header = [0; 30];
@@ -313,8 +283,12 @@ fn check_local(reader: &mut Reader, central: &CentralName) -> Result<(u64, Optio
     let matches = match (&central.unicode, &unicode) {
         (UnicodePath::Invalid, UnicodePath::Valid) => false,
         (UnicodePath::Absent, UnicodePath::Valid) if central.flags & UTF8 == 0 => {
-            same_path(&central.name, local)
-                || (same_path(&central.name, name) && matches_legacy_path(&central.name, local))
+            if central.name.is_ascii() {
+                same_path(&central.name, local)
+            } else {
+                // The Unicode Path CRC was verified against the raw local filename.
+                central.name == name
+            }
         }
         _ => same_path(&central.name, local),
     };

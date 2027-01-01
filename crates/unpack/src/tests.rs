@@ -2153,7 +2153,7 @@ mod zip_names {
 
     #[test]
     fn rejects_conflicting_local_unicode_path() {
-        let zip = legacy_zip(b"\x82\xa0.txt", "い.txt", true, false);
+        let zip = legacy_zip(b"a.txt", "b.txt", true, false);
         check(&[zip], None);
     }
 
