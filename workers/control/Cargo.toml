@@ -35,7 +35,6 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 crc32fast = "1"
 nzb-core = { path = "../../crates/core" }
 nzb-index = { path = "../../crates/nzb" }
-nzb-transport = { path = "../../crates/transport" }
 roxmltree = "0.21"
 url = "2"
 

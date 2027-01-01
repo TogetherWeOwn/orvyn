@@ -23,6 +23,7 @@ use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
     nntp::{Error as NntpError, Limits, Request as NntpRequest, Response as NntpResponse},
     workers::{Client, ConnectionLimit, Error as ConnectError},
+    yenc,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,7 +33,6 @@ use wasm_bindgen::prelude::*;
 use worker::{durable_object, DurableObject};
 use worker::{Delay, Env, Fetcher, Method, Request, Response, Result, State};
 
-mod decode;
 mod provider_gate;
 
 use crate::{
@@ -2462,7 +2462,13 @@ impl BatchBody {
 }
 
 fn decode(body: &[u8]) -> std::result::Result<Article, observability::ArticleRejection> {
-    let decoded = decode::decode(body, (PART_SIZE as u64) * 10_000)?;
+    let decoded =
+        yenc::decode_article(body, (PART_SIZE as u64) * 10_000).map_err(|reason| match reason {
+            yenc::Rejection::Checksum => observability::ArticleRejection::Checksum,
+            yenc::Rejection::Size => observability::ArticleRejection::Size,
+            yenc::Rejection::Framing => observability::ArticleRejection::Framing,
+            yenc::Rejection::Name => observability::ArticleRejection::Name,
+        })?;
     Ok(Article {
         meta: ArticleMeta {
             name: decoded.name,
@@ -2472,7 +2478,7 @@ fn decode(body: &[u8]) -> std::result::Result<Article, observability::ArticleRej
             crc32: Some(decoded.info.crc32),
             file_crc32: decoded.info.file_crc32,
         },
-        body: decoded.decoded,
+        body: decoded.body,
     })
 }
 
