@@ -58,6 +58,8 @@ pub struct Decoded {
     pub part: Option<u64>,
     /// CRC32 of the decoded bytes, computed whether or not the trailer carries one.
     pub crc32: u32,
+    /// The trailer carries that CRC32, or the poster gave it as the one of the file.
+    pub checked: bool,
     /// CRC32 of the whole file, when a multipart trailer has it.
     pub file_crc32: Option<u32>,
 }
@@ -218,13 +220,15 @@ fn decode_body<'a>(
             return Err(Error::Checksum { expected, actual });
         }
     }
+    let file_crc32 = part.and(field(trailer, b"crc32=")).and_then(crc32);
     Ok(Decoded {
         bytes_written,
         file_size,
         offset,
         part,
         crc32: actual,
-        file_crc32: part.and(field(trailer, b"crc32=")).and_then(crc32),
+        checked: checksum.is_some() || file_crc32 == Some(actual),
+        file_crc32,
     })
 }
 
@@ -368,6 +372,7 @@ mod tests {
                         offset,
                         part,
                         crc32: 0xcbf4_3926,
+                        checked: true,
                         file_crc32: None,
                     }
                 );
@@ -487,6 +492,7 @@ mod tests {
                 offset: 0,
                 part: None,
                 crc32: 0x2905_8c73,
+                checked: true,
                 file_crc32: None,
             }
         );
@@ -521,6 +527,7 @@ mod tests {
                 offset: 9,
                 part: Some(2),
                 crc32: 0xcbf4_3926,
+                checked: true,
                 file_crc32: Some(0x0bad_cafe),
             }
         );
@@ -531,6 +538,14 @@ mod tests {
             .replace("0badcafe", "none");
         let (_, info) = decode_owned(odd.as_bytes()).unwrap();
         assert_eq!((info.crc32, info.file_crc32), (0xcbf4_3926, None));
+        // The checksum of the whole file does not check the part.
+        let bare = String::from_utf8(input.to_vec())
+            .unwrap()
+            .replace("pcrc32=cbf43926 ", "");
+        assert!(!decode_owned(bare.as_bytes()).unwrap().1.checked);
+        // Some posters give the checksum of the part in its place.
+        let own = bare.replace("0badcafe", "cbf43926");
+        assert!(decode_owned(own.as_bytes()).unwrap().1.checked);
         assert_eq!(decode(input, &mut output[..8]), Err(Error::Output));
         let bad_crc = b"=ybegin size=1 name=x\nA\n=yend size=1 crc32=00000000";
         assert!(matches!(

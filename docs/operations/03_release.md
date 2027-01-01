@@ -4,7 +4,9 @@ How Orvyn ships. A merge to `main` changes nothing in production; a maintainer s
 
 ## Deploying
 
-A pull request merges only when the required `Check` is green and review is done. Start a deploy of the head of `main` once its own `Check` is green:
+A pull request merges only when the required `Check` is green and review is done. Start a deploy of the head of `main` once its own `Check` is green.
+
+Before the first deploy that contains #329, [empty the queue](./01_control-worker.md#deploying-the-par2-check-for-the-first-time). Nothing in the workflow checks this. Then run:
 
 ```sh
 gh workflow run deploy-production.yml --ref main
@@ -121,6 +123,7 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
   - **A live version fails, whatever its share.** Do not roll back to the target yet, even if it passes. [Get back to a marked version](#getting-back-to-a-marked-version) first, which puts a bridge live. If only a variable or secret edit removed the message, follow [that case](#lease-reports) instead.
 - Or merge a revert and deploy it. Check the resulting commit first, and do not merge a revert that fails. A revert of the change that made deploys manual (#417) brings back the deploy on every merge, so first run `gh workflow disable deploy-production.yml`.
 - `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
+- Do not go back to a version from before the PAR2 check (#329) while any job waits or runs, by hand or with a revert. That version can damage files on its own, so fix forward or follow [the steps for it](./01_control-worker.md#going-back-past-the-par2-check).
 - Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Articles has a [rollback floor](#lease-reports): do not take it back to a version without `lease-reports=1`.
 - `wrangler rollback` does not change `deploy / production` statuses. Nightly and manually dispatched stable version tags follow the newest commit whose latest production deploy status is `success`. If a retry of the same commit posts `failure`, it supersedes the earlier success, so tags may follow an older eligible commit. Verify the serving version separately for each Worker with `wrangler deployments status -c <config>`. Hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.
@@ -293,6 +296,8 @@ This does not undo what unmarked objects do until they restart, as [above](#leas
 ### Going back past the lane fix
 
 Before the `/lane-articles` route in `workers/control/src/download.rs`, a job could stay at `Downloading` for good: three download lanes in one isolate block each other, and the provider object keeps counting a batch that an aborted lane never read.
+
+A version from before this fix is also from before the PAR2 check (#329). Once #329 has been live, follow [the steps for that](./01_control-worker.md#going-back-past-the-par2-check) too. The older Control then runs no job, so leave out the test job below.
 
 First set a speed limit above your line speed on the dashboard, such as `1000000` (KiB/s), and keep it for as long as the older version runs. With any limit a job downloads with one reader and no lanes, in every version. Articles stays at or above its [rollback floor](#lease-reports), so only Control goes back:
 

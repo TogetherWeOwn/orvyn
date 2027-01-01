@@ -112,7 +112,7 @@ export async function assertConnectionLimit(wrangler, refused = false) {
       process.stdout.write(`${name}: ${status} in ${took.toFixed(1)} s, ${JSON.stringify(seen)} ${message}\n`);
       assert.equal(status, "Completed", `${name}: ${message} ${JSON.stringify(seen)}`);
       for (const letter of FILES) {
-        const object = await bucket.get(`tv/${name}-${id}/${name}-${letter}.bin`);
+        const object = await bucket.get(`tv/${name}-${id}-1/${name}-${letter}.bin`);
         assert.deepEqual(Buffer.from(await object.arrayBuffer()), Buffer.alloc(ARTICLES * 1000, letter), `${name}: ${letter} is exact`);
       }
       return seen;

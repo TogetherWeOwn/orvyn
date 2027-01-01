@@ -73,7 +73,7 @@ pub fn probe_volume<R: Read + Seek>(reader: &mut R) -> RarResult<VolumeProbe> {
 /// Probe a RAR5 volume.
 fn probe_rar5<R: Read + Seek>(reader: &mut R) -> RarResult<VolumeProbe> {
     // Parse headers without password (encrypted headers will be detected and reported).
-    let parsed = match crate::header::parse_all_headers(reader, None) {
+    let parsed = match crate::header::parse_headers_for_probe(reader) {
         Ok(p) => p,
         Err(RarError::EncryptedArchive) => {
             return Ok(VolumeProbe {
