@@ -685,7 +685,7 @@ pub struct ProviderConnections {
     /// A list, because an object has few endpoints and a map makes the Worker larger.
     sessions: RefCell<Vec<(String, u16, Weak<CancellationToken>)>>,
     idle: RefCell<Vec<IdleSession>>,
-    idle_alarm: futures_util::lock::Mutex<Option<u64>>,
+    idle_alarm: Mutex<IdleAlarm>,
     /// Connections the running batches may open or have open.
     promised: Rc<Cell<usize>>,
     /// The original object's ledger of connections leased to lane objects.
@@ -714,6 +714,12 @@ pub struct ProviderConnections {
     leasing: Rc<Cell<usize>>,
 }
 
+#[derive(Default)]
+struct IdleAlarm {
+    scheduled: Option<u64>,
+    earliest: u64,
+}
+
 struct IdleSession {
     server: config::Server,
     client: Client,
@@ -733,7 +739,7 @@ impl DurableObject for ProviderConnections {
             connection_peaks: RefCell::default(),
             sessions: RefCell::default(),
             idle: RefCell::default(),
-            idle_alarm: futures_util::lock::Mutex::new(None),
+            idle_alarm: Mutex::default(),
             promised: Rc::new(Cell::new(0)),
             leases: RefCell::default(),
             sockets_open: Cell::new(false),
@@ -1021,8 +1027,9 @@ impl ProviderConnections {
         let settings =
             config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
         let settings = settings.await;
-        if !matches!(settings, Ok(Some(_))) {
-            // This batch opens no socket after all.
+        // The last read also covers a kept socket, which skips the check
+        // after waiting for a new connection. Retry with a consistent policy.
+        if !matches!(&settings, Ok(Some((_, verified))) if verified == &current) {
             drop(promise);
             self.forget_sockets().await?;
             settings?;
@@ -1268,12 +1275,9 @@ impl ProviderConnections {
             return answer;
         }
         if !idle.is_empty() {
-            let mut scheduled = self.idle_alarm.lock().await;
+            let mut alarm = self.idle_alarm.lock().await;
             let expires = worker::Date::now().as_millis() + hold_ms;
-            if self
-                .schedule_idle_alarm(&mut scheduled, expires)
-                .await
-                .is_ok()
+            if self.schedule_idle_alarm(&mut alarm, expires).await.is_ok()
                 && !session.is_cancelled()
             {
                 self.idle
@@ -1375,21 +1379,22 @@ impl ProviderConnections {
 
     async fn expire_idle(&self) -> Result<Response> {
         self.load().await?;
-        let mut scheduled = self.idle_alarm.lock().await;
+        let mut alarm = self.idle_alarm.lock().await;
         let now = worker::Date::now().as_millis();
-        if scheduled.is_some_and(|due| due <= now) {
-            *scheduled = None;
-        }
+        // A late delivery can be just before the next tick. Keep this floor
+        // even if the last socket closes and a later batch arms the alarm.
+        alarm.scheduled = None;
+        alarm.earliest = now.saturating_add(shards::IDLE_CLOSE_MS);
         let next = {
             let mut idle = self.idle.borrow_mut();
             idle.retain(|entry| entry.expires > now);
             idle.iter().map(|entry| entry.expires).min()
         };
         if let Some(next) = next {
-            self.schedule_idle_alarm(&mut scheduled, next).await?;
+            self.schedule_idle_alarm(&mut alarm, next).await?;
             return Response::empty();
         }
-        drop(scheduled);
+        drop(alarm);
         self.closed_to(0).await;
         self.forget_sockets().await?;
         Response::empty()
@@ -1512,19 +1517,19 @@ impl ProviderConnections {
         None
     }
 
-    async fn schedule_idle_alarm(&self, scheduled: &mut Option<u64>, due: u64) -> Result<()> {
+    async fn schedule_idle_alarm(&self, alarm: &mut IdleAlarm, due: u64) -> Result<()> {
         // Coalesce close alarms while keeping the original per-connection expiry for reuse.
-        let due = shards::idle_close_tick(due);
-        if scheduled.is_some_and(|when| when <= due) {
+        let due = shards::idle_close_tick(due).max(alarm.earliest);
+        if alarm.scheduled.is_some_and(|when| when <= due) {
             return Ok(());
         }
         let storage = self.state.storage();
         if let Some(when) = storage
             .get_alarm()
             .await?
-            .filter(|when| *when <= due as i64)
+            .filter(|when| (alarm.earliest as i64..=due as i64).contains(when))
         {
-            *scheduled = Some(when as u64);
+            alarm.scheduled = Some(when as u64);
             return Ok(());
         }
         storage
@@ -1532,7 +1537,7 @@ impl ProviderConnections {
                 due.saturating_sub(worker::Date::now().as_millis()),
             ))
             .await?;
-        *scheduled = Some(due);
+        alarm.scheduled = Some(due);
         Ok(())
     }
 

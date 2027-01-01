@@ -133,11 +133,12 @@ export class ProviderConnections extends DurableObject {
       await this.ctx.storage.sync();
       this.ctx.abort("fixture restart");
     }
-    if (pathname === "/fixture-alarm") {
+    if (pathname === "/fixture-due") return Response.json(alarms.get(String(this.ctx.id)) ?? null);
+    if (pathname === "/fixture-alarm" || pathname === "/fixture-expire") {
       const due = alarms.get(String(this.ctx.id));
       if (due === undefined) return Response.json(false);
       alarms.delete(String(this.ctx.id));
-      clock = Math.max(clock, due);
+      if (pathname === "/fixture-alarm") clock = Math.max(clock, due);
       await this.provider.alarm();
       return Response.json(true);
     }
@@ -150,6 +151,6 @@ export default {
     const { pathname } = new URL(request.url);
     if (pathname === "/advance") clock += Number(await request.text());
     if (pathname === "/watch-poll") watchPoll = true;
-    return Response.json({ connects, faults });
+    return Response.json({ connects, faults, clock });
   },
 };

@@ -11,10 +11,14 @@ pub const POOL: u16 = 4;
 /// cooldown set elsewhere takes to reach it.
 pub const LEASE_MS: u64 = 1_000;
 
+/// Minimum time between idle close alarms for one object.
+pub const IDLE_CLOSE_MS: u64 = 6_000;
+
 /// The alarm times used to close idle connections in groups.
 pub fn idle_close_tick(expires: u64) -> u64 {
-    const WINDOW_MS: u64 = 6_000;
-    expires.div_ceil(WINDOW_MS).saturating_mul(WINDOW_MS)
+    expires
+        .div_ceil(IDLE_CLOSE_MS)
+        .saturating_mul(IDLE_CLOSE_MS)
 }
 
 /// The objects that read for `share` concurrent lanes, or zero when the original object reads

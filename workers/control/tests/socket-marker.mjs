@@ -98,6 +98,7 @@ export async function assertSocketMarker(wrangler) {
     const fixture = (path, body) => within(
       worker.fetch(`https://fixture.internal/${path}`, { method: "POST", body }).then((reply) => reply.json()), `fixture ${path}`);
     const advance = (ms) => fixture("advance", String(ms));
+    const clock = async () => (await fixture("")).clock;
 
     const wrong = [];
     const check = (label, actual, expected) => {
@@ -137,11 +138,13 @@ export async function assertSocketMarker(wrangler) {
         run,
         request,
         send: async (count) => (await request(count)).status,
-        save: (policy) => db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1")
-          .bind(seal({ servers: [{ ...server, policy: { ...server.policy, ...policy } }] })).run(),
+        save: (policy, enabled = true) => db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1")
+          .bind(seal({ servers: [{ ...server, enabled, policy: { ...server.policy, ...policy } }] })).run(),
         checks: () => checks.get(id.toString()) ?? 0,
         faults: async () => (await fixture("")).faults[id.toString()] ?? [],
         marked: async () => JSON.parse((await call("fixture-marked")).body),
+        due: async () => JSON.parse((await call("fixture-due")).body),
+        expire: async () => JSON.parse((await call("fixture-expire")).body),
         alarm: async () => JSON.parse((await call("fixture-alarm")).body),
         restart: () => assert.rejects(call("fixture-restart"), /fixture restart/),
         connects: async () => (await fixture("")).connects[host] ?? 0,
@@ -206,6 +209,100 @@ export async function assertSocketMarker(wrangler) {
       statuses.push(await target.send());
       check(`${label}, batches after the restart`, statuses, [429, 429, 200]);
     };
+
+    // Deliver the 6 s alarm just before the renewed socket expires. Keep sending
+    // batches every 4 s, delivering subsequent alarms on time, even between batches.
+    {
+      const target = await provider("original", "staggered", 1);
+      await target.save({ reuse_connections: false });
+      const start = Math.ceil(await clock() / 6_000) * 6_000;
+      const until = async (at) => advance(start + at - await clock());
+      const alarms = [];
+      const fire = async () => {
+        assert.equal(await target.alarm(), true);
+        alarms.push(await clock() - start);
+      };
+      for (const at of [0, 4_000, 7_000]) {
+        await until(at);
+        assert.equal(await target.send(), 200);
+      }
+      assert.equal(await target.due(), start + 6_000);
+      await until(11_999);
+      await fire();
+      for (let at = 12_000; at <= 72_000; at += 4_000) {
+        const due = await target.due();
+        if (due !== null && due <= start + at) await fire();
+        await until(at);
+        assert.equal(await target.send(), 200);
+      }
+      // Deliver late again, this time with no replacement client until after
+      // the close. A new batch would otherwise arm the next tick just 5 s later.
+      await until(85_000);
+      await fire();
+      assert.equal(await target.due(), null);
+      assert.equal(await target.send(), 200);
+      await fire();
+      check("after the last close", [await target.marked(), await target.due()], [false, null]);
+      for (let i = 10; i < alarms.length; i++) {
+        assert.ok(alarms[i] - alarms[i - 10] >= 60_000, `rolling minute: ${alarms}`);
+      }
+      assert.deepEqual(alarms.slice(0, 2), [11_999, 17_999]);
+      assert.ok(alarms.every((at, i) => !i || at - alarms[i - 1] >= 6_000), `alarm spacing: ${alarms}`);
+    }
+
+    // Run expiry early, just before each cutoff, and late after the replacement.
+    // Neither changes the last millisecond in which a socket can be reused.
+    for (const hold of [5_000, 30_000]) {
+      const target = await provider("original", `cutoff-${hold}`, 1);
+      await target.save({ reuse_connections: hold === 30_000 });
+      for (let i = 0; i < 2; i++) {
+        assert.equal(await target.send(), 200);
+        await advance(hold - 1);
+        assert.equal(await target.expire(), true);
+        assert.equal(await target.due(), await clock() + 6_000);
+        assert.equal(await target.send(), 200);
+        assert.equal(await target.connects(), 2 * i + 1);
+        await advance(hold);
+        assert.equal(await target.send(), 200);
+        assert.equal(await target.connects(), 2 * i + 2);
+        await advance(hold + 6_000);
+        assert.equal(await target.expire(), true);
+        assert.equal(await target.marked(), false);
+        assert.equal(await target.alarm(), false);
+      }
+    }
+
+    // The last settings read happens after the waiter picks up the reader's
+    // policy. Changing that policy again must also stop a reused connection.
+    for (const disable of [false, true]) {
+      const label = disable ? "disabled before reuse" : "stable before reuse";
+      const target = await provider("original", `reuse-wait-${disable}`, 1);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const reader = await read(target);
+        await target.save({ timeout_seconds: 10 });
+        const waiting = gate();
+        on.waiting = waiting.resolve;
+        await fixture("watch-poll");
+        const [last] = hold(target, 1, 2);
+        const late = target.send();
+        await reach(waiting.promise, late, label);
+        delete on.waiting;
+        await target.save({ timeout_seconds: 30 });
+        reader.go();
+        check(`${label}, reader`, await reader.answer, 200);
+        await reach(last.reached.promise, late, label);
+        let bodies = 0;
+        on.body = () => { bodies++; };
+        if (disable) await target.save({ timeout_seconds: 30 }, false);
+        last.go.resolve();
+        check(`${label}, status and reads`, [await late, bodies], disable ? [409, 0] : [200, 1]);
+        delete on.body;
+        delete on.check;
+        if (disable) await target.save({ timeout_seconds: 30 });
+        check(`${label}, next batch`, await target.send(), 200);
+        if (!disable) check(`${label}, total dials`, await target.connects(), 1);
+      }
+    }
 
     // The first wait refreshes the live policy. The socket left by the reader
     // has a different timeout, so the next batch must also wait for its close.
