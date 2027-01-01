@@ -150,6 +150,7 @@ async fn check_read_bounds_block_size() {
         ("largest", u64::MAX - 3, false),
     ] {
         let par2_bytes = single_block_par2(b"one.bin", b"12345", block_size);
+        let set_id = nzb_par2::probe_set_id(&par2_bytes).unwrap();
         run_job(&storage, &storage, job_id, &cancel, async |job| {
             let vol = job
                 .stage("bounds.par2", stream::iter([Ok(par2_bytes)]))
@@ -157,7 +158,7 @@ async fn check_read_bounds_block_size() {
             let vols = [&vol];
             for res in [
                 RecoverySet::read(&storage, &vols, &cancel).await,
-                RecoverySet::read_index(&storage, &vol, &cancel).await,
+                RecoverySet::read_set(&storage, set_id, &vols, &cancel).await,
             ] {
                 match res {
                     Ok(set) => assert!(accepted && set.block_size() == block_size, "{block_size}"),

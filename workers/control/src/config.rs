@@ -158,13 +158,21 @@ impl Default for DownloadPolicy {
     }
 }
 
+/// The age of a post in started days, 0 when its date is unknown. Retention limits are whole
+/// days, so every provider treats posts of the same age alike.
+pub fn age_days(posted_at: u64, now_ms: u64) -> u64 {
+    if posted_at == 0 {
+        0
+    } else {
+        (now_ms / 1000).saturating_sub(posted_at).div_ceil(86_400)
+    }
+}
+
 impl ProviderPolicy {
     pub fn eligible(&self, posted_at: u64, now_ms: u64) -> bool {
-        let now = now_ms / 1000;
-        self.expires_at.is_none_or(|expiry| now < expiry)
+        self.expires_at.is_none_or(|expiry| now_ms / 1000 < expiry)
             && (self.retention_days == 0
-                || posted_at == 0
-                || now.saturating_sub(posted_at) <= u64::from(self.retention_days) * 86_400)
+                || age_days(posted_at, now_ms) <= u64::from(self.retention_days))
     }
 
     fn valid(&self) -> bool {

@@ -881,7 +881,7 @@ async fn send_notification(
 }
 
 pub fn job_payload(job: &Job, settings: &Settings, finished: u64) -> Value {
-    let output_prefix = job.output_prefix.as_deref().or_else(|| {
+    let output_prefix = job.output_folder().or_else(|| {
         job.output
             .as_deref()?
             .strip_prefix(settings.completed_path.trim_end_matches('/'))?

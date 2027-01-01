@@ -80,7 +80,7 @@ impl Pipeline {
             .map_err(storage_error)?;
             let final_journal = FinalJournal {
                 db: context.db,
-                job_id: context.id,
+                job: context.job,
             };
             let mut published = false;
             for (position, file) in retained {
@@ -93,6 +93,7 @@ impl Pipeline {
                 let artifact = staging
                     .artifact(&file.scope, &file.key, file.bytes)
                     .unwrap_or(Err(StorageError::ForeignArtifact))
+                    .map(|staged| staged.with_etag(file.etag()))
                     .map_err(storage_error)?;
                 artifact
                     .publish_journaled(
@@ -105,14 +106,7 @@ impl Pipeline {
                     .await
                     .map_err(storage_error)?;
                 crate::meter::output(file.bytes);
-                context
-                    .db
-                    .sql(
-                        "DELETE FROM final_uploads WHERE job_id = ? AND object_key = ?",
-                        &[context.id.into(), key.as_str().into()],
-                    )?
-                    .run()
-                    .await?;
+                context.db.set_upload(context.id, &key, None).await?;
                 published = true;
             }
             Ok(published)
