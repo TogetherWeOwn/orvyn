@@ -43,7 +43,7 @@ To deploy by hand in an emergency, first check the live Articles version and the
 Set the following values before running the commands.
 
 - `commit` is the full SHA of the reviewed commit.
-- `env` stays empty for production. For a staging copy, set it to `staging` and use the staging names.
+- `env` stays empty for production. For a staging copy, set it to `staging` in both the linked Articles version check and the deploy block below, and use the staging names.
 - Check the production UUID below against `DB` in the reviewed `workers/control/wrangler.toml`. For staging, set `staging_database` to the UUID in the staging provisioning record. Stop if that record is missing or disagrees with the target. Never copy the UUID from the command you are checking. Because checked-in `[env.staging]` omits `database_id`, the staging path renders temporary git-ignored configs under `workers/control/wrangler.preview.recovery-*.toml` with `database_id` set to `staging_database` and removes them on exit.
 - `first` stays `no`. Set it to `yes` only when you know that the account does not have all of these Workers yet.
 
