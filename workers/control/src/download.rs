@@ -23,7 +23,6 @@ use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
     nntp::{Error as NntpError, Limits, Request as NntpRequest, Response as NntpResponse},
     workers::{Client, ConnectionLimit, Error as ConnectError},
-    yenc,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,6 +32,7 @@ use wasm_bindgen::prelude::*;
 use worker::{durable_object, DurableObject};
 use worker::{Delay, Env, Fetcher, Method, Request, Response, Result, State};
 
+mod decode;
 mod provider_gate;
 
 use crate::{
@@ -370,7 +370,7 @@ impl RawEnvelope {
         observability::ArticleBatchOutcome {
             missing: (self.counters.articles_missing as usize).min(count),
             provider_errors: self.batch.errors.len().min(count),
-            rejected_yenc: 0,
+            ..observability::ArticleBatchOutcome::default()
         }
     }
 }
@@ -519,13 +519,16 @@ async fn decode_batch(
                 }
                 BodyStream::Chunks(_) => decode(&payload.part(len).await?),
             };
-            if let Some(article) = article {
-                envelope.articles[position] = Some(article.meta);
-                output.push(article.body);
-                counters.articles_ok += 1;
-            } else {
-                counters.errors += 1;
-                outcome.rejected_yenc += 1;
+            match article {
+                Ok(article) => {
+                    envelope.articles[position] = Some(article.meta);
+                    output.push(article.body);
+                    counters.articles_ok += 1;
+                }
+                Err(reason) => {
+                    counters.errors += 1;
+                    outcome.record_rejection(reason);
+                }
             }
         }
     }
@@ -1316,14 +1319,15 @@ impl ProviderConnections {
             .filter_map(|(index, len)| len.map(|_| index));
         let decoded = positions
             .zip(output)
-            .filter_map(|(index, body)| {
-                if let Some(article) = decode(&body) {
+            .filter_map(|(index, body)| match decode(&body) {
+                Ok(article) => {
                     envelope.articles[index] = Some(article.meta);
                     counters.articles_ok += 1;
                     Some(article.body)
-                } else {
+                }
+                Err(reason) => {
                     counters.errors += 1;
-                    outcome.rejected_yenc += 1;
+                    outcome.record_rejection(reason);
                     None
                 }
             })
@@ -2457,30 +2461,18 @@ impl BatchBody {
     }
 }
 
-fn decode(body: &[u8]) -> Option<Article> {
-    let begin = yenc::begin(body)?;
-    let name = String::from_utf8_lossy(begin.filename()?).into_owned();
-    if name.len() > 240
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-        || matches!(name.as_str(), "." | "..")
-    {
-        return None;
-    }
-    let (decoded, info) = begin.decode_owned().ok()?;
-    if info.file_size > (PART_SIZE as u64) * 10_000 {
-        return None;
-    }
-    Some(Article {
+fn decode(body: &[u8]) -> std::result::Result<Article, observability::ArticleRejection> {
+    let decoded = decode::decode(body, (PART_SIZE as u64) * 10_000)?;
+    Ok(Article {
         meta: ArticleMeta {
-            name,
-            offset: info.offset,
-            size: info.file_size,
-            bytes: info.bytes_written,
-            crc32: Some(info.crc32),
-            file_crc32: info.file_crc32,
+            name: decoded.name,
+            offset: decoded.info.offset,
+            size: decoded.info.file_size,
+            bytes: decoded.info.bytes_written,
+            crc32: Some(decoded.info.crc32),
+            file_crc32: decoded.info.file_crc32,
         },
-        body: decoded,
+        body: decoded.decoded,
     })
 }
 
@@ -2600,7 +2592,7 @@ impl LaneProvider {
             .enumerate()
             .map(|(index, len)| {
                 if len.is_some() {
-                    let article = output.next().and_then(|body| decode(&body));
+                    let article = output.next().and_then(|body| decode(&body).ok());
                     if let Some(article) = article {
                         counters.articles_ok += 1;
                         return Reply::Received(Fetched::Body(article));
