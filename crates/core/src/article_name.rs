@@ -155,6 +155,10 @@ pub struct ArticleMeta {
     pub bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
+    /// The article matched a checksum that its poster gave it. In `Cursor::meta`, every article
+    /// of the file so far did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
     /// The checksum of the whole file, when the poster gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_crc32: Option<u32>,
@@ -213,6 +217,7 @@ mod tests {
             size: 20_000,
             bytes: 10_000,
             crc32: Some(123),
+            checked: false,
             file_crc32: None,
         }
     }
@@ -356,6 +361,7 @@ mod tests {
             size: 20_000,
             bytes: 10_000,
             crc32: None,
+            checked: false,
             file_crc32: None,
         };
         let same = ArticleMeta {

@@ -1,10 +1,14 @@
 #![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
 
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use futures_util::stream;
 use nzb_storage::{
-    ByteStream, CleanupJournal, MultipartStore, Part, RangeStore, Result, StagingStore,
+    check_etag, ByteStream, CleanupJournal, MultipartStore, Part, RangeStore, Result, StagingStore,
     StorageError, MAX_RANGE_BYTES,
 };
 
@@ -15,7 +19,18 @@ pub struct Memory {
     records: RefCell<BTreeMap<String, Option<String>>>,
 }
 
+fn etag(object: &[u8]) -> String {
+    let mut hasher = DefaultHasher::new();
+    object.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
+
 impl Memory {
+    #[allow(dead_code, reason = "only the archive tests replace an object")]
+    pub fn put(&self, key: &str, object: Vec<u8>) {
+        self.objects.borrow_mut().insert(key.to_owned(), object);
+    }
+
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         self.objects.borrow().get(key).cloned()
     }
@@ -45,7 +60,7 @@ impl MultipartStore for Memory {
 
     /// Assemble the listed parts as R2 does: numbered, with equal sizes of
     /// at least 5 MiB except the last.
-    async fn complete(&self, key: &str, _: &str, parts: &[Part]) -> Result<()> {
+    async fn complete(&self, key: &str, _: &str, parts: &[Part]) -> Result<String> {
         let mut uploaded = self.uploads.borrow_mut().remove(key).unwrap();
         assert_eq!(parts.len(), uploaded.len(), "every uploaded part is listed");
         let size = uploaded.values().next().map_or(0, Vec::len);
@@ -59,8 +74,9 @@ impl MultipartStore for Memory {
             }
             object.extend(bytes);
         }
+        let etag = etag(&object);
         self.objects.borrow_mut().insert(key.to_owned(), object);
-        Ok(())
+        Ok(etag)
     }
 
     async fn abort(&self, key: &str, _: &str) -> Result<()> {
@@ -75,9 +91,9 @@ impl MultipartStore for Memory {
 }
 
 impl StagingStore for Memory {
-    async fn read(&self, key: &str) -> Result<ByteStream<'_>> {
+    async fn read(&self, key: &str) -> Result<(String, ByteStream<'_>)> {
         let data = self.get(key).ok_or(StorageError::MissingObject)?;
-        Ok(Box::pin(stream::iter([Ok(data)])))
+        Ok((etag(&data), Box::pin(stream::iter([Ok(data)]))))
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -97,6 +113,17 @@ impl RangeStore for Memory {
                 expected: length as u64,
                 actual: data.len().saturating_sub(offset as usize) as u64,
             })
+    }
+
+    async fn read_staged(
+        &self,
+        key: &str,
+        staged: Option<&str>,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        check_etag(staged, &etag(&self.get(key).unwrap_or_default()))?;
+        self.read_range(key, offset, length).await
     }
 }
 

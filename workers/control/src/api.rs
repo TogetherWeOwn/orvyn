@@ -1766,7 +1766,7 @@ fn sort_preview(
         sort.as_ref(),
         directory,
         &title,
-        "job-0000000000000000000000",
+        "job-0000000000000000000000-1",
     );
     let mut path = format!("{}/{root}", settings.completed_path.trim_end_matches('/'));
     if !filename.is_empty() {
@@ -2502,10 +2502,10 @@ fn queue_slot(job: &Job, paused: bool, rate: u64) -> Value {
 fn history_slot(job: &Job) -> Value {
     let failure = job.failure_message().unwrap_or("");
     let path = job.output.as_deref().unwrap_or("");
-    let file = job.single_output_key.as_deref().and_then(|key| {
-        key.strip_prefix(job.output_prefix.as_deref()?)?
-            .strip_prefix('/')
-    });
+    let file = job
+        .single_output_key
+        .as_deref()
+        .and_then(|key| key.strip_prefix(job.output_folder()?)?.strip_prefix('/'));
     let storage = match file {
         Some(name) if !path.is_empty() && job.state == "completed" => format!("{path}/{name}"),
         _ => path.to_owned(),
