@@ -788,25 +788,20 @@ impl ProviderConnections {
         if self.settling() && !matches!(path.as_str(), "/provider" | "/satellite" | "/lease") {
             return Response::error("Provider is busy", 429);
         }
-        if request.method() == Method::Post && request.path() == "/provider" {
+        if request.method() == Method::Post && matches!(path.as_str(), "/provider" | "/satellite") {
             let bytes = bounded(request.stream()?, 1024).await?;
             let command =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
-            return self.manage(command, Some(&bytes)).await;
+            let forward = (path == "/provider").then_some(bytes.as_slice());
+            return self.manage(command, forward).await;
         }
-        if request.method() == Method::Post && request.path() == "/satellite" {
-            let bytes = bounded(request.stream()?, 1024).await?;
-            let command =
-                serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
-            return self.manage(command, None).await;
-        }
-        if request.method() == Method::Post && request.path() == "/lease" {
+        if request.method() == Method::Post && path == "/lease" {
             let bytes = bounded(request.stream()?, 1024).await?;
             let lease =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider lease"))?;
             return self.lease(lease).await;
         }
-        if request.method() == Method::Post && request.path() == "/release" {
+        if request.method() == Method::Post && path == "/release" {
             if self.leasing.get() != 0 {
                 return Response::error("Provider is busy", 429);
             }
@@ -967,6 +962,7 @@ impl ProviderConnections {
         } else {
             current
         };
+        let selected = server;
         let server = server.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let saved = current.saved_server(server);
@@ -1029,7 +1025,13 @@ impl ProviderConnections {
         let settings = settings.await;
         // The last read also covers a kept socket, which skips the check
         // after waiting for a new connection. Retry with a consistent policy.
-        if !matches!(&settings, Ok(Some((_, verified))) if verified == &current) {
+        let can_read = |next: &config::ArticleSettings| {
+            current.same_batch(next, &snapshot, selected)
+                && live
+                    .policy
+                    .eligible(batch.posted_at, worker::Date::now().as_millis())
+        };
+        if !matches!(&settings, Ok(Some((_, verified))) if can_read(verified)) {
             drop(promise);
             self.forget_sockets().await?;
             settings?;
@@ -1049,7 +1051,7 @@ impl ProviderConnections {
                 let ids = &batch.ids[count * lane / lanes..count * (lane + 1) / lanes];
                 let limit = &limit;
                 let reused_peak = &reused_peak;
-                let (second, current, refuse) = (&second, &current, &refuse);
+                let (second, refuse) = (&second, &refuse);
                 let (db, batch, ended, halted) = (&db, &batch, &ended, &halted);
                 async move {
                     let limit = &limit.lane();
@@ -1074,13 +1076,7 @@ impl ProviderConnections {
                             .await?;
                             // A lane shares its batch's cap, route, and accounting.
                             // Retry the whole batch if the live settings changed.
-                            Ok(settings.is_some_and(|(_, refreshed)| {
-                                &refreshed == current
-                                    && live.enabled
-                                    && live
-                                        .policy
-                                        .eligible(batch.posted_at, worker::Date::now().as_millis())
-                            }))
+                            Ok(settings.is_some_and(|(_, refreshed)| can_read(&refreshed)))
                         };
                         match provider_gate::after_slot(
                             second,
@@ -1120,7 +1116,7 @@ impl ProviderConnections {
                             )
                             .await;
                             let answer = match settings {
-                                Ok(Some(_)) if !halted() => {
+                                Ok(Some((_, fresh))) if !halted() && can_read(&fresh) => {
                                     return read_articles(
                                         server, ids, batch.stat, limit, charged, None, keep, halted,
                                     )
@@ -1185,6 +1181,9 @@ impl ProviderConnections {
         {
             usage?;
             // Halted lanes also report a local capacity failure without dialing.
+            // The idle alarm may have run while the replacement was reserved.
+            drop(promise);
+            self.forget_sockets().await?;
             return ended
                 .into_inner()
                 .unwrap_or_else(|| Response::error("Provider is busy", 429));

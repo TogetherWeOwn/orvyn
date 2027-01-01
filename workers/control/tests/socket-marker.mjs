@@ -125,6 +125,8 @@ export async function assertSocketMarker(wrangler) {
       const run = () => db.prepare("UPDATE jobs SET state = 'active', running = 1, started = 1, cleanup = 0, snapshot = ? WHERE id = 'a'")
         .bind(sealed).run();
       let sent = 0;
+      const saveSettings = (settings) => db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1")
+        .bind(seal(settings(server))).run();
       // An object keeps the sockets only of a provider that is still saved.
       await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(sealed).run();
       await run();
@@ -138,8 +140,10 @@ export async function assertSocketMarker(wrangler) {
         run,
         request,
         send: async (count) => (await request(count)).status,
-        save: (policy, enabled = true) => db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1")
-          .bind(seal({ servers: [{ ...server, enabled, policy: { ...server.policy, ...policy } }] })).run(),
+        saveSettings,
+        save: (policy, enabled = true) => saveSettings(() => ({
+          servers: [{ ...server, enabled, policy: { ...server.policy, ...policy } }],
+        })),
         checks: () => checks.get(id.toString()) ?? 0,
         faults: async () => (await fixture("")).faults[id.toString()] ?? [],
         marked: async () => JSON.parse((await call("fixture-marked")).body),
@@ -272,6 +276,62 @@ export async function assertSocketMarker(wrangler) {
       }
     }
 
+    // Save another provider at the final read on both attempts. A spurious
+    // 409 on each would use up the default article retry budget.
+    {
+      const target = await provider("original", "unrelated");
+      const statuses = [];
+      let bodies = 0;
+      on.body = () => { bodies++; };
+      for (const connections of [1, 2]) {
+        const [last] = hold(target, 1, 1);
+        const answer = target.send();
+        await reach(last.reached.promise, answer, "unrelated save");
+        await target.saveSettings(server => ({
+          servers: [{ ...server, host: "other.example.net", connections }, server],
+        }));
+        last.go.resolve();
+        statuses.push(await answer);
+      }
+      delete on.check;
+      delete on.body;
+      check("unrelated saves, statuses, dials and bodies", [statuses, await target.connects(), bodies],
+        [[200, 200], 1, 2]);
+    }
+
+    // The final read must still guard a kept socket, even when time alone
+    // makes the provider ineligible while the database is answering.
+    for (const [action, expected] of Object.entries({
+      cap: 409, proxy: 409, policy: 409, expired: 409, fail: 500, metadata: 200, retries: 200,
+    })) {
+      const target = await provider("original", `last-${action}`);
+      if (action === "expired") await target.save({ expires_at: Math.floor(await clock() / 1000) + 1 });
+      assert.equal(await target.send(), 200);
+      const [last] = hold(target, 1, 1);
+      let bodies = 0;
+      on.body = () => { bodies++; };
+      const answer = target.send();
+      await reach(last.reached.promise, answer, action);
+      if (action === "cap") {
+        // A second endpoint can lower this provider's connection cap.
+        await target.saveSettings(server => ({ servers: [server, { ...server, port: 443, connections: 1 }] }));
+      }
+      if (action === "proxy") await target.saveSettings(server => ({
+        servers: [server], outbound_proxy: { host: "proxy.example.net", port: 1080 },
+      }));
+      if (action === "policy") await target.save({ reuse_connections: false });
+      if (action === "retries") await target.save({ article_attempts: 3 });
+      if (action === "expired") await advance(1000);
+      if (action === "metadata") await target.saveSettings(server => ({
+        servers: [{ ...server, notes: "edited" }], download: { direct_decode: false },
+      }));
+      last.go.resolve(action === "fail" ? "fail" : undefined);
+      check(`${action} before reuse, status, dials and bodies`, [await answer, await target.connects(), bodies],
+        [expected, 1, expected === 200 ? 1 : 0]);
+      delete on.check;
+      delete on.body;
+    }
+
     // The last settings read happens after the waiter picks up the reader's
     // policy. Changing that policy again must also stop a reused connection.
     for (const disable of [false, true]) {
@@ -331,10 +391,67 @@ export async function assertSocketMarker(wrangler) {
         revert ? [409, 1] : [200, 2]);
     }
 
+    // Deliver the last idle alarm while a replacement owns the released slot
+    // but is still checking the job. No socket has opened to arm another alarm.
+    for (const action of ["cancel", "fail", "read", "compete"]) {
+      const label = `alarm during replacement, ${action}`;
+      const cap = action === "compete" ? 2 : 1;
+      const target = await provider("original", `closing-alarm-${action}`, cap);
+      assert.equal(await target.send(cap), 200);
+      await advance(30_000);
+      const closing = gate();
+      const release = gate();
+      let closed = 0;
+      on.closing = () => {
+        if (++closed === cap) closing.resolve();
+        return release.promise;
+      };
+      const answer = target.request();
+      await reach(closing.promise, answer, label);
+      const [last] = hold(target);
+      release.resolve();
+      assert.equal(await reach(last.reached.promise, answer, label), true);
+      delete on.closing;
+      assert.equal(await target.alarm(), true);
+      assert.deepEqual([await target.marked(), await target.due(), await target.connects()], [true, null, cap]);
+
+      let competitor;
+      if (action === "compete") {
+        const [other] = hold(target, 1, 1);
+        const second = target.send();
+        await reach(other.reached.promise, second, label);
+        competitor = { other, second };
+      }
+      if (action === "cancel" || competitor) await stop();
+      last.go.resolve(action === "fail" ? "fail" : undefined);
+      const response = await answer;
+      if (action === "read") {
+        assert.deepEqual([response.status, await target.connects(), await target.marked()], [200, 2, true]);
+        await delayed(label, target);
+        continue;
+      }
+      if (action === "fail") {
+        assert.deepEqual(response, { status: 500, body: "Internal service unavailable" });
+        assert.deepEqual(await target.faults(), [true]);
+      } else {
+        assert.equal(response.status, 409);
+      }
+      if (competitor) {
+        assert.equal(await target.marked(), true);
+        competitor.other.go.resolve();
+        assert.equal(await competitor.second, 409);
+      }
+      check(label, [await target.marked(), await target.connects()], [false, cap]);
+      await target.run();
+      await target.restart();
+      check(`${label}, immediate restart`, await target.send(), 200);
+    }
+
     // Both lanes find expired sockets. Keep each close pending independently.
     for (const [action, expected] of Object.entries({
       cancel: [409, 0, 0],
       change: [409, 0, 0],
+      unrelated: [200, 2, 2],
       busy: [429, 0, 0],
       one: [200, 1, 1],
     })) {
@@ -356,6 +473,10 @@ export async function assertSocketMarker(wrangler) {
       await reach(both.promise, late, action);
       if (action === "cancel") await stop();
       if (action === "change") await target.save({ timeout_seconds: 10 });
+      if (action === "unrelated") {
+        await target.saveSettings(server => ({ servers: [server, { ...server, host: "other.example.net" }] }));
+        closing[1].resolve();
+      }
       if (action !== "busy") closing[0].resolve();
       if (action === "one") await reach(reading.promise, late, action);
       if (action === "busy" || action === "one") await advance(10_000);
