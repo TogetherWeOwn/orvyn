@@ -544,6 +544,7 @@ pub(crate) fn catalog_paths(format: Format, sizes: &[u64], bridge: &Bridge) -> R
 }
 
 fn zip_paths(reader: Reader) -> Result<Vec<String>> {
+    reader.set_catalog_budget(Some((64 * 1024, 16 * 1024 * 1024)))?;
     let (archive, mut names, _) = open_zip(reader)?;
     let mut paths = Vec::new();
     for index in 0..archive.len() {
