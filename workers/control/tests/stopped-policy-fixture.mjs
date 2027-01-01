@@ -62,15 +62,18 @@ export class ProviderConnections extends DurableObject {
     const lease = await request.json();
     const reported = Boolean(lease.failure ?? lease.refused);
     const leased = async () => Number(await this.ctx.storage.get("leases") ?? 0);
+    const fault = reported && JSON.parse(await tell("report"));
     if (reported) {
-      const { cold, failing } = JSON.parse(await tell("report"));
+      const { cold, failing, drop } = fault;
       if (cold) this.provider = new Restarted(this.ctx, this.observed);
       this.database.failing = failing ?? "";
       report = { at: now, before: await leased() };
+      if (drop === "before") throw new Error("report not delivered");
     }
     const response = await this.provider.fetch(new Request(request.url, { method: "POST", body: JSON.stringify(lease) }));
     if (reported) {
       this.database.failing = "";
+      if (fault.drop === "after") throw new Error("report reply lost");
       Object.assign(report, { status: response.status, after: await leased() });
     }
     return response;

@@ -63,6 +63,7 @@ export class ProviderConnections extends DurableObject {
     if (report && this.env.LEGACY_LANE === "1") {
       lease.failure = failure ?? refused;
       delete lease.refused;
+      delete lease.report;
       delete lease.cooldown;
     }
     if (report) this.database.failing = Number(await tell("reporting", {}));

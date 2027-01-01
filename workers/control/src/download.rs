@@ -215,6 +215,10 @@ struct LeaseRequest {
     cap: u8,
     /// Sockets the object has open or is about to open.
     holding: u16,
+    /// Both attempts at a report carry the same ID. Lanes that send it also
+    /// know how to report a cooldown, so its absence is meaningful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<u64>,
     /// An outage, which every version of the original object records. Older lane objects name a
     /// refused login or connection limit here as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -664,6 +668,8 @@ pub struct ProviderConnections {
     promised: Rc<Cell<usize>>,
     /// The original object's ledger of connections leased to lane objects.
     leases: RefCell<shards::Leases>,
+    /// A lane serializes its requests, so only its latest report can be retried.
+    reported: [Cell<Option<u64>>; shards::MAX_SHARDS as usize],
     sockets_open: Cell<bool>,
     /// Until when the provider may still count sockets this object lost all at once.
     settled: Cell<u64>,
@@ -716,6 +722,7 @@ impl DurableObject for ProviderConnections {
             idle_alarm: Mutex::default(),
             promised: Rc::new(Cell::new(0)),
             leases: RefCell::default(),
+            reported: Default::default(),
             sockets_open: Cell::new(false),
             settled: Cell::new(0),
             limited: Cell::default(),
@@ -1596,6 +1603,8 @@ impl ProviderConnections {
             let (key, length) = keys.penalty(policy, failure, LimitScope::Account)?;
             Some((key.to_owned(), length))
         });
+        let report =
+            failure.map(|_| (js_sys::Math::random() * js_sys::Number::MAX_SAFE_INTEGER) as u64);
         let (refused, failure) = match failure.map(|(failure, _)| failure) {
             Some(FailureKind::Other) => (None, Some(FailureKind::Other)),
             refused => (refused, None),
@@ -1608,16 +1617,21 @@ impl ProviderConnections {
             shards: batch.shards,
             cap,
             holding,
+            report,
             failure,
             refused,
             cooldown,
             limited: Some(limited),
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
-        // A call that fails met an original object that was restarting.
-        let mut reply = provider_object(&self.env, server, "lease", &body, 0)
-            .await
-            .map_err(|_| 429u16)?;
+        // A thrown call may have lost the request or just its answer. Retry a report
+        // once with the same identity. A real 429 already acknowledges the report.
+        let send = || provider_object(&self.env, server, "lease", &body, 0);
+        let mut reply = match send().await {
+            Ok(reply) => reply,
+            Err(_) if request.report.is_some() => send().await.map_err(|_| 500u16)?,
+            Err(_) => return Err(429),
+        };
         if reply.status_code() != 200 {
             if reply.headers().has(CONNECTION_LIMIT).unwrap_or(false) {
                 // Only for the answer to this batch, because the next lease tells.
@@ -1670,12 +1684,21 @@ impl ProviderConnections {
         // The failure then needs its own `cooldown` or settings that are still cached to start one.
         let ((snapshot, current, active), refusal) = match settings.await {
             Ok(settings) => (settings, job_stopped()),
+            // The lane saw no penalty. A cached policy could re-enable one.
+            Err(err) if request.report.is_some() && request.cooldown.is_none() => return Err(err),
             Err(err) => (
                 config::ArticleSettings::remembered(request.snapshot.as_deref()),
                 Err(err),
             ),
         };
         let storage = self.state.storage();
+        let reported = &self.reported[usize::from(request.shard - 1)];
+        if request.report.is_some() && reported.get() == request.report {
+            request.failure = None;
+            request.refused = None;
+            request.cooldown = None;
+            request.limited = Some(0);
+        }
         let Some(snapshot) = snapshot.filter(|_| active || request.cooldown.is_none()) else {
             if let Some((key, length)) = &request.cooldown {
                 // The remembered live settings may be old, so they count only after a read.
@@ -1690,6 +1713,7 @@ impl ProviderConnections {
                         .await?;
                 }
             }
+            reported.set(request.report);
             return refusal;
         };
         let server =
@@ -1714,6 +1738,7 @@ impl ProviderConnections {
         if !lowered {
             keys.record(&storage, &live.policy, failure, scope).await?;
         }
+        reported.set(request.report);
         if !active {
             return refusal;
         }
