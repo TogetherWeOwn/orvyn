@@ -1,3 +1,4 @@
+import "./ran.mjs";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
@@ -11,6 +12,7 @@ import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
 import { promisedBytesSmoke } from "./promised-bytes.mjs";
+import { groups, manual, parts as groupParts } from "./groups.mjs";
 import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
@@ -23,7 +25,7 @@ if (process.argv[3] === "paused") {
 }
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "dispatch-window", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "promised-bytes", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
+if (!["all", ...groups, ...Object.keys(groupParts), ...manual].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -6006,17 +6008,13 @@ async function sfvManifestSmoke(bucket, staging, settings) {
   if (standalone) console.log(JSON.stringify({ delayMs: manifestDelayMs, timings, published, verdicts }));
 }
 
-async function parityNameSmoke(bucket, staging, settings) {
-  const saved = settings.output;
-  settings.output = { ...saved, download_all_parity: true, direct_unpack: false, quick_verify: true };
-  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  await save();
+// Adds a job that must complete, and compares the files that it publishes. Its ID goes into `jobs`.
+function publisher(bucket, staging, jobs = []) {
   const digest = (body) => createHash("sha256").update(body).digest("hex");
-  let lastJob;
-  const published = async (name, articles, expected, fields = {}, notice) => {
+  return async (name, articles, expected, fields = {}, notice) => {
     const nzb = Array.isArray(articles) ? index(articles) : articles;
     const id = await addIndex(name, nzb, 0, { pp: "1", ...fields });
-    lastJob = id;
+    jobs.push(id);
     const result = await finished(id);
     assert.equal(result.status, "Completed", `${name}: ${result.fail_message}`);
     if (notice) assert.ok(result.stage_log.some((stage) => stage.actions.includes("notice") && stage.name === notice), name);
@@ -6029,6 +6027,23 @@ async function parityNameSmoke(bucket, staging, settings) {
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
     return actual;
   };
+}
+
+// A PAR2 file that cannot be read, and an archive with a password in an article without a checksum.
+const unreadablePar2 = ["swap.par2", Buffer.alloc(504)];
+function uncheckedEncrypted() {
+  const [name, body] = parts.get("<zip>");
+  parts.set("<parity-blank-index>", unreadablePar2);
+  parts.set("<parity-unchecked-encrypted>", [name, body, 0, body.length, undefined, false]);
+}
+
+async function parityNameSmoke(bucket, staging, settings) {
+  const saved = settings.output;
+  settings.output = { ...saved, download_all_parity: true, direct_unpack: false, quick_verify: true };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const jobs = [];
+  const published = publisher(bucket, staging, jobs);
 
   const files = Array.from({ length: shard === "parity-names" ? 128 : 8 }, (_, position) => {
     const body = Buffer.alloc(20_000, 0x61);
@@ -6043,7 +6058,7 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-names-index>", ["names.par2", par2Index(files)]);
   const headsBefore = stagedHeads.length;
   const wide = await published("PAR2 digest names", [...articles, "parity-names-index"], files);
-  const singlePutHeads = stagedHeads.slice(headsBefore).filter((key) => key.startsWith(`_staging/${lastJob}-d`));
+  const singlePutHeads = stagedHeads.slice(headsBefore).filter((key) => key.startsWith(`_staging/${jobs.at(-1)}-d`));
   assert.deepEqual(singlePutHeads, [], `${articles.length + 1} single-part downloads need no HEAD`);
   console.log(`Committed ${articles.length + 1} single-part downloads with 0 staged-object HEADs`);
 
@@ -6067,8 +6082,8 @@ async function parityNameSmoke(bucket, staging, settings) {
   await save();
   // Every article of these has a checksum, so they arrived as they were posted. A file that is not made
   // of PAR2 packets is published too, whatever its name.
-  const blank = ["swap.par2", Buffer.alloc(504)];
-  parts.set("<parity-blank-index>", blank);
+  const blank = unreadablePar2;
+  uncheckedEncrypted();
   const separate = await published("PAR2 damaged index beside another set",
     ["spoiled-film", "parity-blank-index", "swap-recovery", "shared-a-par2", "shared-a"],
     [["film.bin", film], ["a.bin", sharedBytes], blank]);
@@ -6199,7 +6214,6 @@ async function parityNameSmoke(bucket, staging, settings) {
   await published("Encrypted ZIP without PAR2 or its password", ["parity-encrypted"], [encrypted]);
   await published("Encrypted ZIP with its password beside an unreadable PAR2", ["parity-encrypted", "parity-blank-index"],
     [encrypted, blank], { password: "fixture-pass" });
-  parts.set("<parity-unchecked-encrypted>", unchecked(encrypted));
   for (const [level, action] of [["1", "keep_archive"], ["1", "fail"], ["2", "keep_archive"], ["3", "keep_archive"]]) {
     settings.output.password_action = action;
     await save();
@@ -6213,15 +6227,6 @@ async function parityNameSmoke(bucket, staging, settings) {
     assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, [], name);
   }
   Object.assign(settings, { passwords, reject_duplicates });
-  for (const download_all_parity of [false, true]) {
-    settings.output.download_all_parity = download_all_parity;
-    await save();
-    await damagedStartSmoke(bucket, published, download_all_parity ? "all" : "needed");
-    settings.reject_duplicates = false;
-    await save();
-    await misplacedVolumeSmoke(bucket, published, download_all_parity ? "all" : "needed");
-    settings.reject_duplicates = reject_duplicates;
-  }
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
     parts.set(`<${id}>`, parts.get(`<${article}>`));
@@ -6233,6 +6238,19 @@ async function parityNameSmoke(bucket, staging, settings) {
   settings.output = saved;
   await save();
   if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, rejoined, separate, shared, aliases }));
+}
+
+// Runs the cases of `smoke` with recovery volumes fetched when they are `needed`, or `all` of them at once.
+async function parityModeSmoke(smoke, mode, bucket, staging, settings, more = {}) {
+  const { output, reject_duplicates } = settings;
+  Object.assign(settings, {
+    output: { ...output, download_all_parity: mode === "all", direct_unpack: false, quick_verify: true, password_action: "keep_archive" },
+  }, more);
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  await smoke(bucket, publisher(bucket, staging), mode);
+  Object.assign(settings, { output, reject_duplicates });
+  await save();
 }
 
 // A PAR2 file whose Main packets are all damaged.
@@ -6555,7 +6573,7 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
   parts.set("<misplaced-present>", named([zip]));
   await check("no Main packet, file present", ["misplaced-a", "misplaced-a-par2", "misplaced-renamed", "misplaced-present"],
     [["a.bin", sharedBytes], film, parts.get("<misplaced-present>")]);
-  if (shard === "parity-names") console.log(JSON.stringify({ misplaced: mode, verdicts }, null, 2));
+  if (shard !== "all") console.log(JSON.stringify({ misplaced: mode, verdicts }, null, 2));
   assert.deepEqual(Object.entries(verdicts).filter(([, verdict]) => verdict !== "ok"), []);
 }
 
@@ -7595,12 +7613,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   await signatureSmoke(bucket, settings);
   await sfvManifestSmoke(bucket, staging, settings);
-  await parityNameSmoke(bucket, staging, settings);
-  await stagedChangeSmoke(bucket, staging, settings);
-  await earlierVersionSmoke(db, bucket, staging, settings);
   await publicationJournalSmoke(db, bucket, staging, settings);
-  await extractedScopeSmoke(bucket, staging, settings);
-  await extractedParitySmoke(bucket, staging, settings);
   await publishClaim(db, bucket, settings);
 
   const defaults = structuredClone(settings.output);
@@ -8281,6 +8294,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal((await finished(passwordPause)).status, "Completed");
   assert.equal((await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(passwordPause).first()).sealed_password, null);
 
+  uncheckedEncrypted();
   const unproven = await add("Password required beside an unreadable PAR2", ["parity-unchecked-encrypted", "parity-blank-index"], 0, "", { pp: "1" });
   await waitHeld(unproven, "Waiting for archive password");
   await api("/api/jobs/retry", { method: "POST", body: JSON.stringify({ id: unproven, password: "fixture-pass" }) });
@@ -9445,42 +9459,65 @@ try {
   const staging = await mf.getR2Bucket("STAGING", "control");
   const control = await mf.getWorker("control");
   const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
-  let settings;
+  let queued;
+  // Each group starts from the settings of the queue if it runs after it, or else from the fixture.
+  const current = async () => queued ?? fixtureSettings();
+  const starts = async (mode) => parityModeSmoke(damagedStartSmoke, mode, bucket, staging, await current());
+  const misplaced = async (mode) =>
+    parityModeSmoke(misplacedVolumeSmoke, mode, bucket, staging, await current(), { reject_duplicates: false });
+  const run = {
+    queue: async () => { queued = await queueSmoke(db, bucket, staging, runSweep); },
+    "parity-names": async () => {
+      const settings = await current();
+      await parityNameSmoke(bucket, staging, settings);
+      await stagedChangeSmoke(bucket, staging, settings);
+      await earlierVersionSmoke(db, bucket, staging, settings);
+    },
+    "damaged-starts-needed": () => starts("needed"),
+    "damaged-starts-all": () => starts("all"),
+    "misplaced-volumes-needed": () => misplaced("needed"),
+    "misplaced-volumes-all": () => misplaced("all"),
+    "extracted-scopes": async () => {
+      await extractedScopeSmoke(bucket, staging, await current());
+      await extractedParitySmoke(bucket, staging, await current());
+    },
+    archives: () => archiveSmoke(db, bucket, staging, runSweep, queued),
+    operations: () => operationsSmoke(db, bucket, staging, runSweep, queued),
+    "promised-bytes": async () => promisedBytes(bucket, staging, await current()),
+    // These need Workers with other settings, so `all` leaves them out.
+    "step-stats": () => stepStatsSmoke(db),
+    "lane-stats": () => laneStatsSmoke(db),
+    lanes: () => laneSmoke(db, bucket),
+  };
+  const runPart = {
+    signatures: async () => signatureSmoke(bucket, await fixtureSettings()),
+    sfv: async () => sfvManifestSmoke(bucket, staging, await fixtureSettings()),
+    "publication-journal": async () => publicationJournalSmoke(db, bucket, staging, await fixtureSettings()),
+    "publish-claim": async () => publishClaim(db, bucket, await fixtureSettings()),
+    catalogs: async () => archiveCatalogSmoke(db, bucket, staging, await fixtureSettings()),
+    "dispatch-window": async () => {
+      await fixtureSettings();
+      await assertDispatchWindow(db);
+    },
+    raw: async () => {
+      await api("/api/settings", { method: "PUT", body: JSON.stringify({
+        ...inputConfig, download: { preflight: true, direct_decode: false, article_cache_mib: 32, retry_delay_ms: 10 },
+      }) });
+      await assertRawDecode(bucket, await api("/api/settings"));
+    },
+  };
+  // `paused` ends before this.
+  assert.deepEqual([...Object.keys(run), "paused"].toSorted(), groups.toSorted(), "groups.mjs lists every group");
+  assert.deepEqual(Object.keys(runPart).toSorted(), Object.keys(groupParts).toSorted(), "groups.mjs lists every part");
   if (shard === "doctor" || shard === "client") await clientSmoke(bucket);
-  if (shard === "sample-manual" || shard === "sample-app") await sampleSmoke(bucket, staging);
-  if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);
-  if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
-  if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
-  if (shard === "dispatch-window") {
-    await fixtureSettings();
-    await assertDispatchWindow(db);
-  }
-  if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
-  if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
-  if (shard === "signatures") await signatureSmoke(bucket, await fixtureSettings());
-  if (shard === "raw") {
-    await api("/api/settings", { method: "PUT", body: JSON.stringify({
-      ...inputConfig, download: { preflight: true, direct_decode: false, article_cache_mib: 32, retry_delay_ms: 10 },
-    }) });
-    await assertRawDecode(bucket, await api("/api/settings"));
-  }
-  if (shard === "catalogs") await archiveCatalogSmoke(db, bucket, staging, await fixtureSettings());
-  if (shard === "sfv") await sfvManifestSmoke(bucket, staging, await fixtureSettings());
-  if (shard === "parity-names") {
-    await parityNameSmoke(bucket, staging, await fixtureSettings());
-    await stagedChangeSmoke(bucket, staging, await fixtureSettings());
-    await earlierVersionSmoke(db, bucket, staging, await fixtureSettings());
-  }
-  if (shard === "promised-bytes") await promisedBytes(bucket, staging, await fixtureSettings());
-  if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
-  if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
-  if (shard === "step-stats") await stepStatsSmoke(db);
-  if (shard === "lane-stats") await laneStatsSmoke(db);
-  if (shard === "lanes") await laneSmoke(db, bucket);
-  if (shard === "extracted-scopes") {
-    await extractedScopeSmoke(bucket, staging, await fixtureSettings());
-    await extractedParitySmoke(bucket, staging, await fixtureSettings());
-  }
+  else if (shard === "sample-manual" || shard === "sample-app") await sampleSmoke(bucket, staging);
+  else if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);
+  else if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
+  else if (shard === "all") {
+    for (const group of Object.keys(run)) {
+      if (!["step-stats", "lane-stats", "lanes"].includes(group)) await run[group]();
+    }
+  } else await (run[shard] ?? runPart[shard])();
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
     `a download step reads its files' progress rows in one query: ${JSON.stringify(checkpointReads)}`);
   if (shard === "all" || shard === "queue") {
