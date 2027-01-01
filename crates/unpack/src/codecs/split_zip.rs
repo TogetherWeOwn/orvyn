@@ -1,4 +1,7 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+
+use zip::HasZipMetadata;
 
 use crate::{input::Reader, Error, Result, MAX_ENTRIES};
 
@@ -9,10 +12,22 @@ const ZIP64_END: &[u8; 4] = b"PK\x06\x06";
 const ZIP64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
 const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 
+struct CentralName {
+    local_offset: u64,
+    flags: u16,
+    name: Vec<u8>,
+    unicode: bool,
+}
+
+pub(super) struct Names {
+    reader: Reader,
+    entries: BTreeMap<u64, CentralName>,
+}
+
 pub(super) struct Normalized {
     reader: Reader,
     position: u64,
-    directory_start: u64,
+    size: u64,
     directory: Vec<u8>,
     pub(super) body_limit: u64,
 }
@@ -24,7 +39,7 @@ struct Directory {
     split: bool,
 }
 
-pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
+pub(super) fn normalize(mut reader: Reader) -> Result<(Normalized, Names)> {
     let end = read_end(&mut reader)?;
     if end.size > CENTRAL_LIMIT || end.entries > MAX_ENTRIES as u64 {
         return Err(Error::Invalid("ZIP directory exceeds metadata limit"));
@@ -37,20 +52,16 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
     {
         return Err(Error::Invalid("ZIP directory extends beyond input"));
     }
-    if !end.split {
-        return Ok(Normalized {
-            reader,
-            position: 0,
-            directory_start: archive_size,
-            directory: Vec::new(),
-            body_limit: end.offset,
-        });
-    }
+    let mut names = Names {
+        reader: reader.clone(),
+        entries: BTreeMap::new(),
+    };
     reader.seek(SeekFrom::Start(end.offset))?;
     let mut directory = Vec::with_capacity(end.size as usize);
     let mut scan = BufReader::with_capacity(DIRECTORY_BUFFER_BYTES, reader.by_ref().take(end.size));
     let mut remaining = end.size;
     for _ in 0..end.entries {
+        let central_offset = end.offset + directory.len() as u64;
         let mut entry = [0; 46];
         scan.read_exact(&mut entry)?;
         if &entry[..4] != CENTRAL {
@@ -66,13 +77,51 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
         scan.read_exact(&mut variable)?;
         let (name, rest) = variable.split_at(name_len);
         let (extra, comment) = rest.split_at(extra_len);
-        let extra = rebase_entry(scan.get_ref().get_ref(), &mut entry, extra, end.offset)?;
-        directory.extend(entry);
-        directory.extend(name);
-        directory.extend(extra);
-        directory.extend(comment);
+        let local_offset = if end.split {
+            let (rebased, offset) =
+                rebase_entry(scan.get_ref().get_ref(), &mut entry, extra, end.offset)?;
+            directory.extend(entry);
+            directory.extend(name);
+            directory.extend(rebased);
+            directory.extend(comment);
+            offset
+        } else {
+            // Serve this same directory to ZipArchive without another storage pass.
+            directory.extend(entry);
+            directory.extend(&variable);
+            local_offset(&entry, extra)?
+        };
+        let unicode = unicode_path(name, extra);
+        names.entries.insert(
+            central_offset,
+            CentralName {
+                local_offset,
+                flags: u16_at(&entry, 8),
+                name: unicode.unwrap_or(name).to_vec(),
+                unicode: unicode.is_some(),
+            },
+        );
     }
     drop(scan);
+    let size = if end.split {
+        append_end(&mut directory, &end);
+        end.offset + directory.len() as u64
+    } else {
+        archive_size
+    };
+    Ok((
+        Normalized {
+            reader,
+            position: 0,
+            size,
+            directory,
+            body_limit: end.offset,
+        },
+        names,
+    ))
+}
+
+fn append_end(directory: &mut Vec<u8>, end: &Directory) {
     let directory_size = directory.len() as u64;
     directory.extend(ZIP64_END);
     directory.extend(44u64.to_le_bytes());
@@ -91,13 +140,125 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
     directory.extend([0; 4]);
     directory.extend([0xff; 12]);
     directory.extend(0u16.to_le_bytes());
-    Ok(Normalized {
-        reader,
-        position: 0,
-        directory_start: end.offset,
-        directory,
-        body_limit: end.offset,
+}
+
+fn local_offset(entry: &[u8], extra: &[u8]) -> Result<u64> {
+    let relative = u32_at(entry, 42);
+    if relative != u32::MAX {
+        return Ok(u64::from(relative));
+    }
+    let sizes = zip64_size_bytes(entry);
+    extra_fields(extra, 1)
+        .next()
+        .and_then(|field| field.get(sizes..sizes + 8))
+        .map(|bytes| u64_at(bytes, 0))
+        .ok_or(Error::Invalid("missing ZIP64 entry offset"))
+}
+
+fn zip64_size_bytes(entry: &[u8]) -> usize {
+    8 * (usize::from(u32_at(entry, 24) == u32::MAX) + usize::from(u32_at(entry, 20) == u32::MAX))
+}
+
+fn extra_fields(mut extra: &[u8], id: u16) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        while extra.len() >= 4 {
+            let kind = u16_at(extra, 0);
+            let (field, rest) = extra[4..].split_at_checked(usize::from(u16_at(extra, 2)))?;
+            extra = rest;
+            if kind == id {
+                return Some(field);
+            }
+        }
+        None
     })
+}
+
+fn unicode_path<'a>(name: &[u8], extra: &'a [u8]) -> Option<&'a [u8]> {
+    // Like ZipArchive, apply the last valid override, always checking the
+    // checksum against the original header bytes before separator folding.
+    let mut crc = None;
+    extra_fields(extra, 0x7075)
+        .filter_map(|field| {
+            let path = field.get(5..)?;
+            (field[0] == 1
+                && u32_at(field, 1) == *crc.get_or_insert_with(|| crc32fast::hash(name))
+                && std::str::from_utf8(path).is_ok())
+            .then_some(path)
+        })
+        .last()
+}
+
+impl Names {
+    // ZipArchive keeps only one entry per name. Check discarded headers here,
+    // and the others immediately before opening them to reuse the storage range.
+    pub(super) fn check_duplicates(&mut self, archive: &zip::ZipArchive<Normalized>) -> Result<()> {
+        if !archive.has_duplicate_names() && archive.len() == self.entries.len() {
+            return Ok(());
+        }
+        let mut indexed = BTreeSet::new();
+        for index in 0..archive.len() {
+            let entry = archive.by_index_data(index).map_err(super::zip_error)?;
+            indexed.insert(entry.central_header_start());
+        }
+        for (offset, central) in &self.entries {
+            if !indexed.contains(offset) {
+                check_local(&mut self.reader, central)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check(&mut self, entry: &zip::read::ZipFileEntry<'_>) -> Result<()> {
+        let central = self
+            .entries
+            .get(&entry.central_header_start())
+            .ok_or(Error::Invalid("missing ZIP central header"))?;
+        if central.local_offset != entry.header_start() || central.name != entry.name_raw() {
+            return Err(Error::Invalid("inconsistent ZIP central header"));
+        }
+        let start = check_local(&mut self.reader, central)?;
+        // Reuse the validated header even if its variable fields crossed a range
+        // boundary and evicted the fixed header from the reader cache.
+        if *entry.get_metadata().data_start.get_or_init(|| start) != start {
+            return Err(Error::Invalid("inconsistent ZIP data offset"));
+        }
+        Ok(())
+    }
+}
+
+fn check_local(reader: &mut Reader, central: &CentralName) -> Result<u64> {
+    reader.seek(SeekFrom::Start(central.local_offset))?;
+    let mut header = [0; 30];
+    reader.read_exact(&mut header)?;
+    if &header[..4] != b"PK\x03\x04" {
+        return Err(Error::Invalid("ZIP local header signature"));
+    }
+    const MASKED: u16 = 1 << 13;
+    const UTF8: u16 = 1 << 11;
+    let flags = u16_at(&header, 6);
+    let len = usize::from(u16_at(&header, 26));
+    let variable_len = len + usize::from(u16_at(&header, 28));
+    let start = reader
+        .stream_position()?
+        .checked_add(variable_len as u64)
+        .ok_or(Error::Invalid("ZIP local header overflow"))?;
+    if len == 0 || flags & MASKED != 0 {
+        return Ok(start);
+    }
+    let mut variable = vec![0; variable_len];
+    reader.read_exact(&mut variable)?;
+    let (name, extra) = variable.split_at(len);
+    let unicode = unicode_path(name, extra);
+    let local = unicode.unwrap_or(name);
+    if (central.unicode && unicode.is_none())
+        || ((flags ^ central.flags) & UTF8 != 0 && (!local.is_ascii() || !central.name.is_ascii()))
+        || local
+            .split(|b| matches!(b, b'/' | b'\\'))
+            .eq(central.name.split(|b| matches!(b, b'/' | b'\\')))
+    {
+        return Ok(start);
+    }
+    Err(Error::Invalid("ZIP local and central filenames differ"))
 }
 
 fn rebase_entry(
@@ -105,7 +266,7 @@ fn rebase_entry(
     entry: &mut [u8; 46],
     mut extra: &[u8],
     directory_start: u64,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, u64)> {
     let disk = u16_at(entry, 34);
     let relative = u32_at(entry, 42);
     let mut disk_number = u32::from(disk);
@@ -131,9 +292,7 @@ fn rebase_entry(
             return Err(Error::Invalid("duplicate ZIP64 extra field"));
         }
         saw_zip64 = true;
-        let size_bytes = 8
-            * (usize::from(u32_at(entry, 24) == u32::MAX)
-                + usize::from(u32_at(entry, 20) == u32::MAX));
+        let size_bytes = zip64_size_bytes(entry);
         let (sizes, values) = field[4..]
             .split_at_checked(size_bytes)
             .ok_or(Error::Invalid("short ZIP64 size field"))?;
@@ -178,7 +337,7 @@ fn rebase_entry(
     let extra_len = u16::try_from(rebuilt.len())
         .map_err(|_| Error::Invalid("ZIP extra fields exceed limit"))?;
     entry[30..32].copy_from_slice(&extra_len.to_le_bytes());
-    Ok(rebuilt)
+    Ok((rebuilt, offset))
 }
 
 fn read_end(reader: &mut Reader) -> Result<Directory> {
@@ -296,16 +455,22 @@ fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
 
 impl Read for Normalized {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let count = if self.position < self.directory_start {
-            let limit = (self.directory_start - self.position).min(out.len() as u64) as usize;
+        let count = if self.position >= self.size {
+            return Ok(0);
+        } else if (self.body_limit..self.body_limit + self.directory.len() as u64)
+            .contains(&self.position)
+        {
+            let offset = (self.position - self.body_limit) as usize;
+            (&self.directory[offset..]).read(out)?
+        } else {
+            let end = if self.position < self.body_limit {
+                self.body_limit
+            } else {
+                self.size
+            };
+            let limit = (end - self.position).min(out.len() as u64) as usize;
             self.reader.seek(SeekFrom::Start(self.position))?;
             self.reader.read(&mut out[..limit])?
-        } else {
-            let offset = self.position - self.directory_start;
-            if offset >= self.directory.len() as u64 {
-                return Ok(0);
-            }
-            (&self.directory[offset as usize..]).read(out)?
         };
         self.position += count as u64;
         Ok(count)
@@ -317,9 +482,7 @@ impl Seek for Normalized {
         let position = match from {
             SeekFrom::Start(pos) => Some(pos),
             SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
-            SeekFrom::End(delta) => {
-                (self.directory_start + self.directory.len() as u64).checked_add_signed(delta)
-            }
+            SeekFrom::End(delta) => self.size.checked_add_signed(delta),
         };
         self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.position)

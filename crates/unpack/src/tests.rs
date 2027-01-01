@@ -1979,3 +1979,227 @@ mod output_capacity {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod zip_names {
+    use super::*;
+
+    fn check(volumes: &[Vec<u8>], expected: Option<&[&str]>) {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        futures_executor::block_on(run_job(&store, &store, "names", &cancel, async |job| {
+            let mut staged = Vec::new();
+            for (index, bytes) in volumes.iter().enumerate() {
+                staged.push(
+                    job.stage(&format!("v{index}"), stream::iter([Ok(bytes.clone())]))
+                        .await?,
+                );
+            }
+            let refs = staged.iter().collect::<Vec<_>>();
+            let decoded = decode_outputs(
+                &store,
+                &refs,
+                "",
+                |_| None,
+                &cancel,
+                None::<&()>,
+                async |_, _, mut stream| {
+                    let mut body = Vec::new();
+                    while let Some(chunk) = stream.next().await {
+                        body.extend(chunk?);
+                    }
+                    Ok(body)
+                },
+            )
+            .await;
+            let stored = stored_zip(&store, &refs, "", &cancel).await;
+            let catalog = catalog_paths(&store, &refs, &cancel).await;
+            if let Some(paths) = expected {
+                let outputs = decoded.unwrap();
+                assert_eq!(
+                    outputs
+                        .iter()
+                        .map(|(path, _)| path.as_str())
+                        .collect::<Vec<_>>(),
+                    paths
+                );
+                assert!(outputs.iter().all(|(_, body)| body == TEXT));
+                let layout = stored.unwrap().unwrap();
+                assert_eq!(
+                    layout
+                        .members
+                        .iter()
+                        .map(|m| m.path.as_str())
+                        .collect::<Vec<_>>(),
+                    paths
+                );
+                assert_eq!(catalog.unwrap(), paths);
+            } else {
+                assert!(decoded.is_err(), "{decoded:?}");
+                assert!(stored.is_err());
+                assert!(catalog.is_err(), "{catalog:?}");
+            }
+            Ok(())
+        }))
+        .unwrap();
+    }
+
+    fn central(zip: &[u8]) -> usize {
+        zip.windows(4)
+            .position(|bytes| bytes == b"PK\x01\x02")
+            .unwrap()
+    }
+
+    #[test]
+    fn refuses_renamed_truncated_and_hidden_members() {
+        let original = zip_members(&["a.txt"]);
+        check(std::slice::from_ref(&original), Some(&["a.txt"]));
+        let start = central(&original);
+        for (offset, value) in [(46, b'c'), (50, b'/'), (28, 4)] {
+            let mut zip = original.clone();
+            zip[start + offset] = value;
+            check(&[zip], None);
+        }
+
+        let mut zip = zip_members(&["a.txt", "b.txt"]);
+        let first = central(&zip);
+        zip[first + 46] = b'b';
+        check(std::slice::from_ref(&zip), None);
+        zip[30] = b'b';
+        check(&[zip], Some(&["b.txt"]));
+    }
+
+    #[test]
+    fn accepts_streamed_masked_and_different_encodings() {
+        let mut streamed = zip_members(&["a.txt"]);
+        // Move the local name into a padding extra field without moving the data.
+        streamed[26..35].copy_from_slice(&[0, 0, 5, 0, 0xff, 0xff, 1, 0, 0]);
+        check(&[streamed], Some(&["a.txt"]));
+
+        let mut masked = zip_members(&["a.txt"]);
+        masked[7] |= 0x20;
+        masked[30] = b'0';
+        check(&[masked], Some(&["a.txt"]));
+
+        let mut encoded = zip_members(&["é.txt"]);
+        encoded[7] &= !8;
+        encoded[30..32].copy_from_slice(b"ee");
+        check(&[encoded], Some(&["é.txt"]));
+
+        let mut ascii = zip_members(&["a.txt"]);
+        ascii[7] ^= 8;
+        ascii[30] = b'b';
+        check(&[ascii], None);
+    }
+
+    #[test]
+    fn permits_separator_and_timestamp_differences() {
+        let mut zip = zip_members(&["a/b.txt"]);
+        zip[31] = b'\\';
+        zip[10] ^= 1;
+        check(&[zip], Some(&["a/b.txt"]));
+    }
+
+    #[test]
+    fn checks_unicode_paths_against_shift_jis_names() {
+        let raw = b"\x82\xa0.txt"; // あ.txt in Shift-JIS
+        let path = "あ.txt";
+        let mut field = 0x7075u16.to_le_bytes().to_vec();
+        field.extend((5 + path.len() as u16).to_le_bytes());
+        field.push(1);
+        field.extend(crc32fast::hash(raw).to_le_bytes());
+        field.extend(path.as_bytes());
+        let mut zip = zip_members(&["aa.txt"]);
+        let start = central(&zip);
+        zip[30..36].copy_from_slice(raw);
+        zip[start + 46..start + 52].copy_from_slice(raw);
+        zip[start + 30..start + 32].copy_from_slice(&(field.len() as u16).to_le_bytes());
+        zip.splice(start + 52..start + 52, field.iter().copied());
+        let end = zip.len() - 22;
+        zip[end + 12..end + 16].copy_from_slice(&((end - start) as u32).to_le_bytes());
+        check(std::slice::from_ref(&zip), Some(&[path]));
+
+        zip[28..30].copy_from_slice(&(field.len() as u16).to_le_bytes());
+        zip.splice(36..36, field.iter().copied());
+        let end = zip.len() - 22;
+        let start = central(&zip);
+        zip[end + 16..end + 20].copy_from_slice(&(start as u32).to_le_bytes());
+        check(std::slice::from_ref(&zip), Some(&[path]));
+        for offset in [5, 11] {
+            let mut damaged = zip.clone();
+            damaged[start + 52 + offset] ^= 1;
+            check(&[damaged], None);
+        }
+    }
+
+    #[test]
+    fn split_header_does_not_reread_the_previous_volume() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Counted {
+            storage: support::Memory,
+            reads: Cell<usize>,
+        }
+
+        impl RangeStore for Counted {
+            async fn read_range(
+                &self,
+                key: &str,
+                offset: u64,
+                length: usize,
+            ) -> nzb_storage::Result<Vec<u8>> {
+                self.reads.set(self.reads.get() + 1);
+                self.storage.read_range(key, offset, length).await
+            }
+        }
+
+        let store = Counted::default();
+        let cancel = CancellationToken::new();
+        // The second header starts at byte 84 and its body starts at byte 119.
+        let volumes = spanned_stored_zip(&[("a.txt", TEXT), ("b.txt", TEXT)], 100);
+        futures_executor::block_on(run_job(
+            &store.storage,
+            &store.storage,
+            "reads",
+            &cancel,
+            async |job| {
+                let mut staged = Vec::new();
+                for (index, bytes) in volumes.into_iter().enumerate() {
+                    staged.push(
+                        job.stage(&format!("v{index}"), stream::iter([Ok(bytes)]))
+                            .await?,
+                    );
+                }
+                let refs = staged.iter().collect::<Vec<_>>();
+                let outputs = decode_outputs(
+                    &store,
+                    &refs,
+                    "",
+                    |_| None,
+                    &cancel,
+                    None::<&()>,
+                    async |_, _, mut stream| {
+                        while let Some(chunk) = stream.next().await {
+                            chunk?;
+                        }
+                        Ok(store.reads.get())
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(outputs[1].1 - outputs[0].1, 1);
+                Ok(())
+            },
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn checks_split_members_after_rebasing() {
+        let mut volumes = spanned_stored_zip(&[("a.txt", TEXT), ("b.txt", TEXT)], 49);
+        check(&volumes, Some(&["a.txt", "b.txt"]));
+        volumes.last_mut().unwrap()[51 + 46] = b'c';
+        check(&volumes, None);
+    }
+}

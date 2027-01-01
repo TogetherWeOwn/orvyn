@@ -523,16 +523,15 @@ fn seven_zip_error(error: sevenz_rust2::Error) -> Error {
     }
 }
 
-fn open_zip(reader: Reader) -> Result<ZipArchive<split_zip::Normalized>> {
-    open_normalized(split_zip::normalize(reader)?)
-}
-
-fn open_normalized(reader: split_zip::Normalized) -> Result<ZipArchive<split_zip::Normalized>> {
+fn open_zip(reader: Reader) -> Result<(ZipArchive<split_zip::Normalized>, split_zip::Names, u64)> {
+    let (reader, mut names) = split_zip::normalize(reader)?;
+    let body_limit = reader.body_limit;
     let archive = ZipArchive::new(reader).map_err(zip_error)?;
     if archive.len() > MAX_ENTRIES {
         return Err(Error::Invalid("too many ZIP entries"));
     }
-    Ok(archive)
+    names.check_duplicates(&archive)?;
+    Ok((archive, names, body_limit))
 }
 
 pub(crate) fn catalog_paths(format: Format, sizes: &[u64], bridge: &Bridge) -> Result<Vec<String>> {
@@ -545,10 +544,11 @@ pub(crate) fn catalog_paths(format: Format, sizes: &[u64], bridge: &Bridge) -> R
 }
 
 fn zip_paths(reader: Reader) -> Result<Vec<String>> {
-    let archive = open_zip(reader)?;
+    let (archive, mut names, _) = open_zip(reader)?;
     let mut paths = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
+        names.check(&entry)?;
         if !entry.is_dir() {
             if entry.is_symlink() || entry.encrypted() {
                 return Err(Error::Invalid("ZIP requires full output planning"));
@@ -562,14 +562,13 @@ fn zip_paths(reader: Reader) -> Result<Vec<String>> {
 pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<StoredMember>>> {
     let reader = Reader::new(bridge.clone(), sizes)?;
     reader.set_catalog_budget(Some((64 * 1024, 16 * 1024 * 1024)))?;
-    let reader = split_zip::normalize(reader)?;
-    let body_limit = reader.body_limit;
-    let mut archive = open_normalized(reader)?;
+    let (mut archive, mut names, body_limit) = open_zip(reader)?;
     let body_limit = body_limit.min(archive.central_directory_start());
     let mut members = Vec::new();
     let mut previous_end = 0;
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
+        names.check(&entry)?;
         if entry.is_dir() {
             continue;
         }
@@ -611,9 +610,10 @@ pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<St
 }
 
 fn zip(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
-    let mut archive = open_zip(reader)?;
+    let (mut archive, mut names, _) = open_zip(reader)?;
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
+        names.check(&entry)?;
         if entry.is_dir() {
             continue;
         }
