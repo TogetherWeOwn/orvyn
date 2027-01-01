@@ -24,7 +24,8 @@ export WRANGLER_SEND_METRICS=false
 export WRANGLER_BUILD_PREBUILT=1
 
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
-wrangler=(npm exec --yes --package=wrangler@4.169.0 -- wrangler)
+npm_wrangler=(npm exec --yes --package=wrangler@4.169.0 --)
+wrangler=("${npm_wrangler[@]}" wrangler)
 control=workers/control/wrangler.toml
 egress=workers/egress/wrangler.toml
 articles=workers/control/wrangler.articles.toml
@@ -34,7 +35,7 @@ configs=("$egress" "$articles" workers/par2-repair/wrangler.toml "$control")
 run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-local}"
 secrets=$(umask 077 && mktemp)
 status_error=
-trap 'rm -f -- "$secrets" "${status_error:-}"' EXIT
+trap 'rm -f -- "$secrets" "$status_error"' EXIT
 status_error=$(mktemp)
 R2_S3_ACCESS_KEY_ID="$compose_s3_access_key_id" R2_S3_SECRET_ACCESS_KEY="$compose_s3_secret_access_key" \
   WEB_ANALYTICS_SITE_TOKEN="$rum_site_token" \
@@ -72,7 +73,21 @@ done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" "${env_args[@]}" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$summary"
 
-"${wrangler[@]}" d1 migrations apply DB --config "$control" "${env_args[@]}" --remote
+# Record the attempt from the migration launcher, after npm has set up Wrangler.
+"${npm_wrangler[@]}" bash -euo pipefail -c '
+  wrangler=$(type -P wrangler)
+  if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    separator=
+    if [[ -s $GITHUB_OUTPUT ]]; then
+      newlines=$(tail -c 1 -- "$GITHUB_OUTPUT" | wc -l)
+      if (( newlines == 0 )); then
+        separator="\n"
+      fi
+    fi
+    printf "%bstarted=true\n" "$separator" >> "$GITHUB_OUTPUT"
+  fi
+  exec "$wrangler" "$@"
+' bash d1 migrations apply DB --config "$control" "${env_args[@]}" --remote
 printf -- '- D1 migrations applied or already current\n' >> "$summary"
 
 for config in "${configs[@]}"; do

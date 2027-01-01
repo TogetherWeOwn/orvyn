@@ -1382,6 +1382,39 @@ pub(crate) struct ArticleSettings {
 }
 
 impl ArticleSettings {
+    /// The job pins download options and provider selection. Other endpoints
+    /// can still change the connection cap shared by this batch.
+    pub fn same_batch(&self, next: &Self, snapshot: &Self, server: &Server) -> bool {
+        if std::ptr::eq(self, next) {
+            return true;
+        }
+        let cap = |settings: &Self| {
+            server.connection_cap(snapshot.servers.iter().chain(&settings.servers))
+        };
+        let saved = self.saved_server(server);
+        let uses_proxy = matches!(server.transport, Transport::DirectTls)
+            || saved.is_some_and(|s| matches!(s.transport, Transport::DirectTls));
+        if uses_proxy && self.outbound_proxy != next.outbound_proxy {
+            return false;
+        }
+        cap(self) == cap(next)
+            && match (saved, next.saved_server(server)) {
+                (Some(a), Some(b)) => {
+                    a.enabled == b.enabled
+                        && a.same_connection(b)
+                        && a.policy.reuse_connections == b.policy.reuse_connections
+                        && a.policy.retention_days == b.policy.retention_days
+                        && a.policy.expires_at == b.policy.expires_at
+                        && a.policy.quota_bytes == b.policy.quota_bytes
+                        && a.policy.quota_starting_bytes == b.policy.quota_starting_bytes
+                        && a.policy.disable_penalties == b.policy.disable_penalties
+                        && a.policy.outage_backoff_seconds == b.policy.outage_backoff_seconds
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     pub async fn current(env: &Env, db: &Db) -> Result<std::rc::Rc<Self>> {
         cached(&DECODED_ARTICLES, env, "live", sealed_current(db).await?)
     }

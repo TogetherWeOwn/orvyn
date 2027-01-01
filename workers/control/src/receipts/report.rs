@@ -1,6 +1,16 @@
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use nzb_core::ui_asset_route::{self, AssetFingerprints};
+
+const ASSET_FINGERPRINTS: AssetFingerprints = AssetFingerprints {
+    script: env!("DASHBOARD_SCRIPT_HASH"),
+    settings: env!("DASHBOARD_SETTINGS_HASH"),
+    stylesheet: env!("DASHBOARD_STYLESHEET_HASH"),
+    spanish_catalog: env!("DASHBOARD_CATALOG_HASH"),
+    spanish_jobs_catalog: env!("DASHBOARD_JOBS_CATALOG_HASH"),
+};
+
 pub const SCHEMA: &str = "job-receipt/v1";
 const MB: f64 = 1_000_000.0;
 const WRITE_LIMIT_MS: u64 = 2_000;
@@ -330,90 +340,84 @@ const MODES: &[&str] = &[
     "warnings",
 ];
 
-const WORDS: &[&str] = &[
-    "activity",
-    "admin",
-    "api",
-    "app.css",
-    "app.js",
-    "audit",
-    "backup",
-    "benchmarks",
-    "caps",
-    "categories",
-    "configuration",
-    "control",
-    "credentials",
-    "dashboard",
-    "diagnostics",
-    "egress-probe",
-    "es.json",
-    "es-jobs.json",
-    "event",
-    "export",
-    "failed-output",
-    "feeds",
-    "full",
-    "grab",
-    "import",
-    "inbox",
-    "indexers",
-    "jobs",
-    "media-client",
-    "notifications",
-    "output",
-    "poll",
-    "post-processing-pause",
-    "preview",
-    "purge",
-    "quota",
-    "receipts",
-    "release",
-    "rename",
-    "reset",
-    "restore",
-    "retry",
-    "retry-index",
-    "run",
-    "scan",
-    "search",
-    "selection",
-    "server-stats",
-    "servers",
-    "settings",
-    "settings-lock",
-    "settings.js",
-    "speedlimit",
-    "submit",
-    "test",
-    "translations",
-    "warnings",
-    "webhooks",
-];
-
+/// Route names are Analytics Engine indexes and must fit in 96 bytes.
 pub fn route_label(path: &str, mode: Option<&str>) -> String {
-    if path == "/api" {
-        let mode = mode.filter(|mode| MODES.contains(mode)).unwrap_or("other");
-        return format!("/api?mode={mode}");
+    if path.contains("//") {
+        return "unknown".into();
     }
-    let mut label = String::new();
-    for segment in path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .take(6)
-    {
-        label.push('/');
-        label.push_str(
-            WORDS
-                .iter()
-                .find(|word| **word == segment)
-                .unwrap_or(&":id"),
-        );
+    let path = path.trim_end_matches('/');
+    match path {
+        "" => "/",
+        "/api" => {
+            let mode = mode.filter(|mode| MODES.contains(mode)).unwrap_or("other");
+            return format!("/api?mode={mode}");
+        }
+        // Literal API routes in api.rs, admin.rs and permissions.rs.
+        "/api/admin"
+        | "/api/admin/audit"
+        | "/api/admin/backup"
+        | "/api/admin/configuration/export"
+        | "/api/admin/configuration/import"
+        | "/api/admin/credentials/full"
+        | "/api/admin/credentials/submit"
+        | "/api/admin/egress-probe"
+        | "/api/admin/post-processing-pause"
+        | "/api/admin/quota"
+        | "/api/admin/quota/reset"
+        | "/api/admin/restore"
+        | "/api/admin/settings-lock"
+        | "/api/benchmarks"
+        | "/api/benchmarks/run"
+        | "/api/categories/rename"
+        | "/api/diagnostics"
+        | "/api/diagnostics/export"
+        | "/api/feeds/activity"
+        | "/api/feeds/grab"
+        | "/api/feeds/poll"
+        | "/api/feeds/preview"
+        | "/api/inbox/scan"
+        | "/api/indexers/caps"
+        | "/api/indexers/grab"
+        | "/api/indexers/search"
+        | "/api/jobs"
+        | "/api/jobs/purge"
+        | "/api/jobs/retry"
+        | "/api/jobs/selection"
+        | "/api/media-client"
+        | "/api/notifications/event"
+        | "/api/notifications/test"
+        | "/api/output/preview"
+        | "/api/receipts"
+        | "/api/release"
+        | "/api/server-stats"
+        | "/api/server-stats/reset"
+        | "/api/servers/control"
+        | "/api/settings"
+        | "/api/settings/dashboard"
+        | "/api/speedlimit"
+        | "/api/submit"
+        | "/api/warnings"
+        | "/api/webhooks/test" => path,
+        _ => match ui_asset_route::route(path, ASSET_FINGERPRINTS) {
+            Some((asset, _)) => asset.route_label(),
+            None => job_route_label(path).unwrap_or("unknown"),
+        },
     }
-    if label.is_empty() {
-        label.push('/');
+    .into()
+}
+
+fn job_route_label(path: &str) -> Option<&'static str> {
+    let (parent, _) = path.rsplit_once('/')?;
+    match parent {
+        "/api/audit" => Some("/api/audit/:id"),
+        "/api/receipts" => Some("/api/receipts/:id"),
+        "/api/jobs/retry-index" => Some("/api/jobs/retry-index/:id"),
+        "/api/jobs/failed-output" => Some("/api/jobs/failed-output/:id"),
+        _ => {
+            let (parent, _) = parent.rsplit_once('/')?;
+            (parent == "/api/jobs/failed-output").then_some("/api/jobs/failed-output/:id/:id")
+        }
     }
-    label
 }
 
 #[cfg(test)]
@@ -454,13 +458,41 @@ mod tests {
         );
         assert_eq!(route_label("/api", Some("queue")), "/api?mode=queue");
         assert_eq!(route_label("/api", Some("apikey123")), "/api?mode=other");
-        assert_eq!(route_label("/api/jobs/secretvalue", None), "/api/jobs/:id");
+        assert_eq!(route_label("/api/jobs/job-fixture", None), "unknown");
         assert_eq!(
             route_label("/translations/es.json", None),
             "/translations/es.json"
         );
         assert_eq!(route_label("", None), "/");
         assert_eq!(route_label("/app.js", None), "/app.js");
+    }
+
+    #[test]
+    fn unmatched_paths_share_one_bounded_label() {
+        let long_path = "/post-processing-pause".repeat(6);
+        assert!(long_path.len() > 96);
+        assert_eq!(route_label(&long_path, None), "unknown");
+        for path in [
+            "/api/settings/backup",
+            "/api/jobs/selection/preview",
+            "/api/audit/job-fixture/extra",
+            "/api/jobs/failed-output/job-fixture/2/extra",
+            "/api//jobs",
+            "/api/jobs//",
+        ] {
+            assert_eq!(route_label(path, None), "unknown", "{path}");
+        }
+    }
+
+    #[test]
+    fn fingerprinted_assets_keep_their_route_labels() {
+        let script = format!("/app.{}.js", env!("DASHBOARD_SCRIPT_HASH"));
+        assert_eq!(route_label(&script, None), "/app.js");
+        assert_eq!(
+            route_label("/translations/es.0000000000000000.json", None),
+            "/translations/es.json"
+        );
+        assert_eq!(route_label("/app.invalid.js", None), "unknown");
     }
 
     #[test]

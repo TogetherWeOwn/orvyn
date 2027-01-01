@@ -15,7 +15,13 @@ Nothing else starts `deploy-production.yml`. Before it changes anything, the run
 1. `.github/scripts/release-gate.sh` runs before the job reads a secret. It stops the run when `main` has moved on or its `Check` has not passed. Start a new run then, because a re-run keeps the old commit.
 2. `scripts/shared-check live-base` asks Cloudflare which commit each Worker serves, also after a rollback by hand, and asks D1 which migrations it has. A deploy ships every merge since the live release, so all migrations that production lacks have to work with the serving code and with the new code.
 
-Then `.github/scripts/deploy-workers.sh` migrates and uploads. It marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. The run posts the `deploy / production` commit status the version tags follow and alerts `OPS_ALERT_WEBHOOK` when it fails. To undo a deploy, see [Recovering](#recovering).
+Then `.github/scripts/deploy-workers.sh` migrates and uploads. It marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. The job alerts `OPS_ALERT_WEBHOOK` on failure or cancellation. To undo a deploy, see [Recovering](#recovering).
+
+If preflight refuses the deploy, the deploy step is skipped, or writing the start marker fails, this run changes nothing in production and leaves any previous successful `deploy / production` status on that commit intact.
+
+The workflow posts the `deploy / production` status that version tags follow only if the deploy step reports `started=true`. This marks the first attempt to apply D1 migrations. A failed or cancelled run after that point can replace an earlier success even if nothing changed.
+
+Check the run log for changes this attempt made and the job result to see whether it completed successfully. To see which versions serve traffic now, run `wrangler deployments status -c <config>` for each Worker.
 
 Pull requests preview as test sites instead of a shared staging deploy ([00 · Development](./00_development.md#test-sites)).
 
@@ -116,7 +122,7 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 - Or merge a revert and deploy it. Check the resulting commit first, and do not merge a revert that fails. A revert of the change that made deploys manual (#417) brings back the deploy on every merge, so first run `gh workflow disable deploy-production.yml`.
 - `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
 - Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Articles has a [rollback floor](#lease-reports): do not take it back to a version without `lease-reports=1`.
-- `wrangler rollback` does not change the `deploy / production` status, so version tags keep following the last successful deploy until the next one; hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
+- `wrangler rollback` does not change `deploy / production` statuses. Nightly and manually dispatched stable version tags follow the newest commit whose latest production deploy status is `success`. If a retry of the same commit posts `failure`, it supersedes the earlier success, so tags may follow an older eligible commit. Verify the serving version separately for each Worker with `wrangler deployments status -c <config>`. Hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.
 
 ### Lease reports
@@ -144,12 +150,14 @@ The check also cannot see a deploy or rollback that someone makes while the scri
 
 ### Checking an Articles target
 
-Check every version that you are about to make live, whichever list or summary it comes from. `wrangler versions list -c workers/control/wrangler.articles.toml` shows the ones that can still be deployed. Run this in an up-to-date clone:
+Check every version that you are about to make live, whichever list or summary it comes from. `wrangler versions list -c workers/control/wrangler.articles.toml` shows the ones that can still be deployed. For staging, add `--env=staging` to the list command and set `env=staging` in the check below. Run the check in an up-to-date clone:
 
-```sh
+```bash
 (
+  set -o pipefail
+  env=''
   version='<version>'
-  tag=$(wrangler versions view "${version:?}" -c workers/control/wrangler.articles.toml --json |
+  tag=$(wrangler versions view "${version:?}" -c workers/control/wrangler.articles.toml ${env:+"--env=$env"} --json |
     jq -er '.annotations | select((.["workers/message"] // "" | split(" ")[0]) == "lease-reports=1")
       | .["workers/tag"] // "" | select(test("^[0-9a-f]{40}$"))') &&
     commit=$(git rev-parse --verify --quiet "${tag:?}^{commit}") &&
@@ -182,10 +190,12 @@ The lane fix is no substitute. Versions from between the `/lane-articles` route 
 
 Use this when an Articles version that fails the [check](#checking-an-articles-target) has any share of the traffic. Its original objects do not read `refused`, so the next version must be a **bridge**: one that passes the check and whose lane objects do not send `refused` yet. The first version with `lease-reports=1` is one. A newer version is not, and neither is `origin/main` once its lane objects send `refused`, even though both pass the check. The bridge must also be another version than the live one, or no object restarts.
 
-1. **An uploaded bridge exists.** Take the newest version that passes, whose commit prints `bridge`, and that ran with the live Control or the Control before it. Run `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml`, then go to step 3.
+Use the same target throughout. The commands default to production. For staging, use `--env=staging` on every Wrangler command in this procedure and set `env=staging` in the block below. Staging uses its own Workers and D1. Keep the release owner informed and stop concurrent deploys, rollbacks, D1 schema changes and environment edits until recovery is complete. Because D1 has no cross-CLI lock between the guard and `d1 migrations apply`, require exclusive D1 schema-write access across that window; if another schema change lands before migrations apply, stop and re-run the guard.
+
+1. **An uploaded bridge exists.** Take the newest version that passes, whose commit prints `bridge`, and that ran with the live Control or the Control before it. Run `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml` (add `--env=staging` in staging), then go to step 3.
 2. **There is none.** Deploy Articles from a commit that passes and prints `bridge`:
    - `origin/main`, if it does.
-   - Otherwise the last bridge on `main`, if only the commit that ended it has changed `workers` or `crates` since. This prints that bridge and then those changes:
+   - Otherwise the last bridge on `main`, if only the commit that ended it has changed `workers` or `crates` since and every currently serving Worker commit is an ancestor of that bridge (`scripts/shared-check live-base` requires every serving commit to be an ancestor of the checked-out `HEAD`, and `--known` does not bypass that check; if any Worker serves a newer commit, use the forward-bridge branch below instead). This prints that bridge and then those changes:
 
      ```sh
      (
@@ -198,36 +208,85 @@ Use this when an Articles version that fails the [check](#checking-an-articles-t
      ```
    - Otherwise nobody has tested that old build with the live Control and D1. Make a branch from `main`, without any revert that took it below the floor, whose lane objects name a refused login in `failure` again and leave `refused: None,`. Have it reviewed and checked, and merge it, because the next normal deploy stops when Articles runs a commit that is not on `main`. Then deploy that commit of `main`.
 
-   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Migrations go first, as in every deploy. The commands stop at the first failure, and before any change when the commit is no bridge.
+   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Before migrations, check all serving versions and D1. Supply one `--known` pair for every unmarked version with traffic, using the full commit from its verified deployment record. This supplies the missing version-to-commit link to the same guard the normal deploy uses; if `live-base` stops because any serving Worker runs a descendant of the checked-out commit, switch to the reviewed forward-bridge branch from `main` above rather than bypassing the guard. If you cannot prove a serving version's commit, stop before migrating. Append the printed D1 bookmark and attempt ID to the operator's recovery record; never overwrite earlier records from an interrupted run. Confirm the production UUID in this example matches the reviewed Control config. For staging, set `env` to `staging` and `staging_database` to the UUID from that environment's provisioning record. Stop if the record is unavailable. Use an independent record for this comparison. Because checked-in `[env.staging]` omits `database_id`, the staging path renders temporary git-ignored configs under `workers/control/wrangler.preview.recovery-*.toml` with `database_id` set to `staging_database` and removes them on exit.
 
-   The live deployment can be split here. Wrangler then asks whether to deploy the new version globally, and you answer `y`. It can end with success after you decline a prompt, so the commands also stop unless every migration is applied and Articles runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too.
+   The live deployment can be split here. Wrangler then asks whether to deploy the new version globally, and you answer `y`. It can end with success after you decline a prompt, so the commands also stop unless every migration is applied and Articles runs the version from this run at 100% with this invocation's unique attempt ID. At the migration prompt, Ctrl-C stops them too. To resume after a partial stop, keep the earlier bookmark and attempt record intact, inspect `wrangler deployments status` (with `--env=staging` in staging), and start a fresh invocation so a new unique attempt ID verifies the retry.
 
    ```sh
    (
+     set -o pipefail
      commit='<commit>'
+     env=''
+     staging_database=''
+     production_database='9f8bcee6-65c1-462f-91d6-0ceed0bc4cc5'
+     expected=$production_database
+     if [ "$env" = staging ]; then expected=$staging_database; fi
+     known=(--known '<version-id>=<verified-commit>')
+     suffix=${env:+-$env}
+     control=workers/control/wrangler.toml
      articles=workers/control/wrangler.articles.toml
-     message="lease-reports=1 by hand $(date +%s)"
-     test "$(git rev-parse HEAD)" = "${commit:?}" &&
+     staging_configs=()
+     trap 'rm -f -- ${staging_configs[@]+"${staging_configs[@]}"}' EXIT
+     with_staging_db() {
+       local src=$1 dst=$2
+       node -e '
+         const fs = require("node:fs");
+         const [src, dst, id] = process.argv.slice(1);
+         const marker = "\ndatabase_name = \"nzb-control-staging\"\n";
+         const text = fs.readFileSync(src, "utf8");
+         const parts = text.split(marker);
+         if (parts.length !== 2 || parts[1].includes("database_id =")) process.exit(1);
+         fs.writeFileSync(dst, `${parts[0]}${marker}database_id = "${id}"\n${parts[1]}`);
+       ' "$src" "$dst" "$expected"
+     }
+     { [ -z "$env" ] || [ "$env" = staging ]; } &&
+       attempt=$(node -e 'console.log(require("node:crypto").randomUUID())') &&
+       [[ "$attempt" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
+       message="lease-reports=1 by hand $attempt" &&
+       test "$(git rev-parse HEAD)" = "${commit:?}" &&
        changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+       [[ "$expected" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] &&
+       { [ -z "$env" ] || [ "$expected" != "$production_database" ]; } &&
+       if [ "$env" = staging ]; then
+         staging_control="workers/control/wrangler.preview.recovery-$attempt.toml"
+         staging_articles="workers/control/wrangler.preview.recovery-$attempt.articles.toml"
+         staging_configs=("$staging_control" "$staging_articles")
+         with_staging_db "$control" "$staging_control" &&
+           with_staging_db "$articles" "$staging_articles" &&
+           control=$staging_control &&
+           articles=$staging_articles
+       fi &&
        grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
        grep 'refused: None,' workers/control/src/download.rs &&
        bash .github/scripts/build-workers.sh &&
        changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
        export WRANGLER_BUILD_PREBUILT=1 &&
-       wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml &&
-       wrangler d1 migrations list DB --remote -c workers/control/wrangler.toml | grep 'No migrations to apply' &&
-       wrangler deploy --keep-vars -c "$articles" --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
-       live=$(wrangler deployments status -c "$articles" --json |
-         jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id') &&
-       wrangler versions view "$live" -c "$articles" --json |
-         jq -e --arg tag "$commit" --arg message "$message" \
-           '.annotations | .["workers/tag"] == $tag and .["workers/message"] == $message' &&
+       database=$(wrangler d1 info DB -c "$control" ${env:+"--env=$env"} --json |
+         jq -ser --arg name "nzb-control$suffix" --arg expected "$expected" '
+           select(length == 1) | .[0] | select(.name == $name and .uuid == $expected) | .uuid') &&
+       scripts/shared-check live-base --worker "nzb-egress$suffix" --worker "nzb-articles$suffix" \
+         --worker "nzb-par2$suffix" --worker "nzb-control$suffix" "${known[@]}" \
+         --d1 "workers/control/migrations/=$database" -- node .github/scripts/check-migrations.cjs '{base}' &&
+       bookmark=$(wrangler d1 time-travel info DB -c "$control" ${env:+"--env=$env"} --json |
+         jq -ser 'select(length == 1) | .[0].bookmark | select(type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not))') &&
+       test -n "$bookmark" &&
+       printf 'D1 bookmark for %s before migrations (attempt %s): %s\n' "$database" "$attempt" "$bookmark" &&
+       wrangler d1 migrations apply DB --remote -c "$control" ${env:+"--env=$env"} &&
+       wrangler d1 migrations list DB --remote -c "$control" ${env:+"--env=$env"} | grep 'No migrations to apply' &&
+       wrangler deploy --keep-vars -c "$articles" ${env:+"--env=$env"} --var "RELEASE_SHA:$commit" --tag "$commit" --message "$message" &&
+       live=$(wrangler deployments status -c "$articles" ${env:+"--env=$env"} --json |
+         jq -ser 'select(length == 1 and (.[0] | type == "object")) | .[0].versions |
+           select(type == "array" and length == 1 and (.[0] | type == "object") and .[0].percentage == 100) |
+           .[0].version_id | select(type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not))') &&
+       wrangler versions view "$live" -c "$articles" ${env:+"--env=$env"} --json |
+         jq -se --arg tag "$commit" --arg message "$message" \
+           'length == 1 and (.[0] | type == "object") and (.[0].annotations | type == "object" and .["workers/tag"] == $tag and .["workers/message"] == $message)' &&
        echo "Articles runs $commit"
    )
    ```
 
    Until there is a bridge, leave Articles as it is. No older version and no newer one is a safe substitute.
-3. Whatever Wrangler's exit status was, `wrangler deployments status -c workers/control/wrangler.articles.toml` must show the version you meant to deploy, alone at 100%, and that version must pass the check. Only then run `deploy-production.yml`, and only for a `main` that passes. Otherwise stop here.
+3. Whatever Wrangler's exit status was, `wrangler deployments status -c workers/control/wrangler.articles.toml` (add `--env=staging` in staging) must show the version you meant to deploy, alone at 100%, and that version must pass the check. In production, continue with `deploy-production.yml` only for a `main` that passes. In staging, continue with the [hand deploy in staging](./01_control-worker.md#deploys). Otherwise stop here.
 
 This does not undo what unmarked objects do until they restart, as [above](#lease-reports): they can still hold back an account that did not fail, or start no cooldown.
 

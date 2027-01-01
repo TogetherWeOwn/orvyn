@@ -14,6 +14,17 @@ globalThis.Date = class extends RealDate {
   }
 };
 
+// Let the test release a reader only once its successor is waiting for capacity.
+let watchPoll = false;
+const { setTimeout } = globalThis;
+globalThis.setTimeout = (run, delay, ...args) => {
+  if (watchPoll && delay === 20) {
+    watchPoll = false;
+    void tell("waiting", {});
+  }
+  return setTimeout(run, delay, ...args);
+};
+
 const connects = {};
 /// For each object, whether the marker was set at each settings read that the test made fail.
 const faults = {};
@@ -39,6 +50,7 @@ export function connect({ hostname }) {
   let answers = say("200 ready\r\n").catch(() => {});
   let pending = "";
   const close = async () => {
+    if (hostname.startsWith("original-closing-")) await tell("closing", { hostname });
     await wire.close().catch(() => {});
     closed.resolve();
   };
@@ -121,11 +133,12 @@ export class ProviderConnections extends DurableObject {
       await this.ctx.storage.sync();
       this.ctx.abort("fixture restart");
     }
-    if (pathname === "/fixture-alarm") {
+    if (pathname === "/fixture-due") return Response.json(alarms.get(String(this.ctx.id)) ?? null);
+    if (pathname === "/fixture-alarm" || pathname === "/fixture-expire") {
       const due = alarms.get(String(this.ctx.id));
       if (due === undefined) return Response.json(false);
       alarms.delete(String(this.ctx.id));
-      clock = Math.max(clock, due);
+      if (pathname === "/fixture-alarm") clock = Math.max(clock, due);
       await this.provider.alarm();
       return Response.json(true);
     }
@@ -137,6 +150,7 @@ export default {
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/advance") clock += Number(await request.text());
-    return Response.json({ connects, faults });
+    if (pathname === "/watch-poll") watchPoll = true;
+    return Response.json({ connects, faults, clock });
   },
 };

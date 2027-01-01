@@ -622,6 +622,9 @@ fn walk_headers_from<R: Read + Seek>(
                 if options.allow_quick_open
                     && let Some(quick_open) =
                         try_parse_quick_open_headers(reader, &result, password, kdf_cache)?
+                    // A cached end cannot prove an empty volume is complete.
+                    // The lookup restored our position, so continue physically.
+                    && (scan != HeaderScan::ForDecode || !quick_open.files.is_empty())
                 {
                     // This is the one path that answers from the cache, so it
                     // is the one path whose result is flagged cache-derived.
