@@ -672,6 +672,20 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(receipt["failure"]["step"], "preflight")
         self.assertIn("/d1/database: HTTP 403", receipt["failure"]["reason"])
 
+    def test_preflight_keeps_exit_2_on_constructor_value_error(self):
+        plan = deployment.load("staging")
+        client = cloud.Cloudflare({"email": "operator@example.invalid", "global_key": "bad\nkey",
+                                   "account_id": "test-account"})
+        target = SimpleNamespace(name="staging")
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(prodproof, "context", return_value=({}, plan, client, target)),
+              redirect_stdout(io.StringIO()) as output):
+            out = Path(tmp) / "preflight"
+            status = prodproof.main(["preflight", "--target", "staging", "--sha", "a" * 40, "--out", str(out)])
+            self.assertFalse((out / "receipt.json").exists())
+        self.assertEqual(status, 2)
+        self.assertIn("FAIL prodproof preflight config", output.getvalue())
+
     def test_phase_durations(self):
         audit = [{"state": "completed", "phase": "Completed", "at": 130},
                  {"state": "active", "phase": "Downloading", "at": 100},

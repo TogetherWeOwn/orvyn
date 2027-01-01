@@ -123,6 +123,12 @@ def cmd_preflight(args):
                "started": stamp(), "ok": True}
     try:
         run = proof.Run(client, tgt, plan, operator, args.sha, [], out)
+    except (OSError, KeyError, ValueError):
+        raise
+    except Exception as error:  # noqa: BLE001
+        receipt.update(ok=False, failure=failed(error, "preflight"))
+        return finish(receipt, out / "receipt.json", operator)
+    try:
         run.preflight()
         receipt["proof"] = {"steps": run.receipt["steps"]}
     except Exception as error:  # noqa: BLE001
