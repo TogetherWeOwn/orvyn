@@ -12,11 +12,11 @@ const root = join(__dirname, "../..");
 const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
 const articles = "workers/control/wrangler.articles.toml";
 
-// Stands in for npm and answers as Wrangler does. `live` holds what each config's Worker runs.
+// Answers as Wrangler does. `live` holds what each config's Worker runs.
 const stub = `#!${process.execPath}
 const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
 const { STUB } = process.env;
-const args = process.argv.slice(process.argv.indexOf("wrangler") + 1);
+const args = process.argv.slice(2);
 const option = (name) => args[args.indexOf(name) + 1];
 const state = JSON.parse(readFileSync(STUB + "/state.json", "utf8"));
 appendFileSync(STUB + "/calls", JSON.stringify(args) + "\\n");
@@ -64,14 +64,23 @@ if (args[0] === "deployments") {
 function deploy(t, state, runId = 1) {
   const directory = mkdtempSync(join(tmpdir(), "deploy-workers-"));
   t.after(() => rmSync(directory, { recursive: true }));
-  writeFileSync(join(directory, "npm"), stub, { mode: 0o755 });
+  writeFileSync(join(directory, "wrangler"), stub, { mode: 0o755 });
+  writeFileSync(join(directory, "npm"), `#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+shift
+${state.launchError ? 'case " $* " in *" d1 migrations apply "*) exit 43 ;; esac' : ""}
+exec "$@"
+`, { mode: 0o755 });
+  if (state.cleanupError) {
+    writeFileSync(join(directory, "truncate"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  }
   writeFileSync(join(directory, "state.json"), JSON.stringify(state));
   const output = join(directory, "github-output");
   const atFirstWrite = join(directory, "output-at-first-write");
   writeFileSync(output, state.priorOutput ?? "");
   writeFileSync(atFirstWrite, "");
   const env = {};
-  if (state.interrupt === "SIGTERM" || state.interrupt === "refusal") {
+  if (["SIGTERM", "SIGKILL", "refusal"].includes(state.interrupt)) {
     // Stop immediately before Bash runs the migration, without racing npm.
     env.BASH_ENV = join(directory, "interrupt.sh");
     writeFileSync(env.BASH_ENV, `
@@ -79,7 +88,7 @@ function deploy(t, state, runId = 1) {
         if [[ $BASH_COMMAND == *"d1 migrations apply"* ]]; then
           trap - DEBUG
           cat "$GITHUB_OUTPUT" > "$STUB/at-interrupt"
-          ${state.interrupt === "SIGTERM" ? 'kill -TERM "$DEPLOY_PID"' : "exit 42"}
+          ${state.interrupt === "refusal" ? "exit 42" : `kill -s ${state.interrupt} "$DEPLOY_PID"`}
         fi
       ' DEBUG
     `);
@@ -88,7 +97,8 @@ function deploy(t, state, runId = 1) {
   const command = ["-c", 'export DEPLOY_PID=$$; exec bash "$@"', "bash", join(__dirname, "deploy-workers.sh"), "production", sha];
   const { status, signal, stderr } = spawnSync("bash", command, {
     cwd: root, encoding: "utf8", env: {
-      ...env, GITHUB_OUTPUT: output, PATH: `${directory}${delimiter}${process.env.PATH}`, HOME: directory, STUB: directory, TMPDIR: directory,
+      ...env, GITHUB_OUTPUT: state.outputError ? join(directory, "missing", "github-output") : output,
+      PATH: `${directory}${delimiter}${process.env.PATH}`, HOME: directory, STUB: directory, TMPDIR: directory,
       CLOUDFLARE_ACCOUNT_ID: "synthetic", CLOUDFLARE_API_TOKEN: "synthetic",
       R2_S3_ACCESS_KEY_ID: "synthetic", R2_S3_SECRET_ACCESS_KEY: "synthetic",
       WEB_ANALYTICS_SITE_TOKEN: "0".repeat(32), GITHUB_REPOSITORY: "example/orvyn", GITHUB_RUN_ID: String(runId),
@@ -227,18 +237,39 @@ test("a failed bookmark leaves the live commit's deployment status alone", async
 });
 
 for (const interrupt of ["SIGTERM", "refusal"]) {
-  test(`${interrupt} after the marker but before migration preserves the live commit`, async (t) => {
+  test(`${interrupt} before migration preserves the live commit`, async (t) => {
     const priorOutput = "other=keep\n";
     const result = deploy(t, { ...running(known), priorOutput, interrupt });
     if (interrupt === "SIGTERM") assert.equal(result.signal, "SIGTERM", result.stderr);
     else assert.equal(result.status, 42, result.stderr);
-    assert.equal(result.outputAtInterrupt, priorOutput + "started=true\n");
+    assert.equal(result.outputAtInterrupt, priorOutput);
     assert.deepEqual(result.changes, []);
     const client = production();
     await client.finish(result);
     assert.deepEqual(client.writes, []);
     assert.equal(await client.live(), sha);
     assert.equal(result.output, priorOutput);
+  });
+}
+
+for (const [name, interrupt, cleanupError, status, signal] of [
+  ["SIGKILL", "SIGKILL", false, null, "SIGKILL"],
+  ["failed truncation", "refusal", true, 42, null],
+]) {
+  test(`${name} before migration preserves the earlier production success`, async (t) => {
+    const priorOutput = "notes<<END\nfirst ✓\nEND\nother=keep";
+    const result = deploy(t, { ...running(known), priorOutput, interrupt, cleanupError }, 2);
+    assert.equal(result.status, status, result.stderr);
+    assert.equal(result.signal, signal, result.stderr);
+    assert.deepEqual(result.changes, []);
+    const client = production();
+    assert.equal(await client.live(), sha);
+    await client.finish(result);
+    assert.deepEqual({
+      statuses: client.writes.map((post) => post.state),
+      live: await client.live(),
+      output: result.output,
+    }, { statuses: [], live: sha, output: priorOutput });
   });
 }
 
@@ -253,7 +284,29 @@ test("a failed migration reports failure after an unterminated step output", asy
   assert.deepEqual(client.writes.map((post) => post.state), ["failure"]);
 });
 
-test("an interrupted retry restores its own outputs and leaves the first success alone", async (t) => {
+test("a failed npm migration launch preserves the earlier production success", async (t) => {
+  const result = deploy(t, { ...running(known), launchError: true }, 2);
+  assert.equal(result.status, 43, result.stderr);
+  assert.deepEqual(result.changes, []);
+  assert.equal(result.output, "");
+  const client = production();
+  await client.finish(result);
+  assert.deepEqual(client.writes, []);
+  assert.equal(await client.live(), sha);
+});
+
+test("a failed start marker write stops before migration", async (t) => {
+  const result = deploy(t, { ...running(known), outputError: true });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /github-output: No such file or directory/);
+  assert.deepEqual(result.changes, []);
+  const client = production();
+  await client.finish(result);
+  assert.deepEqual(client.writes, []);
+  assert.equal(await client.live(), sha);
+});
+
+test("an interrupted retry preserves its own outputs and leaves the first success alone", async (t) => {
   const client = production();
   const priorOutput = "notes<<END\nfirst\nsecond ✓\nEND\nother=keep";
   const first = deploy(t, { ...running(known), priorOutput });
@@ -265,7 +318,7 @@ test("an interrupted retry restores its own outputs and leaves the first success
   const retry = deploy(t, { ...first.state, priorOutput, interrupt: "refusal" }, 2);
   assert.equal(retry.status, 42, retry.stderr);
   assert.deepEqual(retry.changes, []);
-  assert.equal(retry.outputAtInterrupt, first.output);
+  assert.equal(retry.outputAtInterrupt, priorOutput);
   assert.equal(retry.output, priorOutput);
   await client.finish(retry);
   assert.deepEqual(client.writes.map((post) => post.state), ["success"]);
