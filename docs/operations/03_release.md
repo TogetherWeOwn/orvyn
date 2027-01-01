@@ -15,7 +15,13 @@ Nothing else starts `deploy-production.yml`. Before it changes anything, the run
 1. `.github/scripts/release-gate.sh` runs before the job reads a secret. It stops the run when `main` has moved on or its `Check` has not passed. Start a new run then, because a re-run keeps the old commit.
 2. `scripts/shared-check live-base` asks Cloudflare which commit each Worker serves, also after a rollback by hand, and asks D1 which migrations it has. A deploy ships every merge since the live release, so all migrations that production lacks have to work with the serving code and with the new code.
 
-Then `.github/scripts/deploy-workers.sh` migrates and uploads. It marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. The run posts the `deploy / production` commit status the version tags follow and alerts `OPS_ALERT_WEBHOOK` when it fails. To undo a deploy, see [Recovering](#recovering).
+Then `.github/scripts/deploy-workers.sh` migrates and uploads. It marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. The job alerts `OPS_ALERT_WEBHOOK` on failure or cancellation. To undo a deploy, see [Recovering](#recovering).
+
+If preflight refuses the deploy, the deploy step is skipped, or writing the start marker fails, this run changes nothing in production and leaves any previous successful `deploy / production` status on that commit intact.
+
+The workflow posts the `deploy / production` status that version tags follow only if the deploy step reports `started=true`. This marks the first attempt to apply D1 migrations. A failed or cancelled run after that point can replace an earlier success even if nothing changed.
+
+Check the run log for changes this attempt made and the job result to see whether it completed successfully. To see which versions serve traffic now, run `wrangler deployments status -c <config>` for each Worker.
 
 Pull requests preview as test sites instead of a shared staging deploy ([00 · Development](./00_development.md#test-sites)).
 
