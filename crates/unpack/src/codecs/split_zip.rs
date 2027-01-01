@@ -328,17 +328,19 @@ fn shift_jis_compatible(mut raw: &[u8], utf8: &str) -> bool {
 }
 
 fn same_legacy_raw(mut left: &[u8], mut right: &[u8]) -> bool {
+    if left == right {
+        return true;
+    }
     while let (Some((&a, a_rest)), Some((&b, b_rest))) = (left.split_first(), right.split_first()) {
         if is_sjis_lead(a) && is_sjis_lead(b) {
-            let (Some((&at, a_tail)), Some((&bt, b_tail))) =
+            if let (Some((&at, a_tail)), Some((&bt, b_tail))) =
                 (a_rest.split_first(), b_rest.split_first())
-            else {
-                return false;
-            };
-            if a == b && at == bt && is_sjis_trail(at) {
-                left = a_tail;
-                right = b_tail;
-                continue;
+            {
+                if a == b && at == bt && is_sjis_trail(at) {
+                    left = a_tail;
+                    right = b_tail;
+                    continue;
+                }
             }
         }
         if a == b || (matches!(a, b'/' | b'\\') && matches!(b, b'/' | b'\\')) {

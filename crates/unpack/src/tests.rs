@@ -2276,6 +2276,16 @@ mod zip_names {
     fn accepts_local_unicode_path_for_cp437() {
         let zip = legacy_zip(b"caf\x82.txt", "café.txt", true, false);
         check(&[zip], Some(&["café.txt"]));
+        // Trailing CP437 byte (0x82 overlaps Shift-JIS lead range) must pass
+        // with a one-sided Unicode Path in either header.
+        check(
+            &[legacy_zip(b"caf\x82", "café", true, false)],
+            Some(&["café"]),
+        );
+        check(
+            &[legacy_zip(b"caf\x82", "café", false, true)],
+            Some(&["café"]),
+        );
     }
 
     #[test]
