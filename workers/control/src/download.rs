@@ -76,7 +76,10 @@ const SETTLE_MS: u64 = 1_000;
 /// Storage key of what must outlive a restart: the original object's lease counts, and
 /// `SOCKETS_OPEN` while an object may have sockets.
 const LEDGER: &str = "leases";
+const LIMITED: &str = "limited";
 const SOCKETS_OPEN: u64 = 1 << 32;
+/// Marks a real cooldown 503 reply so report callers do not retry it as a runtime error.
+const COOLDOWN: &str = "x-provider-cooldown";
 /// Storage key of the cooldown after a connection limit, which holds back every account.
 const RETRY_AFTER: &str = "retry_after";
 /// How long a connection limit counts, as a cooldown or as a lower cap.
@@ -1400,8 +1403,16 @@ impl ProviderConnections {
     async fn load(&self) -> Result<()> {
         if self.saved.get().is_none() {
             let saved = self.state.storage().get::<u64>(LEDGER).await?.unwrap_or(0);
+            let limited = self
+                .state
+                .storage()
+                .get::<(usize, u64)>(LIMITED)
+                .await?
+                .filter(|(_, until)| *until > worker::Date::now().as_millis())
+                .unwrap_or_default();
             self.saved.set(Some(saved));
             self.leases.replace(shards::Leases::restore(saved));
+            self.limited.set(limited);
             self.sockets_open.set(saved & SOCKETS_OPEN != 0);
             if self.sockets_open.get() {
                 self.settle();
@@ -1631,21 +1642,26 @@ impl ProviderConnections {
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
         // Send retryable reports to `/lease-report`, which older original objects reject
-        // with 404 before applying anything. Retry once on transport or 5xx failure with the
-        // same identity. On 404, fall back once to `/lease` without retrying so an older
-        // handler never applies the same report twice. A real 4xx already acknowledges it.
+        // with 404 before applying anything. Retry once on transport or generic 5xx failure with
+        // the same identity; never retry an application cooldown 503. On 404, fall back once to
+        // `/lease` without retrying so an older handler never applies the same report twice.
+        let is_app_reply = |reply: &Response| {
+            reply.status_code() < 500 || reply.headers().has(COOLDOWN).unwrap_or(false)
+        };
         let send = |route| provider_object(&self.env, server, route, &body, 0);
+        let fallback_legacy = || async {
+            match send("lease").await {
+                Ok(reply) if is_app_reply(&reply) => Ok(reply),
+                Ok(_) | Err(_) => Err(500u16),
+            }
+        };
         let mut reply = if request.report.is_some() {
             match send("lease-report").await {
-                Ok(reply) if reply.status_code() == 404 => {
-                    send("lease").await.map_err(|_| 429u16)?
-                }
-                Ok(reply) if reply.status_code() < 500 => reply,
+                Ok(reply) if reply.status_code() == 404 => fallback_legacy().await?,
+                Ok(reply) if is_app_reply(&reply) => reply,
                 Ok(_) | Err(_) => match send("lease-report").await {
-                    Ok(reply) if reply.status_code() == 404 => {
-                        send("lease").await.map_err(|_| 429u16)?
-                    }
-                    Ok(reply) if reply.status_code() < 500 => reply,
+                    Ok(reply) if reply.status_code() == 404 => fallback_legacy().await?,
+                    Ok(reply) if is_app_reply(&reply) => reply,
                     Ok(_) | Err(_) => return Err(500),
                 },
             }
@@ -1705,35 +1721,42 @@ impl ProviderConnections {
         let reported_key = request
             .report
             .map(|_| format!("reported:{}", request.shard));
-        let duplicate = match (request.report, reported_key.as_deref()) {
+        let mut duplicate = match (request.report, reported_key.as_deref()) {
             (Some(id), Some(key)) => {
                 reported_slot.get() == Some(id) || storage.get::<u64>(key).await? == Some(id)
             }
             _ => false,
         };
-        if duplicate {
-            request.failure = None;
-            request.refused = None;
-            request.cooldown = None;
-            request.limited = Some(0);
-        }
+        let clear_duplicate = |req: &mut LeaseRequest| {
+            req.failure = None;
+            req.refused = None;
+            req.cooldown = None;
+            req.limited = Some(0);
+        };
         // Without its settings the job may have stopped or changed accounts, so nothing is granted.
         // The failure then needs its own `cooldown` or settings that are still cached to start one.
         let ((snapshot, current, active), refusal) = match settings.await {
             Ok(settings) => (settings, job_stopped()),
             // Never consult remembered outage policy for a versioned report when settings fail.
             Err(err) if request.report.is_some() => {
+                if !duplicate
+                    && request
+                        .report
+                        .is_some_and(|id| reported_slot.get() == Some(id))
+                {
+                    duplicate = true;
+                }
                 if !duplicate {
-                    if let Some((key, length)) = &request.cooldown {
-                        if *length != 0 {
-                            storage
-                                .put(key, worker::Date::now().as_millis() + length)
-                                .await?;
-                        }
-                    }
                     if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
-                        storage.put(key, id).await?;
                         reported_slot.set(Some(id));
+                        if let Some((cooldown_key, length)) = &request.cooldown {
+                            if *length != 0 {
+                                storage
+                                    .put(cooldown_key, worker::Date::now().as_millis() + length)
+                                    .await?;
+                            }
+                        }
+                        storage.put(key, id).await?;
                     }
                 }
                 return Err(err);
@@ -1743,24 +1766,46 @@ impl ProviderConnections {
                 Err(err),
             ),
         };
+        // Re-check synchronously after settings.await so overlapping retries cannot double-apply.
+        if !duplicate
+            && request
+                .report
+                .is_some_and(|id| reported_slot.get() == Some(id))
+        {
+            duplicate = true;
+        }
+        if duplicate {
+            clear_duplicate(&mut request);
+        }
         let Some(snapshot) = snapshot.filter(|_| active || request.cooldown.is_none()) else {
-            if let Some((key, length)) = &request.cooldown {
-                // The remembered live settings may be old, so they count only after a read.
+            if !duplicate {
+                if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
+                    reported_slot.set(Some(id));
+                    if let Some((cooldown_key, length)) = &request.cooldown {
+                        // The remembered live settings may be old, so they count only after a read.
+                        let length = if refusal.is_ok() {
+                            Cooldown::live_length(&current, cooldown_key, *length)
+                        } else {
+                            *length
+                        };
+                        if length != 0 {
+                            storage
+                                .put(cooldown_key, worker::Date::now().as_millis() + length)
+                                .await?;
+                        }
+                    }
+                    storage.put(key, id).await?;
+                }
+            } else if let Some((cooldown_key, length)) = &request.cooldown {
                 let length = if refusal.is_ok() {
-                    Cooldown::live_length(&current, key, *length)
+                    Cooldown::live_length(&current, cooldown_key, *length)
                 } else {
                     *length
                 };
                 if length != 0 {
                     storage
-                        .put(key, worker::Date::now().as_millis() + length)
+                        .put(cooldown_key, worker::Date::now().as_millis() + length)
                         .await?;
-                }
-            }
-            if !duplicate {
-                if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
-                    storage.put(key, id).await?;
-                    reported_slot.set(Some(id));
                 }
             }
             return refusal;
@@ -1777,6 +1822,11 @@ impl ProviderConnections {
             LimitScope::Account
         };
         let limited = request.limited.unwrap_or(0);
+        let claim_report = if !duplicate {
+            request.report.inspect(|&id| reported_slot.set(Some(id)))
+        } else {
+            None
+        };
         let lowered = active && limited != 0 && {
             // The lease may be for more connections than the object has.
             let mut leases = self.leases.borrow_mut();
@@ -1784,14 +1834,13 @@ impl ProviderConnections {
             drop(leases);
             self.lower(request.cap, limited)
         };
-        if !lowered {
+        if lowered {
+            storage.put(LIMITED, self.limited.get()).await?;
+        } else {
             keys.record(&storage, &live.policy, failure, scope).await?;
         }
-        if !duplicate {
-            if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
-                storage.put(key, id).await?;
-                reported_slot.set(Some(id));
-            }
+        if let (Some(id), Some(key)) = (claim_report, reported_key.as_deref()) {
+            storage.put(key, id).await?;
         }
         if !active {
             return refusal;
@@ -1831,7 +1880,11 @@ impl ProviderConnections {
         }
         self.save().await?;
         match granted {
-            0 if cooling => Response::error("Provider is cooling down", 503),
+            0 if cooling => {
+                let mut response = Response::error("Provider is cooling down", 503)?;
+                response.headers_mut().set(COOLDOWN, "1")?;
+                Ok(response)
+            }
             0 => Response::error("Provider is busy", 429),
             _ => Response::from_json(&granted),
         }

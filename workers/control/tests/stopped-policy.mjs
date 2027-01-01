@@ -139,17 +139,17 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
       const lane = (pair = false) => send(`${host}#1`, "lane", {
         ...batch(id, before), ...(pair && { ids: ["<one>", "<two>"] }), shard: 1, shards: 2,
       });
-      const leaseResponse = async (shard, holding = 0) => {
+      const leaseResponse = async (shard, holding = 0, cap = 4) => {
         const response = await providers.get(providers.idFromName(host)).fetch("https://provider.internal/lease", {
           method: "POST",
           body: JSON.stringify({
-            job: id, server: 0, snapshot: digest(before), shard, shards: 2, holding, cap: 4, limited: 0,
+            job: id, server: 0, snapshot: digest(before), shard, shards: 2, holding, cap, limited: 0,
           }),
         });
         const text = await response.text();
         return { status: response.status, granted: response.status === 200 ? JSON.parse(text) : undefined };
       };
-      const lease = async (shard, holding = 0) => (await leaseResponse(shard, holding)).status;
+      const lease = async (shard, holding = 0, cap = 4) => (await leaseResponse(shard, holding, cap)).status;
       // Two other connections survive the limit. Applying it twice would leave none.
       if (limit) {
         const other = await leaseResponse(2);
@@ -193,16 +193,17 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
         if (limit) {
           if (legacy) {
             // A legacy receiver that answers 404 on /lease-report falls back once to /lease and
-            // does not retry a lost reply, so the limit is applied once and shard 2 keeps 2.
+            // does not retry a lost reply, so the limit is applied once and allowed stays at 2.
             check("batch", answer, 429);
-            const next = await leaseResponse(2, 2);
+            check("next lease", await lease(1), 421);
+            const next = await leaseResponse(2, 2, 2);
             check("surviving lease", next.status, 200);
             check("surviving granted", next.granted, 2);
           } else {
             check("batch", answer, drop === "always" ? 200 : 429);
             check("next lease", await lease(1), drop === "always" ? 200 : 421);
             if (drop !== "always") {
-              const surviving = await leaseResponse(2, 2);
+              const surviving = await leaseResponse(2, 2, 2);
               check("surviving lease", surviving.status, 200);
               check("surviving granted", surviving.granted, 2);
             }
