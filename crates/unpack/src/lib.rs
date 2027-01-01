@@ -790,36 +790,38 @@ fn check_path(paths: &mut BTreeSet<String>, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// The key, size and ETag of one archive volume.
+type Located<'a> = (&'a str, u64, Option<&'a str>);
+
 trait Volumes {
-    async fn locate(&mut self, index: usize) -> Result<(&str, u64)>;
+    async fn locate(&mut self, index: usize) -> Result<Located<'_>>;
 }
 
 impl Volumes for &[&StagedArtifact] {
-    async fn locate(&mut self, index: usize) -> Result<(&str, u64)> {
+    async fn locate(&mut self, index: usize) -> Result<Located<'_>> {
         let artifact = self
             .get(index)
             .ok_or(Error::Invalid("missing archive volume"))?;
-        Ok((artifact.key(), artifact.bytes()))
+        Ok((artifact.key(), artifact.bytes(), artifact.etag()))
     }
 }
 
 struct StreamingVolumes<'a, V> {
     source: &'a V,
-    ready: Vec<Option<(String, u64)>>,
+    ready: Vec<Option<StagedArtifact>>,
 }
 
 impl<V: VolumeSource> Volumes for StreamingVolumes<'_, V> {
-    async fn locate(&mut self, index: usize) -> Result<(&str, u64)> {
+    async fn locate(&mut self, index: usize) -> Result<Located<'_>> {
         let current = self
             .ready
             .get_mut(index)
             .ok_or(Error::Invalid("unexpected archive volume"))?;
         if current.is_none() {
-            let artifact = self.source.volume(index).await?;
-            *current = Some((artifact.key().to_owned(), artifact.bytes()));
+            *current = Some(self.source.volume(index).await?);
         }
-        let (key, size) = current.as_ref().expect("volume is ready");
-        Ok((key, *size))
+        let artifact = current.as_ref().expect("volume is ready");
+        Ok((artifact.key(), artifact.bytes(), artifact.etag()))
     }
 }
 
@@ -896,20 +898,22 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
             } else {
                 part_range
             };
-            let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+            let (key, size, etag) = locate(&mut self.volumes, self.cancel, volume).await?;
             if range(offset, size) != (offset, length) {
                 return Ok(bytes);
             }
             let mut next = offset + length as u64;
             let mut next_volume = volume;
             let (mut key, mut size) = (key.to_owned(), size);
+            let mut etag = etag.map(str::to_owned);
             if next == size && volume + 1 < self.packed_volumes {
                 next_volume += 1;
                 next = 0;
-                let (next_key, next_size) =
+                let (next_key, next_size, next_etag) =
                     locate(&mut self.volumes, self.cancel, next_volume).await?;
                 key = next_key.to_owned();
                 size = next_size;
+                etag = next_etag.map(str::to_owned);
             }
             let (start, length) = range(next, size);
             if start == next && length > 0 {
@@ -918,7 +922,11 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
                     volume: next_volume,
                     offset: start,
                     length,
-                    read: Box::pin(async move { store.read_range(&key, start, length).await }),
+                    read: Box::pin(async move {
+                        store
+                            .read_staged(&key, etag.as_deref(), start, length)
+                            .await
+                    }),
                     bytes: None,
                 });
             }
@@ -927,13 +935,13 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
     }
 
     async fn read_now(&mut self, volume: usize, offset: u64, length: usize) -> Result<Vec<u8>> {
-        let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+        let (key, size, etag) = locate(&mut self.volumes, self.cancel, volume).await?;
         if offset > size || length as u64 > size - offset {
             return Err(Error::Invalid("range exceeds archive volume"));
         }
         match select(
             pin!(self.cancel.cancelled()),
-            pin!(self.store.read_range(key, offset, length)),
+            pin!(self.store.read_staged(key, etag, offset, length)),
         )
         .await
         {
@@ -947,7 +955,7 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
             let event = self.receive().await?;
             match event {
                 Event::VolumeSize(volume, reply) => {
-                    let (_, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+                    let (_, size, _) = locate(&mut self.volumes, self.cancel, volume).await?;
                     let _ = reply.send(Ok(size));
                 }
                 Event::Read(volume, offset, length, reply) => {
@@ -955,19 +963,26 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
                     let _ = reply.send(Ok(bytes));
                 }
                 Event::ReadAhead(first, second, reply) => {
-                    let (key, size) = locate(&mut self.volumes, self.cancel, first.volume).await?;
+                    let (key, size, etag) =
+                        locate(&mut self.volumes, self.cancel, first.volume).await?;
                     if first.offset > size || first.length as u64 > size - first.offset {
                         return Err(Error::Invalid("range exceeds archive volume"));
                     }
-                    let first_key = key.to_owned();
-                    let (key, size) = locate(&mut self.volumes, self.cancel, second.volume).await?;
+                    let (first_key, first_etag) = (key.to_owned(), etag.map(str::to_owned));
+                    let (key, size, etag) =
+                        locate(&mut self.volumes, self.cancel, second.volume).await?;
                     if second.offset > size || second.length as u64 > size - second.offset {
                         return Err(Error::Invalid("range exceeds archive volume"));
                     }
                     let (bytes, ahead) = futures_util::future::join(
+                        self.store.read_staged(
+                            &first_key,
+                            first_etag.as_deref(),
+                            first.offset,
+                            first.length,
+                        ),
                         self.store
-                            .read_range(&first_key, first.offset, first.length),
-                        self.store.read_range(key, second.offset, second.length),
+                            .read_staged(key, etag, second.offset, second.length),
                     )
                     .await;
                     let _ = reply.send(Ok((bytes?, ahead.ok())));
@@ -1007,7 +1022,7 @@ async fn locate<'a>(
     volumes: &'a mut impl Volumes,
     cancel: &CancellationToken,
     index: usize,
-) -> Result<(&'a str, u64)> {
+) -> Result<Located<'a>> {
     match select(pin!(cancel.cancelled()), pin!(volumes.locate(index))).await {
         Either::Left(_) => Err(StorageError::Cancelled.into()),
         Either::Right((volume, _)) => volume,

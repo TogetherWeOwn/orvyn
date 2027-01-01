@@ -12,8 +12,8 @@ export function archiveCatalogFixture(env, id, mode) {
       method: "POST", body: JSON.stringify(data),
     });
   };
-  const prefix = () => env.DB.prepare("SELECT output_prefix FROM jobs WHERE id = ?")
-    .bind(id).first("output_prefix");
+  const prefix = () => env.DB.prepare("SELECT folder FROM jobs WHERE id = ?")
+    .bind(id).first("folder");
   const wrap = (target, intercept) => new Proxy(target, {
     get(target, property) {
       const overridden = intercept(property);
@@ -67,6 +67,8 @@ export function archiveCatalogFixture(env, id, mode) {
   return {
     env: Object.assign(Object.create(env), { DB: db, STAGING: staging, COMPLETED: completed }),
     async run(name, callback) {
+      // This second step runs beside the measured one.
+      if (name.includes(" (saved by version ")) return callback();
       if (mode === "legacy" && name === "read NZB file plan") {
         const files = await callback();
         for (const file of files) delete file.check_multi_archive_paths;

@@ -4,6 +4,7 @@ use std::{
 };
 
 use futures_util::stream;
+use md5::{Digest, Md5};
 use nzb_storage::{
     ByteStream, CleanupJournal, MultipartStore, Part, RangeStore, Result, StagingStore,
     StorageError, MAX_RANGE_BYTES,
@@ -116,6 +117,11 @@ impl FuzzStore {
     }
 }
 
+fn etag(data: &[u8]) -> String {
+    let digest: [u8; 16] = Md5::digest(data).into();
+    format!("{:032x}", u128::from_be_bytes(digest))
+}
+
 impl MultipartStore for FuzzStore {
     async fn begin(&self, key: &str) -> Result<String> {
         self.uploads
@@ -132,7 +138,7 @@ impl MultipartStore for FuzzStore {
         Ok(format!("etag-{number}"))
     }
 
-    async fn complete(&self, key: &str, _: &str, parts: &[Part]) -> Result<()> {
+    async fn complete(&self, key: &str, _: &str, parts: &[Part]) -> Result<String> {
         let mut uploaded = self
             .uploads
             .borrow_mut()
@@ -148,8 +154,9 @@ impl MultipartStore for FuzzStore {
                 .ok_or(StorageError::MissingObject)?;
             object.extend_from_slice(&bytes);
         }
+        let etag = etag(&object);
         self.objects.borrow_mut().insert(key.to_owned(), object);
-        Ok(())
+        Ok(etag)
     }
 
     async fn abort(&self, key: &str, _: &str) -> Result<()> {
@@ -164,9 +171,9 @@ impl MultipartStore for FuzzStore {
 }
 
 impl StagingStore for FuzzStore {
-    async fn read(&self, key: &str) -> Result<ByteStream<'_>> {
+    async fn read(&self, key: &str) -> Result<(String, ByteStream<'_>)> {
         let data = self.get(key).ok_or(StorageError::MissingObject)?;
-        Ok(Box::pin(stream::iter([Ok(data)])))
+        Ok((etag(&data), Box::pin(stream::iter([Ok(data)]))))
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
