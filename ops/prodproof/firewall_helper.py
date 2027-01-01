@@ -10,6 +10,9 @@ Install a root-owned copy, give it a root-owned policy, and allow only that copy
 
 It takes the three commands that origin.py runs and refuses everything else: insert an expiring ACCEPT
 rule that matches the policy, list the proof rules, and delete one listed proof rule.
+
+Note on concurrency: if `sudo` is killed before `hold()` acquires `LOCK_SH`, an in-flight insert could
+race past `retire()` releasing `LOCK_EX`. Every rule therefore carries a bounded `--datestop` expiry.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -78,24 +81,35 @@ def check_insert(rules, chain, rule):
         end = datetime.strptime(expires, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
     except ValueError:
         raise Refused(f"invalid expiry {expires!r}") from None
-    require(end <= datetime.now(timezone.utc) + LONGEST, "the rule would stay open too long")
+    now = datetime.now(timezone.utc)
+    require(end >= now, "the rule expiry is in the past")
+    require(end <= now + LONGEST, "the rule would stay open too long")
 
 
 def hold(path):
     """Shares the harness's lock. The returned descriptor passes to iptables, so recovery cannot
-    overlook an insert that is still running."""
+    overlook an insert that is still running. If `sudo` is killed before `LOCK_SH` is acquired, the
+    insert's bounded `--datestop` expiry ensures any late rule expires automatically."""
+    caller = int(os.environ["SUDO_UID"])
+    # Check file type and ownership before opening so root never opens a FIFO, device, or symlink.
+    before = os.lstat(path)
+    require(stat.S_ISREG(before.st_mode) and before.st_uid == caller, f"{path} is not your lock file")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    info = os.fstat(fd)
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == int(os.environ["SUDO_UID"]), f"{path} is not your lock file")
-    deadline = time.monotonic() + LOCK_SECONDS
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            os.set_inheritable(fd, True)
-            return fd
-        except BlockingIOError:
-            require(time.monotonic() < deadline, "the firewall lock is held")
-            time.sleep(0.1)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == caller, f"{path} is not your lock file")
+        deadline = time.monotonic() + LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                os.set_inheritable(fd, True)
+                return fd
+            except BlockingIOError:
+                require(time.monotonic() < deadline, "the firewall lock is held")
+                time.sleep(0.1)
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def run(arguments, execute=os.execve):
@@ -107,6 +121,9 @@ def run(arguments, execute=os.execve):
             hold(lock)
             execute(path, arguments[5:], {"PATH": SYSTEM_PATH})
         case [backend, "-w", "5", "-S"]:
+            print("\n".join(listing(rules, backend)))
+        case [backend, "-w", "5", "-S", host]:
+            require(proof_host(rules, host), f"{host!r} is not covered by the policy")
             print("\n".join(listing(rules, backend)))
         case [backend, "-w", "5", "-D", chain, *rule]:
             # Only words that iptables itself printed are passed on, so no option can be smuggled in.
