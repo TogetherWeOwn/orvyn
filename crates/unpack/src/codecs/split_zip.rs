@@ -16,7 +16,14 @@ struct CentralName {
     local_offset: u64,
     flags: u16,
     name: Vec<u8>,
-    unicode: bool,
+    unicode: UnicodePath,
+}
+
+#[derive(PartialEq)]
+enum UnicodePath {
+    Absent,
+    Invalid,
+    Valid,
 }
 
 pub(super) struct Names {
@@ -91,14 +98,14 @@ pub(super) fn normalize(mut reader: Reader) -> Result<(Normalized, Names)> {
             directory.extend(&variable);
             local_offset(&entry, extra)?
         };
-        let unicode = unicode_path(name, extra);
+        let (name, unicode) = effective_name(name, extra);
         names.entries.insert(
             central_offset,
             CentralName {
                 local_offset,
                 flags: u16_at(&entry, 8),
-                name: unicode.unwrap_or(name).to_vec(),
-                unicode: unicode.is_some(),
+                name: name.to_vec(),
+                unicode,
             },
         );
     }
@@ -173,19 +180,25 @@ fn extra_fields(mut extra: &[u8], id: u16) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-fn unicode_path<'a>(name: &[u8], extra: &'a [u8]) -> Option<&'a [u8]> {
+fn effective_name<'a>(name: &'a [u8], extra: &'a [u8]) -> (&'a [u8], UnicodePath) {
     // Like ZipArchive, apply the last valid override, always checking the
     // checksum against the original header bytes before separator folding.
-    let mut crc = None;
-    extra_fields(extra, 0x7075)
-        .filter_map(|field| {
-            let path = field.get(5..)?;
-            (field[0] == 1
-                && u32_at(field, 1) == *crc.get_or_insert_with(|| crc32fast::hash(name))
-                && std::str::from_utf8(path).is_ok())
-            .then_some(path)
-        })
-        .last()
+    let mut fields = extra_fields(extra, 0x7075).peekable();
+    if fields.peek().is_none() {
+        return (name, UnicodePath::Absent);
+    }
+    let crc = crc32fast::hash(name);
+    let mut result = (name, UnicodePath::Invalid);
+    for field in fields {
+        if field.len() >= 5
+            && field[0] == 1
+            && u32_at(field, 1) == crc
+            && std::str::from_utf8(&field[5..]).is_ok()
+        {
+            result = (&field[5..], UnicodePath::Valid);
+        }
+    }
+    result
 }
 
 impl Names {
@@ -226,6 +239,41 @@ impl Names {
     }
 }
 
+fn same_path(left: &[u8], right: &[u8]) -> bool {
+    left.split(|b| matches!(b, b'/' | b'\\'))
+        .eq(right.split(|b| matches!(b, b'/' | b'\\')))
+}
+
+fn matches_legacy_path(raw: &[u8], path: &[u8]) -> bool {
+    // ZipArchive's CP437 decoder is private, and discarded duplicates have
+    // no ZipFileEntry from which to retrieve a decoded name.
+    const HIGH: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ',
+        'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú',
+        'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡',
+        '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟',
+        '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘',
+        '┌', '█', '▄', '▌', '▐', '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ',
+        '∞', 'φ', 'ε', '∩', '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²',
+        '■', '\u{a0}',
+    ];
+    let cp437: String = raw
+        .iter()
+        .map(|&b| {
+            if b.is_ascii() {
+                char::from(b)
+            } else {
+                HIGH[usize::from(b - 128)]
+            }
+        })
+        .collect();
+    // Decode before folding separators: 0x5c can be a Shift-JIS trail byte.
+    same_path(cp437.as_bytes(), path)
+        || encoding_rs::SHIFT_JIS
+            .decode_without_bom_handling_and_without_replacement(raw)
+            .is_some_and(|decoded| same_path(decoded.as_bytes(), path))
+}
+
 fn check_local(reader: &mut Reader, central: &CentralName) -> Result<u64> {
     reader.seek(SeekFrom::Start(central.local_offset))?;
     let mut header = [0; 30];
@@ -248,14 +296,21 @@ fn check_local(reader: &mut Reader, central: &CentralName) -> Result<u64> {
     let mut variable = vec![0; variable_len];
     reader.read_exact(&mut variable)?;
     let (name, extra) = variable.split_at(len);
-    let unicode = unicode_path(name, extra);
-    let local = unicode.unwrap_or(name);
-    if (central.unicode && unicode.is_none())
+    let (local, unicode) = effective_name(name, extra);
+    if (central.unicode == UnicodePath::Valid && unicode != UnicodePath::Valid)
         || ((flags ^ central.flags) & UTF8 != 0 && (!local.is_ascii() || !central.name.is_ascii()))
-        || local
-            .split(|b| matches!(b, b'/' | b'\\'))
-            .eq(central.name.split(|b| matches!(b, b'/' | b'\\')))
     {
+        return Ok(start);
+    }
+    let matches = match (&central.unicode, unicode) {
+        (UnicodePath::Invalid, UnicodePath::Valid) => false,
+        (UnicodePath::Absent, UnicodePath::Valid) if central.flags & UTF8 == 0 => {
+            same_path(&central.name, local)
+                || (same_path(&central.name, name) && matches_legacy_path(&central.name, local))
+        }
+        _ => same_path(&central.name, local),
+    };
+    if matches {
         return Ok(start);
     }
     Err(Error::Invalid("ZIP local and central filenames differ"))

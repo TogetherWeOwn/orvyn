@@ -2100,31 +2100,68 @@ mod zip_names {
         check(&[zip], Some(&["a/b.txt"]));
     }
 
-    #[test]
-    fn checks_unicode_paths_against_shift_jis_names() {
-        let raw = b"\x82\xa0.txt"; // あ.txt in Shift-JIS
-        let path = "あ.txt";
+    fn legacy_zip(raw: &[u8], path: &str, local: bool, central_override: bool) -> Vec<u8> {
         let mut field = 0x7075u16.to_le_bytes().to_vec();
         field.extend((5 + path.len() as u16).to_le_bytes());
         field.push(1);
         field.extend(crc32fast::hash(raw).to_le_bytes());
         field.extend(path.as_bytes());
-        let mut zip = zip_members(&["aa.txt"]);
+        let mut zip = zip_members(&[&"a".repeat(raw.len())]);
         let start = central(&zip);
-        zip[30..36].copy_from_slice(raw);
-        zip[start + 46..start + 52].copy_from_slice(raw);
-        zip[start + 30..start + 32].copy_from_slice(&(field.len() as u16).to_le_bytes());
-        zip.splice(start + 52..start + 52, field.iter().copied());
+        zip[30..30 + raw.len()].copy_from_slice(raw);
+        zip[start + 46..start + 46 + raw.len()].copy_from_slice(raw);
+        if central_override {
+            let at = start + 46 + raw.len();
+            zip[start + 30..start + 32].copy_from_slice(&(field.len() as u16).to_le_bytes());
+            zip.splice(at..at, field.iter().copied());
+        }
+        if local {
+            let at = 30 + raw.len();
+            zip[28..30].copy_from_slice(&(field.len() as u16).to_le_bytes());
+            zip.splice(at..at, field);
+        }
         let end = zip.len() - 22;
+        let start = central(&zip);
         zip[end + 12..end + 16].copy_from_slice(&((end - start) as u32).to_le_bytes());
-        check(std::slice::from_ref(&zip), Some(&[path]));
-
-        zip[28..30].copy_from_slice(&(field.len() as u16).to_le_bytes());
-        zip.splice(36..36, field.iter().copied());
-        let end = zip.len() - 22;
-        let start = central(&zip);
         zip[end + 16..end + 20].copy_from_slice(&(start as u32).to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn accepts_local_unicode_path_for_cp437() {
+        let zip = legacy_zip(b"caf\x82.txt", "café.txt", true, false);
+        check(&[zip], Some(&["café.txt"]));
+    }
+
+    #[test]
+    fn accepts_local_unicode_path_for_shift_jis() {
+        let zip = legacy_zip(b"\x82\xa0.txt", "あ.txt", true, false);
+        // ZipArchive still presents the central name using its CP437 fallback.
+        check(&[zip], Some(&["éá.txt"]));
+    }
+
+    #[test]
+    fn rejects_conflicting_local_unicode_path() {
+        let zip = legacy_zip(b"\x82\xa0.txt", "い.txt", true, false);
+        check(&[zip], None);
+    }
+
+    #[test]
+    fn rejects_damaged_legacy_name_with_local_unicode_path() {
+        let mut zip = legacy_zip(b"caf\x82.txt", "café.txt", true, false);
+        let start = central(&zip);
+        zip[start + 46 + 3] ^= 1;
+        check(&[zip], None);
+    }
+
+    #[test]
+    fn checks_unicode_paths_against_shift_jis_names() {
+        let raw = b"\x82\xa0.txt";
+        let path = "あ.txt";
+        check(&[legacy_zip(raw, path, false, true)], Some(&[path]));
+        let zip = legacy_zip(raw, path, true, true);
         check(std::slice::from_ref(&zip), Some(&[path]));
+        let start = central(&zip);
         for offset in [5, 11] {
             let mut damaged = zip.clone();
             damaged[start + 52 + offset] ^= 1;
