@@ -6,7 +6,7 @@ pub(super) fn covered<T: Staged>(staged: &[T], saved: &[T]) -> bool {
     !saved.is_empty()
         && saved.iter().all(|planned| {
             let identity = planned.identity();
-            staged.iter().any(|file| file.identity() == identity)
+            identity.3.is_some() && staged.iter().any(|file| file.identity() == identity)
         })
 }
 
@@ -58,6 +58,13 @@ mod tests {
             etag: None,
             ..file("a", 10)
         };
+        assert!(!covered(
+            &[File {
+                etag: None,
+                ..file("a", 10)
+            }],
+            std::slice::from_ref(&unidentified)
+        ));
         assert!(!covered(&staged, &[unidentified]));
         let other = File {
             scope: "job-2",

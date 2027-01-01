@@ -579,6 +579,10 @@ export async function promisedBytesSmoke(context) {
     refuse("other data in a slice and a lost article", [...all, index, spare, vol(b, { body: changed(vbody, 200), lost: 1 })]);
   }
 
+  const sameContent = [["clip-one.bin", lone], ["clip-two.bin", lone]];
+  check("same-content downloads keep both named outputs", [whole, enough, ...sameContent.map(([name, body]) => ({ name, body }))],
+    false, [...described, ...sameContent]);
+
   // Each case runs in one of the four modes: with articles that the lane decodes or that arrive decoded, and
   // with all volumes from the start or on demand. The digest of a download is known in two of them.
   // `PROMISED_BYTES=0,1` runs all cases in these modes.
@@ -629,10 +633,19 @@ export async function promisedBytesSmoke(context) {
           }
           if (found.size !== files.length) problems.push("unexpected output count");
         }
+        const expectedDigests = new Set(files.map(([, body]) => hash(body)));
+        const remaining = new Map();
+        for (const sum of found.values()) remaining.set(sum, (remaining.get(sum) ?? 0) + 1);
         for (const file of downloads.filter((file) => !file.parity)) {
           if (notes?.includes(file.name + " could not be checked.") ||
               notes?.includes(file.name + " was rebuilt from PAR2. No part of the original arrived.")) continue;
-          if (![...found.values()].includes(hash(file.body))) problems.push(`lost the ${[file.lost ?? []].flat().length ? "incomplete" : "whole"} download ${file.name}`);
+          const sum = hash(file.body);
+          const count = remaining.get(sum) ?? 0;
+          // PAR2 can make one canonical output stand for several arrivals. The explicit output paths
+          // were already checked separately above, so a canonical match cannot hide a missing path.
+          const represented = expectedDigests.has(sum) ? [...found.values()].includes(sum) : count > 0;
+          if (!represented) problems.push(`lost the ${[file.lost ?? []].flat().length ? "incomplete" : "whole"} download ${file.name}`);
+          if (count > 0) remaining.set(sum, count - 1);
         }
         for (const [name, sum] of found) if (!known.has(sum)) problems.push(`unknown bytes in ${name}`);
         // The job cannot know that these are the bytes that were posted.

@@ -93,6 +93,7 @@ impl Pipeline {
                 let artifact = staging
                     .artifact(&file.scope, &file.key, file.bytes)
                     .unwrap_or(Err(StorageError::ForeignArtifact))
+                    .map(|staged| staged.with_etag(file.etag()))
                     .map_err(storage_error)?;
                 artifact
                     .publish_journaled(

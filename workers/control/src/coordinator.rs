@@ -1738,10 +1738,18 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str, mark: i32) -> Re
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
-        // A write that was already on its way can bring a file back after this. So a job that goes on
-        // keeps the row. It removes the file again before it is done, and history deletes it once more.
-        let keep = !matches!(job.state.as_str(), "completed" | "failed" | "deleted");
-        if job.state == "completed" {
+        let numbered_output = job.state == "completed"
+            && job.folder.as_deref().is_some_and(|folder| {
+                job.output
+                    .as_deref()
+                    .and_then(|output| output.strip_suffix(folder))
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+            });
+        // Numbered output is recorded in completed_objects by the folder trigger. The old
+        // paths still need cleanup, and history needs their records if a late write lands again.
+        let keep =
+            numbered_output || !matches!(job.state.as_str(), "completed" | "failed" | "deleted");
+        if job.state == "completed" && !numbered_output {
             let preserve = db.sql(
                 "INSERT OR IGNORE INTO completed_objects (job_id, object_key)
                  SELECT final_objects.job_id, object_key FROM final_objects JOIN jobs ON jobs.id = job_id

@@ -244,7 +244,7 @@ impl Pipeline {
                         .db
                         .job(context.id)
                         .await?
-                        .is_some_and(|job| job.folder.is_some());
+                        .is_some_and(|job| job.folder.is_some() || job.output_prefix.is_some());
                     if started {
                         return Err(error("archive paths could not be read"));
                     }

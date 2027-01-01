@@ -1635,17 +1635,18 @@ impl Pipeline {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
                         landed = Some(object.uploaded().as_millis());
-                        let etag = object.etag();
-                        if file.crcs.is_none() || cursor.partial {
-                            // Legacy and incomplete downloads have no complete set of part CRCs.
-                            checked = false;
-                        } else {
-                            file.check_completed_parts(context, &key, &etag).await?;
-                        }
-                        found = Some(etag);
+                        found = Some(object.etag());
                     }
                     _ => return Err(error("staged file size does not match its checkpoint")),
                 }
+            }
+        }
+        if let Some(etag) = &found {
+            if file.crcs.is_none() || cursor.partial {
+                // Legacy and incomplete downloads have no complete set of part CRCs.
+                checked = false;
+            } else {
+                file.check_completed_parts(context, &key, etag).await?;
             }
         }
         let fresh = generation.is_some() && (!single || found.is_none());
@@ -4416,7 +4417,8 @@ impl worker::DurableObject for DownloadLane {
             let pipeline = Pipeline {
                 env: self.env.clone(),
                 id: lane.job,
-                attempt: lane.attempt,
+                // An older request without an attempt can resume only the first run.
+                attempt: Some(lane.attempt.unwrap_or_default()),
             };
             let deadline = lane
                 .deadline
