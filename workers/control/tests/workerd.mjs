@@ -15,6 +15,7 @@ import { promisedBytesSmoke } from "./promised-bytes.mjs";
 import { groups, manual, parts as groupParts } from "./groups.mjs";
 import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
+import { laneUploadsSmoke } from "./lane-uploads.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 if (process.argv[3] === "paused") {
@@ -1251,6 +1252,7 @@ import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagedChangeFixture } from "./tests/staged-change-fixture.mjs";
 import { earlierVersionFixture } from "./tests/earlier-version-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
+import { LaneUploads } from "./tests/lane-uploads-fixture.mjs";
 import { heldCounterWrites } from "./tests/counter-writes-fixture.mjs";
 const stageJournal = (db) => {
   const inner = new WeakMap();
@@ -1484,16 +1486,25 @@ class CountingDownloadLane extends Lane {
       super(ctx, heldCounterWrites(env));
       return;
     }
+    const uploads = new LaneUploads();
     super(ctx, new Proxy(env, {
       get: (target, property) => {
-        if (property === "STAGING") return countStagedHeads(target.STAGING);
+        if (property === "STAGING") return uploads.wrap(countStagedHeads(target.STAGING));
         if (property === "DB") return stageJournal(target.DB);
         return Reflect.get(target, property);
       },
     }));
+    this.uploads = uploads;
   }
-  fetch(request) {
-    if (new URL(request.url).pathname === "/fixture-abort") this.ctx.abort("fixture lane abort");
+  async fetch(request) {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/fixture-abort") this.ctx.abort("fixture lane abort");
+    const fault = /^\\/fixture-upload\\/(\\w+)$/.exec(pathname)?.[1];
+    if (fault) {
+      if (["reached", "release"].includes(fault)) await this.uploads[fault]();
+      else this.uploads.fault(fault);
+      return new Response(null, { status: 204 });
+    }
     return super.fetch(request);
   }
 }
@@ -1928,6 +1939,8 @@ const controlModules = [
     contents: await read(root, "tests/staged-change-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/earlier-version-fixture.mjs", root)),
     contents: await read(root, "tests/earlier-version-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/lane-uploads-fixture.mjs", root)),
+    contents: await read(root, "tests/lane-uploads-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -9488,6 +9501,19 @@ try {
     "step-stats": () => stepStatsSmoke(db),
     "lane-stats": () => laneStatsSmoke(db),
     lanes: () => laneSmoke(db, bucket),
+    "lane-uploads": async () => {
+      const settings = await fixtureSettings();
+      const namespace = await mf.getDurableObjectNamespace("LANES", "control");
+      await laneUploadsSmoke({
+        events: (id) => {
+          const ref = `j-${createHash("sha256").update(id).update("\0job").digest("hex").slice(0, 20)}`;
+          return observations.filter((line) => line.includes(`job_ref: '${ref}'`));
+        },
+        addIndex, finished, until, arr, parts, articleGates, calls, db, bucket, staging,
+        lane: (id, number) => namespace.get(namespace.idFromName(`${id}-f${number}`)),
+        limit: (rate) => api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, global_bytes_per_second: rate }) }),
+      });
+    },
   };
   const runPart = {
     signatures: async () => signatureSmoke(bucket, await fixtureSettings()),
@@ -9515,7 +9541,7 @@ try {
   else if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
   else if (shard === "all") {
     for (const group of Object.keys(run)) {
-      if (!["step-stats", "lane-stats", "lanes"].includes(group)) await run[group]();
+      if (!["step-stats", "lane-stats", "lanes", "lane-uploads"].includes(group)) await run[group]();
     }
   } else await (run[shard] ?? runPart[shard])();
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
