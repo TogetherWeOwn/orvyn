@@ -15,7 +15,13 @@ Nothing else starts `deploy-production.yml`. Before it changes anything, the run
 1. `.github/scripts/release-gate.sh` runs before the job reads a secret. It stops the run when `main` has moved on or its `Check` has not passed. Start a new run then, because a re-run keeps the old commit.
 2. `scripts/shared-check live-base` asks Cloudflare which commit each Worker serves, also after a rollback by hand, and asks D1 which migrations it has. A deploy ships every merge since the live release, so all migrations that production lacks have to work with the serving code and with the new code.
 
-Then `.github/scripts/deploy-workers.sh` migrates and uploads. It marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. The run posts the `deploy / production` commit status the version tags follow and alerts `OPS_ALERT_WEBHOOK` when it fails. To undo a deploy, see [Recovering](#recovering).
+Then `.github/scripts/deploy-workers.sh` migrates and uploads. It marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. The job alerts `OPS_ALERT_WEBHOOK` on failure or cancellation. To undo a deploy, see [Recovering](#recovering).
+
+If preflight refuses the deploy, the deploy step is skipped, or writing the start marker fails, this run changes nothing in production and leaves any previous successful `deploy / production` status on that commit intact.
+
+The workflow posts the `deploy / production` status that version tags follow only if the deploy step reports `started=true`. This marks the first attempt to apply D1 migrations. A failed or cancelled run after that point can replace an earlier success even if nothing changed.
+
+Check the run log for changes this attempt made and the job result to see whether it completed successfully. To see which versions serve traffic now, run `wrangler deployments status -c <config>` for each Worker.
 
 Pull requests preview as test sites instead of a shared staging deploy ([00 · Development](./00_development.md#test-sites)).
 
@@ -116,7 +122,7 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 - Or merge a revert and deploy it. Check the resulting commit first, and do not merge a revert that fails. A revert of the change that made deploys manual (#417) brings back the deploy on every merge, so first run `gh workflow disable deploy-production.yml`.
 - `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
 - Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Articles has a [rollback floor](#lease-reports): do not take it back to a version without `lease-reports=1`.
-- `wrangler rollback` does not change the `deploy / production` status, so version tags keep following the last successful deploy until the next one; hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
+- `wrangler rollback` does not change `deploy / production` statuses. Nightly and manually dispatched stable version tags follow the newest commit whose latest production deploy status is `success`. If a retry of the same commit posts `failure`, it supersedes the earlier success, so tags may follow an older eligible commit. Verify the serving version separately for each Worker with `wrangler deployments status -c <config>`. Hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.
 
 ### Lease reports
@@ -144,12 +150,14 @@ The check also cannot see a deploy or rollback that someone makes while the scri
 
 ### Checking an Articles target
 
-Check every version that you are about to make live, whichever list or summary it comes from. `wrangler versions list -c workers/control/wrangler.articles.toml` shows the ones that can still be deployed. Run this in an up-to-date clone:
+Check every version that you are about to make live, whichever list or summary it comes from. `wrangler versions list -c workers/control/wrangler.articles.toml` shows the ones that can still be deployed. For staging, add `--env=staging` to the list command and set `env=staging` in the check below. Run the check in an up-to-date clone:
 
-```sh
+```bash
 (
+  set -o pipefail
+  env=''
   version='<version>'
-  tag=$(wrangler versions view "${version:?}" -c workers/control/wrangler.articles.toml --json |
+  tag=$(wrangler versions view "${version:?}" -c workers/control/wrangler.articles.toml ${env:+"--env=$env"} --json |
     jq -er '.annotations | select((.["workers/message"] // "" | split(" ")[0]) == "lease-reports=1")
       | .["workers/tag"] // "" | select(test("^[0-9a-f]{40}$"))') &&
     commit=$(git rev-parse --verify --quiet "${tag:?}^{commit}") &&
