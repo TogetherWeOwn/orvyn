@@ -14,49 +14,33 @@ pub const CONTENT_SECURITY_POLICY: &str = concat!(
      frame-ancestors 'none'; form-action 'self'; require-trusted-types-for 'script'"
 );
 
-pub const IMMUTABLE: &str = "private, max-age=31536000, immutable";
-pub const REVALIDATE: &str = "no-cache";
-pub const UNCACHEABLE: &str = "no-store";
+use nzb_core::ui_asset_route::AssetFingerprints;
+#[cfg(not(target_arch = "wasm32"))]
+pub use nzb_core::ui_asset_route::IMMUTABLE;
+pub use nzb_core::ui_asset_route::{Asset, REVALIDATE, UNCACHEABLE};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Asset {
-    Script,
-    Settings,
-    Stylesheet,
-    SpanishCatalog,
-    SpanishJobsCatalog,
+const FINGERPRINTS: AssetFingerprints = AssetFingerprints {
+    script: env!("DASHBOARD_SCRIPT_HASH"),
+    settings: env!("DASHBOARD_SETTINGS_HASH"),
+    stylesheet: env!("DASHBOARD_STYLESHEET_HASH"),
+    spanish_catalog: env!("DASHBOARD_CATALOG_HASH"),
+    spanish_jobs_catalog: env!("DASHBOARD_JOBS_CATALOG_HASH"),
+};
+
+pub trait AssetExt {
+    fn fingerprint(self) -> &'static str;
+    fn content_type(self) -> &'static str;
+    #[cfg(target_arch = "wasm32")]
+    fn source_url(self) -> Option<&'static str>;
+    fn body(self) -> &'static str;
 }
 
-impl Asset {
-    const ALL: [Self; 5] = [
-        Self::Script,
-        Self::Settings,
-        Self::Stylesheet,
-        Self::SpanishCatalog,
-        Self::SpanishJobsCatalog,
-    ];
-
-    fn name(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Script => ("/app", ".js"),
-            Self::Settings => ("/settings", ".js"),
-            Self::Stylesheet => ("/app", ".css"),
-            Self::SpanishCatalog => ("/translations/es", ".json"),
-            Self::SpanishJobsCatalog => ("/translations/es-jobs", ".json"),
-        }
+impl AssetExt for Asset {
+    fn fingerprint(self) -> &'static str {
+        self.fingerprint_from(FINGERPRINTS)
     }
 
-    pub fn fingerprint(self) -> &'static str {
-        match self {
-            Self::Script => env!("DASHBOARD_SCRIPT_HASH"),
-            Self::Settings => env!("DASHBOARD_SETTINGS_HASH"),
-            Self::Stylesheet => env!("DASHBOARD_STYLESHEET_HASH"),
-            Self::SpanishCatalog => env!("DASHBOARD_CATALOG_HASH"),
-            Self::SpanishJobsCatalog => env!("DASHBOARD_JOBS_CATALOG_HASH"),
-        }
-    }
-
-    pub fn content_type(self) -> &'static str {
+    fn content_type(self) -> &'static str {
         match self {
             Self::Script | Self::Settings => "text/javascript; charset=utf-8",
             Self::Stylesheet => "text/css; charset=utf-8",
@@ -65,7 +49,7 @@ impl Asset {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn source_url(self) -> Option<&'static str> {
+    fn source_url(self) -> Option<&'static str> {
         Some(match self {
             Self::Script => "https://assets.local/app.js",
             Self::Settings => "https://assets.local/settings.js",
@@ -75,7 +59,7 @@ impl Asset {
         })
     }
 
-    pub fn body(self) -> &'static str {
+    fn body(self) -> &'static str {
         match self {
             Self::Script => include_str!("../ui/app.js"),
             Self::Settings => include_str!("../ui/settings.js"),
@@ -87,26 +71,7 @@ impl Asset {
 }
 
 pub fn route(path: &str) -> Option<(Asset, &'static str)> {
-    Asset::ALL.into_iter().find_map(|asset| {
-        let (stem, extension) = asset.name();
-        let fingerprint = path.strip_prefix(stem)?.strip_suffix(extension)?;
-        if fingerprint.is_empty() {
-            return Some((asset, REVALIDATE));
-        }
-        let fingerprint = fingerprint.strip_prefix('.')?;
-        let well_formed = fingerprint.len() == 16
-            && fingerprint
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        let policy = if fingerprint == asset.fingerprint() {
-            IMMUTABLE
-        } else if matches!(asset, Asset::SpanishCatalog | Asset::SpanishJobsCatalog) {
-            UNCACHEABLE
-        } else {
-            return None;
-        };
-        well_formed.then_some((asset, policy))
-    })
+    nzb_core::ui_asset_route::route(path, FINGERPRINTS)
 }
 
 pub fn render(app_name: &str, rum_token: Option<&str>) -> String {
