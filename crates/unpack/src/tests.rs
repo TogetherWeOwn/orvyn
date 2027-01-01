@@ -2136,8 +2136,19 @@ mod zip_names {
     #[test]
     fn accepts_local_unicode_path_for_shift_jis() {
         let zip = legacy_zip(b"\x82\xa0.txt", "あ.txt", true, false);
-        // ZipArchive still presents the central name using its CP437 fallback.
-        check(&[zip], Some(&["éá.txt"]));
+        check(&[zip], Some(&["あ.txt"]));
+    }
+
+    #[test]
+    fn shift_jis_trail_byte_is_not_a_path_separator() {
+        let zip = legacy_zip(b"\x83\x5c.txt", "ソ.txt", true, false);
+        check(&[zip], Some(&["ソ.txt"]));
+    }
+
+    #[test]
+    fn shift_jis_trail_byte_is_not_a_directory_marker() {
+        let zip = legacy_zip(b"\x83\x5c", "ソ", true, false);
+        check(&[zip], Some(&["ソ"]));
     }
 
     #[test]

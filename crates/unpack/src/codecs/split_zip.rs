@@ -221,7 +221,8 @@ impl Names {
         Ok(())
     }
 
-    pub(super) fn check(&mut self, entry: &zip::read::ZipFileEntry<'_>) -> Result<()> {
+    /// Return the verified file path, or None for a directory.
+    pub(super) fn check(&mut self, entry: &zip::read::ZipFileEntry<'_>) -> Result<Option<String>> {
         let central = self
             .entries
             .get(&entry.central_header_start())
@@ -229,13 +230,20 @@ impl Names {
         if central.local_offset != entry.header_start() || central.name != entry.name_raw() {
             return Err(Error::Invalid("inconsistent ZIP central header"));
         }
-        let start = check_local(&mut self.reader, central)?;
+        let (start, local_path) = check_local(&mut self.reader, central)?;
         // Reuse the validated header even if its variable fields crossed a range
         // boundary and evicted the fixed header from the reader cache.
         if *entry.get_metadata().data_start.get_or_init(|| start) != start {
             return Err(Error::Invalid("inconsistent ZIP data offset"));
         }
-        Ok(())
+        // A Shift-JIS trail byte can look like a directory separator in CP437.
+        if let Some(path) = local_path {
+            return Ok((!path.ends_with(['/', '\\'])).then_some(path));
+        }
+        if entry.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(entry.name().map_err(super::zip_error)?.into_owned()))
     }
 }
 
@@ -274,7 +282,7 @@ fn matches_legacy_path(raw: &[u8], path: &[u8]) -> bool {
             .is_some_and(|decoded| same_path(decoded.as_bytes(), path))
 }
 
-fn check_local(reader: &mut Reader, central: &CentralName) -> Result<u64> {
+fn check_local(reader: &mut Reader, central: &CentralName) -> Result<(u64, Option<String>)> {
     reader.seek(SeekFrom::Start(central.local_offset))?;
     let mut header = [0; 30];
     reader.read_exact(&mut header)?;
@@ -291,7 +299,7 @@ fn check_local(reader: &mut Reader, central: &CentralName) -> Result<u64> {
         .checked_add(variable_len as u64)
         .ok_or(Error::Invalid("ZIP local header overflow"))?;
     if len == 0 || flags & MASKED != 0 {
-        return Ok(start);
+        return Ok((start, None));
     }
     let mut variable = vec![0; variable_len];
     reader.read_exact(&mut variable)?;
@@ -300,9 +308,9 @@ fn check_local(reader: &mut Reader, central: &CentralName) -> Result<u64> {
     if (central.unicode == UnicodePath::Valid && unicode != UnicodePath::Valid)
         || ((flags ^ central.flags) & UTF8 != 0 && (!local.is_ascii() || !central.name.is_ascii()))
     {
-        return Ok(start);
+        return Ok((start, None));
     }
-    let matches = match (&central.unicode, unicode) {
+    let matches = match (&central.unicode, &unicode) {
         (UnicodePath::Invalid, UnicodePath::Valid) => false,
         (UnicodePath::Absent, UnicodePath::Valid) if central.flags & UTF8 == 0 => {
             same_path(&central.name, local)
@@ -310,10 +318,15 @@ fn check_local(reader: &mut Reader, central: &CentralName) -> Result<u64> {
         }
         _ => same_path(&central.name, local),
     };
-    if matches {
-        return Ok(start);
+    if !matches {
+        return Err(Error::Invalid("ZIP local and central filenames differ"));
     }
-    Err(Error::Invalid("ZIP local and central filenames differ"))
+    let local_path = if central.unicode == UnicodePath::Absent && unicode == UnicodePath::Valid {
+        Some(String::from_utf8(local.to_vec()).map_err(|_| Error::Invalid("ZIP Unicode path"))?)
+    } else {
+        None
+    };
+    Ok((start, local_path))
 }
 
 fn rebase_entry(

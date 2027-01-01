@@ -548,12 +548,11 @@ fn zip_paths(reader: Reader) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
-        names.check(&entry)?;
-        if !entry.is_dir() {
+        if let Some(path) = names.check(&entry)? {
             if entry.is_symlink() || entry.encrypted() {
                 return Err(Error::Invalid("ZIP requires full output planning"));
             }
-            paths.push(entry.name().map_err(zip_error)?.into_owned());
+            paths.push(path);
         }
     }
     Ok(paths)
@@ -568,10 +567,9 @@ pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<St
     let mut previous_end = 0;
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
-        names.check(&entry)?;
-        if entry.is_dir() {
+        let Some(path) = names.check(&entry)? else {
             continue;
-        }
+        };
         if entry.header_start() < previous_end {
             return Ok(None);
         }
@@ -582,7 +580,6 @@ pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<St
         {
             return Ok(None);
         }
-        let path = entry.name().map_err(zip_error)?.into_owned();
         let (size, crc32) = (entry.size(), entry.crc32());
         // Apply the decoder's own entry checks, such as AES metadata on an
         // entry without the encryption flag.
@@ -613,15 +610,13 @@ fn zip(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
     let (mut archive, mut names, _) = open_zip(reader)?;
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
-        names.check(&entry)?;
-        if entry.is_dir() {
+        let Some(path) = names.check(&entry)? else {
             continue;
-        }
+        };
         if entry.is_symlink() {
             return Err(Error::Invalid("ZIP link entry"));
         }
         let encrypted = entry.encrypted();
-        let path = entry.name().map_err(zip_error)?.into_owned();
         let mut entry = if encrypted {
             archive.by_index_decrypt(index, password.ok_or(Error::PasswordRequired)?.as_bytes())
         } else {
