@@ -25,6 +25,57 @@ const SPLIT_RAR5: &[&[u8]] = &[
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn rar_header_truncation() {
+    // Keep the seven-byte signature and the 13-byte archive header.
+    let rar4_header = &RAR4[..7 + 13];
+    let empty = [rar4_header, &RAR4[RAR4.len() - 7..]].concat();
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    for (id, bytes, expected_entries) in [
+        ("rar5-signature", &b"Rar!\x1a\x07\x01\x00"[..], None),
+        ("rar4-header", rar4_header, None),
+        ("rar4-empty", empty.as_slice(), Some(0)),
+        ("rar4-intact", RAR4, Some(1)),
+    ] {
+        futures_executor::block_on(run_job(&storage, &storage, id, &cancel, async |job| {
+            let input = job
+                .stage("input.rar", stream::iter([Ok(bytes.to_vec())]))
+                .await?;
+            let verified =
+                verify_archive(&storage, &[&input], |_| None, &cancel, None::<&()>).await;
+            let decoded = decode_outputs(
+                &storage,
+                &[&input],
+                "",
+                |_| None,
+                &cancel,
+                None::<&()>,
+                async |key: &str, size, output| stage_entry(job, key, size, output).await,
+            )
+            .await;
+            match expected_entries {
+                Some(count) => {
+                    verified.unwrap();
+                    assert_eq!(decoded.unwrap().len(), count, "{id}");
+                }
+                None => {
+                    for (operation, result) in [("verify", verified), ("decode", decoded.map(drop))]
+                    {
+                        assert!(
+                            matches!(result, Err(Error::Invalid("truncated RAR archive"))),
+                            "{id} {operation} returned {result:?}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }))
+        .unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
     use std::{cell::RefCell, collections::BTreeMap, io};
 
