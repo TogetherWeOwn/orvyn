@@ -291,7 +291,6 @@ pub(crate) fn rar_open(
     cache: Arc<KdfCache>,
     local_heap: u64,
 ) -> Result<RarArchive> {
-    let catalog = first.clone();
     let mut archive = match password {
         Some(password) => {
             RarArchive::open_with_password_and_shared_kdf_cache(first, password, cache)
@@ -302,13 +301,10 @@ pub(crate) fn rar_open(
     if !matches!(archive.format(), ArchiveFormat::Rar4 | ArchiveFormat::Rar5) {
         return Err(Error::Format);
     }
-    // Opening for metadata tolerates EOF between headers. For an empty
-    // plaintext catalog, check that the walk actually reached an end record.
-    if archive.is_empty() && !archive.metadata().is_encrypted {
-        let walk = RarArchive::parse_volume_facts_walk(catalog, None).map_err(rar_error)?;
-        if walk.short_at.is_some() {
-            return Err(Error::Invalid("truncated RAR archive"));
-        }
+    // Metadata parsing tolerates EOF between headers. Require a physical
+    // end for an empty plaintext catalog without spending the budget twice.
+    if archive.is_empty() && !archive.saw_end_of_archive() && !archive.metadata().is_encrypted {
+        return Err(Error::Invalid("truncated RAR archive"));
     }
     let mut limits = Limits::default();
     let heap = pool.as_ref().map_or(local_heap, |(heap, _)| *heap as u64);

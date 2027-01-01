@@ -24,15 +24,96 @@ const SPLIT_RAR5: &[&[u8]] = &[
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
+fn empty_rar4() -> Vec<u8> {
+    // Keep the signature, archive header and end record.
+    [&RAR4[..7 + 13], &RAR4[RAR4.len() - 7..]].concat()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn empty_rar5(quick_open: bool, more_volumes: bool) -> Vec<u8> {
+    // All sizes in these headers and Quick Open records fit a one-byte vint.
+    fn record(body: &[u8]) -> Vec<u8> {
+        let data = [&[body.len() as u8][..], body].concat();
+        [crc32fast::hash(&data).to_le_bytes().as_slice(), &data].concat()
+    }
+
+    let mut archive = b"Rar!\x1a\x07\x01\x00".to_vec();
+    // Both the main volume flag and the end's more-volumes flag are bit 0.
+    let flags = u8::from(more_volumes);
+    let end = record(&[5, 0, flags]);
+    if quick_open {
+        // Main header with a locator pointing immediately past itself.
+        archive.extend(record(&[1, 1, 4, flags, 3, 1, 1, 13]));
+        let cached = record(&[&[0, 1, end.len() as u8][..], &end].concat());
+        let size = cached.len() as u8;
+        archive.extend(record(&[3, 2, size, 0, size, 0, 0, 1, 2, b'Q', b'O']));
+        archive.extend(cached);
+    } else {
+        archive.extend(record(&[1, 0, flags]));
+    }
+    archive.extend(end);
+    archive
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rar_empty_catalog_budget() {
+    for (bytes, more_volumes) in [
+        (empty_rar4(), false),
+        (empty_rar5(false, false), false),
+        (empty_rar5(false, true), true),
+    ] {
+        let size = bytes.len();
+        let mut events = bridge::start(move |bridge| {
+            let reader = input::Reader::new(bridge, &[size as u64])?;
+            // Signature detection reads one extra byte for RAR4.
+            reader.set_catalog_budget(Some((64, size + 1)))?;
+            let archive =
+                codecs::rar_open(reader, None, None, Default::default(), MAX_DICTIONARY_BYTES)?;
+            assert!(archive.is_empty());
+            assert_eq!(archive.more_volumes(), more_volumes);
+            Ok(())
+        })
+        .unwrap();
+        futures_executor::block_on(async {
+            loop {
+                match events.next().await {
+                    Some(Event::Read(0, offset, length, reply)) => {
+                        let start = offset as usize;
+                        reply
+                            .send(Ok(bytes[start..start + length].to_vec()))
+                            .unwrap();
+                    }
+                    Some(Event::Done(result)) => break result.unwrap(),
+                    _ => panic!("unexpected decoder event"),
+                }
+            }
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn rar_header_truncation() {
     // Keep the seven-byte signature and the 13-byte archive header.
     let rar4_header = &RAR4[..7 + 13];
-    let empty = [rar4_header, &RAR4[RAR4.len() - 7..]].concat();
+    let empty = empty_rar4();
+    let quick_open = empty_rar5(true, false);
+    let truncated = &quick_open[..quick_open.len() - 8];
+    // Ensure the cached end is usable even without the physical end.
+    let walk = unrar_rs::RarArchive::parse_volume_facts_walk(
+        std::io::Cursor::new(truncated.to_vec()),
+        None,
+    )
+    .unwrap();
+    assert!(walk.facts.headers_from_quick_open);
+    assert!(walk.short_at.is_none());
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
     for (id, bytes, expected_entries) in [
         ("rar5-signature", &b"Rar!\x1a\x07\x01\x00"[..], None),
+        ("rar5-quick-open-truncated", truncated, None),
+        ("rar5-quick-open", quick_open.as_slice(), Some(0)),
         ("rar4-header", rar4_header, None),
         ("rar4-empty", empty.as_slice(), Some(0)),
         ("rar4-intact", RAR4, Some(1)),
