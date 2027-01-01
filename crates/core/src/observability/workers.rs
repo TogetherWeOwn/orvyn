@@ -8,8 +8,8 @@ use std::{
 use worker::{Date, Env, Headers, Request, Response, Result, WorkerVersionMetadata};
 
 use super::{
-    error_class, ArticleBatchOutcome, Event, FeedPreviewDegradation, Par2BlockVerdict,
-    Par2RecoveryDispatch, Reference, HEADER,
+    dispatch_log, error_class, ArticleBatchOutcome, Event, FeedPreviewDegradation,
+    Par2BlockVerdict, Par2RecoveryDispatch, Reference, HEADER,
 };
 
 const JOB_HEADER: &str = "x-job-reference";
@@ -226,11 +226,12 @@ impl Observation {
 fn log(event: &Event<'_>) {
     let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
     if let Ok(value) = serde::Serialize::serialize(event, &serializer) {
-        if event.error_class.is_some() {
-            web_sys::console::error_1(&value);
-        } else {
-            web_sys::console::log_1(&value);
-        }
+        dispatch_log(
+            event.error_class,
+            event.article_batch.as_ref(),
+            || web_sys::console::log_1(&value),
+            || web_sys::console::error_1(&value),
+        );
     }
 }
 
@@ -325,7 +326,7 @@ pub fn article_batch_outcome(env: &Env, outcome: ArticleBatchOutcome) {
             .map(|version| version.tag());
         let mut event = context.event(
             200,
-            Some("article_batch_outcome"),
+            Some(super::ARTICLE_BATCH_OUTCOME),
             context.job_ref.as_ref(),
             None,
         );

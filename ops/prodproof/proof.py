@@ -196,10 +196,13 @@ class Run:
         """Only jobs named after this run can start from here on, Force jobs included."""
         # Bound delivery of the request on the database clock. An installed tag never expires.
         deadline = self.dispatch_window()["now"] + OPEN_TIMEOUT
-        self.journal(dispatch_tag=True, open_before=deadline)
-        self.cloud.sql(self.database, """UPDATE queue_control SET dispatch_tag = ?
-            WHERE id = 1 AND dispatch_tag IS NULL AND paused = 1 AND pause_until IS NULL
-            AND unixepoch() < ?""", self.tag, deadline)
+        owns_pause = self.state.get("paused_by_run", False)
+        self.journal(dispatch_tag=True, open_before=deadline, proof_pause=owns_pause)
+        self.cloud.sql(self.database, """UPDATE queue_control SET dispatch_tag = ?, paused = 1,
+            proof_pause_owner = ?
+            WHERE id = 1 AND dispatch_tag IS NULL AND proof_pause_owner IS NULL
+            AND paused = ? AND pause_until IS NULL AND unixepoch() < ?""",
+                       self.tag, self.tag if owns_pause else None, int(not owns_pause), deadline)
         check(self.dispatch_window()["dispatch_tag"] == self.tag, "configure", "the dispatch window did not open")
         self.journal(open_before=None, window_start_ms=int(time.time() * 1000))
 
@@ -228,22 +231,47 @@ class Run:
         if failure and row["dispatch_tag"] is not None:
             raise failure
         if not self.state.get("paused_by_run"):
-            # PollFeeds wakes Control without writing the queue pause. Proof targets have no feeds.
-            self.target.mode("rss_now", "POST")
+            self.wake_queue()
         self.journal(dispatch_tag=False, open_before=None)
+
+    def wake_queue(self):
+        # PollFeeds wakes Control without writing the queue pause. Proof targets have no feeds.
+        self.target.mode("rss_now", "POST")
+
+    def release_pause(self):
+        if self.state.get("proof_pause"):
+            rows = self.cloud.sql(self.database, """UPDATE queue_control SET paused = 0,
+                proof_pause_owner = NULL WHERE id = 1 AND paused = 1 AND pause_until IS NULL
+                AND dispatch_tag IS NULL AND proof_pause_owner = ? RETURNING id""", self.tag)
+            if rows:
+                self.receipt["queue_pause"] = "proof pause released"
+            elif self.cloud.sql(self.database, """SELECT 1 FROM queue_control
+                WHERE id = 1 AND proof_pause_owner = ?""", self.tag):
+                raise RuntimeError("proof-owned pause is still set")
+        if self.queue_control()["paused"]:
+            self.receipt["queue_pause"] = "preserved pause without verified proof ownership"
+        self.wake_queue()
+        self.record_fact(paused_by_run=False, proof_pause=False)
 
     def held(self):
         control = self.queue_control()
         return bool(control["paused"]) and control["pause_until"] is None
 
-    def foreign_dispatch(self):
-        if "window_start_ms" not in self.state:
+    def foreign_dispatch(self, *, final=False):
+        # A recorded list (including an empty one) ends the check before clearing
+        # the database tag can let unrelated Force jobs start.
+        if "window_foreign" in self.state:
+            return self.state["window_foreign"]
+        if "window_start_ms" not in self.state or self.state.get("dispatch_tag") is False:
             return []
         ours = list(self.jobs.values()) or [""]
         rows = self.cloud.sql(self.database, f"""
             SELECT id FROM jobs WHERE started_at_ms >= ? AND id NOT IN ({','.join('?' * len(ours))})
             LIMIT 5""", self.state["window_start_ms"], *ours)
-        return [row["id"] for row in rows]
+        foreign = [row["id"] for row in rows]
+        if foreign or final:
+            self.journal(window_foreign=foreign)
+        return foreign
 
     def guard(self, step):
         foreign = self.foreign_dispatch()
@@ -310,8 +338,15 @@ class Run:
         check(self.cloud.sql(self.database, """SELECT 1 FROM sqlite_master WHERE type = 'table'
             AND name = 'queue_control' AND instr(sql, 'dispatch_tag')"""), "preflight",
               "the database has no queue_control.dispatch_tag; deploy migration 0033 first")
-        check((tag := self.dispatch_window()["dispatch_tag"]) is None, "preflight",
+        check(self.cloud.sql(self.database, """SELECT 1 FROM sqlite_master WHERE type = 'table'
+            AND name = 'queue_control' AND instr(sql, 'proof_pause_owner')"""), "preflight",
+              "the database has no queue_control.proof_pause_owner; deploy migration 0035 first")
+        [control] = self.cloud.sql(self.database, """
+            SELECT dispatch_tag, proof_pause_owner FROM queue_control WHERE id = 1""")
+        check((tag := control["dispatch_tag"]) is None, "preflight",
               f"the dispatch window of {tag} is open; run recover for that run")
+        check((owner := control["proof_pause_owner"]) is None, "preflight",
+              f"the queue pause of {owner} is still owned by that proof; run recover for that run")
         self.idle("preflight")
         check(not self.target.json("/api/admin")["post_processing_paused"], "preflight",
               "post-processing is paused")
@@ -342,12 +377,7 @@ class Run:
                                      for label, m in self.manifests.items()}, articles=len(self.items))
 
     def hold_queue(self):
-        if self.held():
-            self.journal(paused_by_run=False)
-        else:
-            self.journal(paused_by_run=True)
-            self.target.mode("pause", "POST")
-            check(self.held(), "configure", "queue did not pause")
+        self.journal(paused_by_run=not self.held())
         self.open_window()
         self.idle("configure")
 
@@ -589,26 +619,22 @@ class Run:
                     self.delete_history(job, row, root)
             attempt(f"job {job}", settle_job)
 
-        if "window_start_ms" in self.state:
-            def window():
-                if foreign := self.foreign_dispatch():
-                    raise RuntimeError(f"jobs started while the fixture provider was configured: {foreign}")
-            attempt("proof window", window)
+        def window():
+            if foreign := self.foreign_dispatch(final=not self.settings_unproven()):
+                errors.append(redact(f"proof window: jobs started while the fixture provider was configured: {foreign}"))
+        checked = attempt("proof window", window)
         if self.state.get("dispatch_tag"):
             if self.settings_unproven():
                 errors.append("dispatch window left open because settings were not restored; run recover")
+            elif not checked:
+                errors.append("dispatch window left open because the check was not recorded; run recover")
             else:
                 attempt("dispatch window cleanup failed; run recover", self.close_window)
         if self.state.get("paused_by_run"):
             if self.settings_unproven():
                 errors.append("queue left paused because settings were not restored; run recover")
             elif not self.state.get("dispatch_tag"):
-                def resume():
-                    self.target.mode("resume", "POST")
-                    if self.queue_control()["paused"]:
-                        raise RuntimeError("queue still paused")
-                    self.record_fact(paused_by_run=False)
-                attempt("queue resume", resume)
+                attempt("queue resume", self.release_pause)
         if fixture := self.state.get("fixture_provider"):
             host, port = fixture.rsplit(":", 1)
             for table in PROVIDER_TABLES:
