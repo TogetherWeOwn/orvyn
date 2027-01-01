@@ -41,6 +41,7 @@ use crate::{
 
 mod checks;
 mod compose;
+mod compose_plan;
 mod direct;
 mod failed;
 mod join;

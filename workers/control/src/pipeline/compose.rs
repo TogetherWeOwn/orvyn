@@ -23,11 +23,10 @@ pub(super) struct PartCrcs {
     pub version: Option<String>,
 }
 
+use super::compose_plan::{can_copy_any, can_copy_part, MIN_COPY_SOURCE};
+
 /// Copies in flight per member, the runtime's limit of simultaneous connections.
 const PARTS_IN_FLIGHT: usize = 6;
-/// S3 accepts a ranged `UploadPartCopy` only from a source larger than 5 MB; parts
-/// of volumes this size or smaller are read and uploaded instead.
-const MIN_COPY_SOURCE: u64 = 5 * 1024 * 1024;
 
 pub(super) struct Composer {
     store: S3Store<WorkerHttp<Direct>>,
@@ -105,11 +104,7 @@ pub(super) async fn publish(
     journal: &impl PublicationJournal,
 ) -> nzb_unpack::Result<Vec<usize>> {
     let everything = || (0..outputs.len()).collect::<Vec<_>>();
-    if layout
-        .volumes()
-        .iter()
-        .all(|(_, size)| *size <= MIN_COPY_SOURCE)
-    {
+    if !can_copy_any(layout, outputs) {
         return Ok(everything());
     }
     // The S3 API must name the very objects the binding staged, and recorded CRCs must
@@ -431,11 +426,8 @@ async fn publish_member(
             let upload_id = upload_id.to_owned();
             let pieces = layout.pieces(member.offset + offset, length as u64);
             async move {
-                let etag = match pieces.as_slice() {
-                    [(volume, start, copied)]
-                        if *copied == length as u64
-                            && layout.volumes()[*volume].1 > MIN_COPY_SOURCE =>
-                    {
+                let etag = match can_copy_part(pieces.as_slice(), layout.volumes(), length as u64) {
+                    Some((volume, start, copied)) => {
                         composer
                             .store
                             .upload_part_copy(
@@ -443,13 +435,13 @@ async fn publish_member(
                                 &upload_id,
                                 number,
                                 &composer.staging_bucket,
-                                &layout.volumes()[*volume].0,
-                                *start,
-                                *copied,
+                                &layout.volumes()[volume].0,
+                                start,
+                                copied,
                             )
                             .await?
                     }
-                    _ => {
+                    None => {
                         let _reading = reading.lock().await;
                         let mut bytes = Vec::with_capacity(length);
                         for (volume, start, piece) in &pieces {
