@@ -301,6 +301,11 @@ pub(crate) fn rar_open(
     if !matches!(archive.format(), ArchiveFormat::Rar4 | ArchiveFormat::Rar5) {
         return Err(Error::Format);
     }
+    // Metadata parsing tolerates EOF between headers. Require a physical
+    // end for an empty catalog without spending the budget twice.
+    if archive.is_empty() && !archive.saw_end_of_archive() {
+        return Err(Error::Invalid("truncated RAR archive"));
+    }
     let mut limits = Limits::default();
     let heap = pool.as_ref().map_or(local_heap, |(heap, _)| *heap as u64);
     limits.max_dict_size = heap;

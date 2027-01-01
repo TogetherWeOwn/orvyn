@@ -5,8 +5,8 @@ mod ui_assets;
 
 use sha2::{Digest, Sha256};
 use ui_assets::{
-    etag, not_modified, render, route, Asset, CONTENT_SECURITY_POLICY, IMMUTABLE, REVALIDATE,
-    SPANISH_CATALOG, UNCACHEABLE,
+    etag, not_modified, render, route, Asset, AssetExt, CONTENT_SECURITY_POLICY, IMMUTABLE,
+    REVALIDATE, SPANISH_CATALOG, UNCACHEABLE,
 };
 
 fn short_hash(text: &str) -> String {
