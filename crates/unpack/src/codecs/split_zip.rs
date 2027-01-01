@@ -15,6 +15,7 @@ const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 struct CentralName {
     local_offset: u64,
     flags: u16,
+    raw: Vec<u8>,
     name: Vec<u8>,
     unicode: UnicodePath,
 }
@@ -98,13 +99,14 @@ pub(super) fn normalize(mut reader: Reader) -> Result<(Normalized, Names)> {
             directory.extend(&variable);
             local_offset(&entry, extra)?
         };
-        let (name, unicode) = effective_name(name, extra);
+        let (effective, unicode) = effective_name(name, extra);
         names.entries.insert(
             central_offset,
             CentralName {
                 local_offset,
                 flags: u16_at(&entry, 8),
-                name: name.to_vec(),
+                raw: name.to_vec(),
+                name: effective.to_vec(),
                 unicode,
             },
         );
@@ -252,6 +254,112 @@ fn same_path(left: &[u8], right: &[u8]) -> bool {
         .eq(right.split(|b| matches!(b, b'/' | b'\\')))
 }
 
+fn cp437_char(byte: u8) -> char {
+    const HIGH: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ',
+        'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú',
+        'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡',
+        '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟',
+        '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘',
+        '┌', '█', '▄', '▌', '▐', '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ',
+        '∞', 'φ', 'ε', '∩', '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²',
+        '■', '\u{a0}',
+    ];
+    if byte.is_ascii() {
+        char::from(byte)
+    } else {
+        HIGH[usize::from(byte - 128)]
+    }
+}
+
+fn same_sep(left: char, right: char) -> bool {
+    left == right || (matches!(left, '/' | '\\') && matches!(right, '/' | '\\'))
+}
+
+fn cp437_matches(raw: &[u8], utf8: &str) -> bool {
+    let mut raw_chars = raw.iter().map(|&b| cp437_char(b));
+    let mut utf8_chars = utf8.chars();
+    loop {
+        match (raw_chars.next(), utf8_chars.next()) {
+            (Some(a), Some(b)) if same_sep(a, b) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn is_sjis_lead(byte: u8) -> bool {
+    matches!(byte, 0x81..=0x9f | 0xe0..=0xfc)
+}
+
+fn is_sjis_trail(byte: u8) -> bool {
+    matches!(byte, 0x40..=0x7e | 0x80..=0xfc)
+}
+
+fn shift_jis_compatible(mut raw: &[u8], utf8: &str) -> bool {
+    let mut chars = utf8.chars();
+    while let Some((&b, rest)) = raw.split_first() {
+        let Some(ch) = chars.next() else {
+            return false;
+        };
+        if is_sjis_lead(b) {
+            let Some((&trail, tail)) = rest.split_first() else {
+                return false;
+            };
+            if !is_sjis_trail(trail) || ch.is_ascii() {
+                return false;
+            }
+            raw = tail;
+        } else if (0xa1..=0xdf).contains(&b) {
+            if ch.is_ascii() {
+                return false;
+            }
+            raw = rest;
+        } else if b.is_ascii() {
+            if !same_sep(char::from(b), ch) {
+                return false;
+            }
+            raw = rest;
+        } else {
+            return false;
+        }
+    }
+    chars.next().is_none()
+}
+
+fn same_legacy_raw(mut left: &[u8], mut right: &[u8]) -> bool {
+    while let (Some((&a, a_rest)), Some((&b, b_rest))) = (left.split_first(), right.split_first()) {
+        if is_sjis_lead(a) && is_sjis_lead(b) {
+            let (Some((&at, a_tail)), Some((&bt, b_tail))) =
+                (a_rest.split_first(), b_rest.split_first())
+            else {
+                return false;
+            };
+            if a == b && at == bt && is_sjis_trail(at) {
+                left = a_tail;
+                right = b_tail;
+                continue;
+            }
+        }
+        if a == b || (matches!(a, b'/' | b'\\') && matches!(b, b'/' | b'\\')) {
+            left = a_rest;
+            right = b_rest;
+        } else {
+            return false;
+        }
+    }
+    left.is_empty() && right.is_empty()
+}
+
+fn matches_legacy_path(raw: &[u8], path: &[u8]) -> bool {
+    let Ok(utf8) = std::str::from_utf8(path) else {
+        return false;
+    };
+    // Decode before folding separators so a Shift-JIS 0x5c trail byte is never
+    // confused with a path separator.
+    cp437_matches(raw, utf8) || shift_jis_compatible(raw, utf8)
+}
+
 fn check_local(reader: &mut Reader, central: &CentralName) -> Result<(u64, Option<String>)> {
     reader.seek(SeekFrom::Start(central.local_offset))?;
     let mut header = [0; 30];
@@ -275,27 +383,38 @@ fn check_local(reader: &mut Reader, central: &CentralName) -> Result<(u64, Optio
     reader.read_exact(&mut variable)?;
     let (name, extra) = variable.split_at(len);
     let (local, unicode) = effective_name(name, extra);
-    if (central.unicode == UnicodePath::Valid && unicode != UnicodePath::Valid)
-        || ((flags ^ central.flags) & UTF8 != 0 && (!local.is_ascii() || !central.name.is_ascii()))
-    {
-        return Ok((start, None));
-    }
-    let matches = match (&central.unicode, &unicode) {
-        (UnicodePath::Invalid, UnicodePath::Valid) => false,
-        (UnicodePath::Absent, UnicodePath::Valid) if central.flags & UTF8 == 0 => {
-            if central.name.is_ascii() {
+    let central_utf8_override = central.unicode == UnicodePath::Valid;
+    let local_utf8_override = unicode == UnicodePath::Valid;
+    // Per APPNOTE §4.6.9, an invalid Unicode Path extra field (e.g. stale CRC)
+    // is ignored and falls back to the standard raw filename field.
+    let matches = match (central_utf8_override, local_utf8_override) {
+        (true, true) => same_path(&central.name, local),
+        (true, false) => {
+            if flags & UTF8 != 0 {
                 same_path(&central.name, local)
             } else {
-                // The Unicode Path CRC was verified against the raw local filename.
-                central.name == name
+                matches_legacy_path(local, &central.name)
+                    && (central.flags & UTF8 != 0 || same_legacy_raw(&central.raw, local))
             }
         }
-        _ => same_path(&central.name, local),
+        (false, true) => {
+            if central.flags & UTF8 != 0 {
+                same_path(&central.raw, local)
+            } else {
+                matches_legacy_path(&central.raw, local)
+                    && (flags & UTF8 != 0 || same_legacy_raw(&central.raw, name))
+            }
+        }
+        (false, false) => match (central.flags & UTF8 != 0, flags & UTF8 != 0) {
+            (true, true) | (false, false) => same_path(&central.raw, name),
+            (true, false) => matches_legacy_path(name, &central.raw),
+            (false, true) => matches_legacy_path(&central.raw, name),
+        },
     };
     if !matches {
         return Err(Error::Invalid("ZIP local and central filenames differ"));
     }
-    let local_path = if central.unicode == UnicodePath::Absent && unicode == UnicodePath::Valid {
+    let local_path = if !central_utf8_override && local_utf8_override {
         Some(String::from_utf8(local.to_vec()).map_err(|_| Error::Invalid("ZIP Unicode path"))?)
     } else {
         None
@@ -412,13 +531,13 @@ fn read_end(reader: &mut Reader) -> Result<Directory> {
         reader.seek(SeekFrom::Start(main_position - 20))?;
         reader.read_exact(&mut locator)?;
         if &locator[..4] == ZIP64_LOCATOR {
-            let last_disk = u32_at(&locator, 4);
+            let record64_disk = u32_at(&locator, 4);
             let disks = u32_at(&locator, 16);
             let split = disks > 1;
-            check_disks(reader, disks, last_disk, split)?;
+            check_zip64_disks(reader, disks, record64_disk, split)?;
             let offset64 = u64_at(&locator, 8);
             let zip64_offset = if split {
-                absolute(reader, last_disk, offset64)?
+                absolute(reader, record64_disk, offset64)?
             } else {
                 offset64
             };
@@ -460,6 +579,13 @@ fn check_disks(reader: &Reader, total: u32, end: u32, split: bool) -> Result<()>
     if end.checked_add(1) != Some(total)
         || (split && total as usize != reader.volume_offsets().len() - 1)
     {
+        return Err(Error::Invalid("missing or out-of-order ZIP volumes"));
+    }
+    Ok(())
+}
+
+fn check_zip64_disks(reader: &Reader, total: u32, record_disk: u32, split: bool) -> Result<()> {
+    if record_disk >= total || (split && total as usize != reader.volume_offsets().len() - 1) {
         return Err(Error::Invalid("missing or out-of-order ZIP volumes"));
     }
     Ok(())

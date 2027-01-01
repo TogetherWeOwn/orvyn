@@ -2216,7 +2216,20 @@ mod zip_names {
         let mut encoded = zip_members(&["é.txt"]);
         encoded[7] &= !8;
         encoded[30..32].copy_from_slice(b"ee");
-        check(&[encoded], Some(&["é.txt"]));
+        check(&[encoded], None);
+
+        // Equivalent legacy CP437 local name against UTF-8 central name passes.
+        let mut cp437_local = zip_members(&["é.txt"]);
+        let start = central(&cp437_local);
+        cp437_local[7] &= !8;
+        cp437_local[26..28].copy_from_slice(&5u16.to_le_bytes());
+        cp437_local[30..35].copy_from_slice(b"\x82.txt");
+        cp437_local.remove(35);
+        let new_start = start - 1;
+        let end = cp437_local.len() - 22;
+        cp437_local[new_start + 42..new_start + 46].copy_from_slice(&0u32.to_le_bytes());
+        cp437_local[end + 16..end + 20].copy_from_slice(&(new_start as u32).to_le_bytes());
+        check(&[cp437_local], Some(&["é.txt"]));
 
         let mut ascii = zip_members(&["a.txt"]);
         ascii[7] ^= 8;
@@ -2298,6 +2311,28 @@ mod zip_names {
     }
 
     #[test]
+    fn rejects_conflicting_unicode_path_with_same_non_ascii_legacy_bytes() {
+        let zip = legacy_zip(b"dir/caf\x82.txt", "other/café.txt", true, false);
+        check(&[zip], None);
+    }
+
+    #[test]
+    fn accepts_local_unicode_path_when_legacy_differs_only_in_separator() {
+        let mut zip = legacy_zip(b"dir/caf\x82.txt", "dir/café.txt", true, false);
+        let start = central(&zip);
+        zip[start + 46 + 3] = b'\\';
+        check(&[zip], Some(&["dir/café.txt"]));
+    }
+
+    #[test]
+    fn rejects_mismatched_central_only_unicode_path() {
+        let mut zip = legacy_zip(b"a.txt", "b.txt", false, true);
+        let start = central(&zip);
+        zip[start + 46] = b'a';
+        check(&[zip], None);
+    }
+
+    #[test]
     fn checks_unicode_paths_against_shift_jis_names() {
         let raw = b"\x82\xa0.txt";
         let path = "あ.txt";
@@ -2305,11 +2340,47 @@ mod zip_names {
         let zip = legacy_zip(raw, path, true, true);
         check(std::slice::from_ref(&zip), Some(&[path]));
         let start = central(&zip);
-        for offset in [5, 11] {
-            let mut damaged = zip.clone();
-            damaged[start + 52 + offset] ^= 1;
-            check(&[damaged], None);
-        }
+        // Per APPNOTE §4.6.9, a central Unicode Path with a stale CRC or invalid
+        // bytes falls back to the raw filename; with matching raw names and a
+        // valid local Unicode Path, it is accepted.
+        let mut stale_crc = zip.clone();
+        stale_crc[start + 52 + 5] ^= 1;
+        check(&[stale_crc], Some(&[path]));
+        // A conflicting raw central filename is still rejected.
+        let mut wrong_raw = zip.clone();
+        wrong_raw[start + 46 + 3] ^= 1;
+        check(&[wrong_raw], None);
+    }
+
+    #[test]
+    fn accepts_split_zip64_end_record_on_penultimate_volume() {
+        let base = zip_members(&["a.txt"]);
+        let cd_start = central(&base);
+        let cd_end = base.len() - 22;
+        let cd_size = (cd_end - cd_start) as u64;
+        let mut v0 = base[..cd_end].to_vec();
+        let zip64_end_offset = v0.len() as u64;
+        v0.extend(b"PK\x06\x06");
+        v0.extend(44u64.to_le_bytes());
+        v0.extend(45u16.to_le_bytes());
+        v0.extend(45u16.to_le_bytes());
+        v0.extend(0u32.to_le_bytes());
+        v0.extend(0u32.to_le_bytes());
+        v0.extend(1u64.to_le_bytes());
+        v0.extend(1u64.to_le_bytes());
+        v0.extend(cd_size.to_le_bytes());
+        v0.extend((cd_start as u64).to_le_bytes());
+        let mut v1 = Vec::new();
+        v1.extend(b"PK\x06\x07");
+        v1.extend(0u32.to_le_bytes()); // ZIP64 EOCD is on volume 0 (penultimate)
+        v1.extend(zip64_end_offset.to_le_bytes());
+        v1.extend(2u32.to_le_bytes()); // 2 disks total
+        v1.extend(b"PK\x05\x06");
+        v1.extend(1u16.to_le_bytes());
+        v1.extend(0u16.to_le_bytes());
+        v1.extend([0xff; 12]);
+        v1.extend(0u16.to_le_bytes());
+        check(&[v0, v1], Some(&["a.txt"]));
     }
 
     #[test]
