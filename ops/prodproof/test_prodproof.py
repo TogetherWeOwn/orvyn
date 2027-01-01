@@ -648,6 +648,30 @@ class TriageTest(unittest.TestCase):
 
 
 class ReceiptTest(unittest.TestCase):
+    def test_preflight_writes_receipt_when_database_lookup_is_forbidden(self):
+        plan = deployment.load("staging")
+        client = cloud.Cloudflare({"email": "operator@example.invalid", "global_key": "test-key",
+                                   "account_id": "test-account"})
+        target = SimpleNamespace(name="staging")
+        url = f"{cloud.API}/accounts/{client.account}/d1/database"
+        forbidden = urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(prodproof, "context", return_value=({}, plan, client, target)),
+              patch.object(cloud._OPENER, "open", side_effect=forbidden) as opened,
+              redirect_stdout(io.StringIO())):
+            out = Path(tmp) / "preflight"
+            args = SimpleNamespace(target="staging", sha="a" * 40, out=str(out))
+            self.assertEqual(prodproof.cmd_preflight(args), 1)
+            receipt = json.loads((out / "receipt.json").read_text())
+
+        opened.assert_called_once()
+        request = opened.call_args.args[0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(urllib.parse.urlsplit(request.full_url).path, urllib.parse.urlsplit(url).path)
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["failure"]["step"], "preflight")
+        self.assertIn("/d1/database: HTTP 403", receipt["failure"]["reason"])
+
     def test_phase_durations(self):
         audit = [{"state": "completed", "phase": "Completed", "at": 130},
                  {"state": "active", "phase": "Downloading", "at": 100},
@@ -1249,6 +1273,31 @@ class RecoveryJournalTest(unittest.TestCase):
               patch.object(prodproof.target_api, "Target", return_value=world), redirect_stdout(output)):
             status = prodproof.main(["recover", str(crashed.directory.parent)])
         return status, output.getvalue()
+
+    def test_cli_recover_deletes_history_index_when_r2_grant_fails(self):
+        run, world = self.crashed_run()
+        job = run.jobs["zip"]
+        bucket, key = world.plan.completed_bucket, f"_indexes/{job}.nzb"
+        self.assertIn((bucket, key), world.s3.objects)
+        grant = MagicMock()
+        grant.__enter__.side_effect = RuntimeError("HTTP 429")
+        world.r2_grant.return_value = grant
+        lease = Mock(state={}, retire=Mock(return_value=[]))
+
+        with (patch.object(origin, "Lease", return_value=lease),
+              patch.object(world, "delete_object", wraps=world.delete_object) as delete,
+              patch.object(proof.Run, "leftovers", autospec=True) as audit):
+            status, output = self.recover("cli", run, world)
+
+        delete.assert_called_once_with(bucket, key)
+        self.assertNotIn((bucket, key), world.s3.objects)
+        grant.__enter__.assert_called_once()
+        audit.assert_not_called()
+        self.assertEqual(status, 1, output)
+        self.assertIn("cleanup=unverified", output)
+        receipt = json.loads((run.directory / "recovery.json").read_text())
+        self.assertEqual(receipt["failure"]["step"], "restore")
+        self.assertIn("R2 access: RuntimeError: HTTP 429", receipt["proof"]["cleanup_errors"])
 
     def test_large_recovery_audits_every_key_before_expiry(self):
         members = {f"{i}.bin": b"x" for i in range(4000)}
