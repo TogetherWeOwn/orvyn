@@ -220,11 +220,11 @@ class FirewallHelperTest(unittest.TestCase):
         import triage
         cf_auth = triage.rules({"step": "preflight", "reason": "GET /client/v4/accounts/abc/d1/database: HTTP 403"})
         self.assertEqual(cf_auth["class"], "credentials")
-        self.assertIn("Cloudflare API token", cf_auth["action"])
+        self.assertIn("Cloudflare credentials", cf_auth["action"])
         worker_auth = triage.rules({"step": "terminal", "reason": "GET /api: HTTP 401"})
         self.assertEqual(worker_auth["class"], "credentials")
         self.assertIn("Access service token", worker_auth["action"])
-        domain = triage.rules({"step": "preflight", "reason": "bad.example is not a custom domain of nzb-control"})
+        domain = triage.rules({"step": "preflight", "reason": "paused.example is not a custom domain of nzb-control"})
         self.assertEqual(domain["class"], "harness")
         self.assertIn("custom domain", domain["action"])
 

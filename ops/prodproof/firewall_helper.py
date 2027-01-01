@@ -91,7 +91,7 @@ def hold(path):
     overlook an insert that is still running. If `sudo` is killed before `LOCK_SH` is acquired, the
     insert's bounded `--datestop` expiry ensures any late rule expires automatically."""
     caller = int(os.environ["SUDO_UID"])
-    # Check file type and ownership before opening so root never opens a FIFO, device, or symlink.
+    # Pre-check type and ownership before opening; fstat below re-validates against replacement.
     before = os.lstat(path)
     require(stat.S_ISREG(before.st_mode) and before.st_uid == caller, f"{path} is not your lock file")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
