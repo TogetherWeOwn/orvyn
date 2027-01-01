@@ -423,6 +423,14 @@ impl StoredZip {
             return false;
         }
         let part_size = nzb_storage::PART_SIZE as u64;
+        let max_parts = nzb_storage::MAX_PARTS as u64;
+        let members: Vec<_> = members.into_iter().collect();
+        if members
+            .iter()
+            .any(|member| member.size.div_ceil(part_size) > max_parts)
+        {
+            return false;
+        }
         members.into_iter().any(|member| {
             let mut offset = 0u64;
             while offset < member.size {
@@ -478,6 +486,13 @@ mod copy_plan_tests {
             vec![member(0, 0)],
         );
         assert!(!empty.has_copyable_part(&empty.members, MIN_COPY_SOURCE));
+
+        let too_many_parts = nzb_storage::PART_SIZE as u64 * (nzb_storage::MAX_PARTS as u64 + 1);
+        let oversized = StoredZip::new(
+            vec![("vol0".into(), too_many_parts)],
+            vec![member(0, too_many_parts)],
+        );
+        assert!(!oversized.has_copyable_part(&oversized.members, MIN_COPY_SOURCE));
     }
 
     #[test]

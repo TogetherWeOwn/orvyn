@@ -14,7 +14,7 @@ use crate::{CancellationToken, Result, StorageError};
 
 /// All parts except the final remainder have the same size, as R2 requires.
 pub const PART_SIZE: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_PARTS: usize = 10_000;
+pub const MAX_PARTS: usize = 10_000;
 
 #[derive(Clone, Copy)]
 pub(crate) struct TransferWindow {

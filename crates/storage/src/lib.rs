@@ -6,7 +6,7 @@ mod staging;
 #[cfg(target_arch = "wasm32")]
 pub mod workers;
 
-pub use multipart::{ByteStream, MultipartStore, Part, StagingStore, PART_SIZE};
+pub use multipart::{ByteStream, MultipartStore, Part, StagingStore, MAX_PARTS, PART_SIZE};
 pub use range::{part_range, RangeStore, MAX_RANGE_BYTES};
 pub use staging::{
     begin_recorded, cleanup_job, publish_parts, run_job, CleanupJournal, Destination,
