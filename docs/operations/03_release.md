@@ -150,12 +150,14 @@ The check also cannot see a deploy or rollback that someone makes while the scri
 
 ### Checking an Articles target
 
-Check every version that you are about to make live, whichever list or summary it comes from. `wrangler versions list -c workers/control/wrangler.articles.toml` shows the ones that can still be deployed. Run this in an up-to-date clone:
+Check every version that you are about to make live, whichever list or summary it comes from. `wrangler versions list -c workers/control/wrangler.articles.toml` shows the ones that can still be deployed. For staging, add `--env=staging` to the list command and set `env=staging` in the check below. Run the check in an up-to-date clone:
 
-```sh
+```bash
 (
+  set -o pipefail
+  env=''
   version='<version>'
-  tag=$(wrangler versions view "${version:?}" -c workers/control/wrangler.articles.toml --json |
+  tag=$(wrangler versions view "${version:?}" -c workers/control/wrangler.articles.toml ${env:+"--env=$env"} --json |
     jq -er '.annotations | select((.["workers/message"] // "" | split(" ")[0]) == "lease-reports=1")
       | .["workers/tag"] // "" | select(test("^[0-9a-f]{40}$"))') &&
     commit=$(git rev-parse --verify --quiet "${tag:?}^{commit}") &&
