@@ -2134,7 +2134,7 @@ async function assertRawDecode(bucket, settings) {
     const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
       && references.some((ref) => line.includes(`ref: '${ref}'`)));
     assert.equal(rawOutcomes.length, references.length, fault);
-    for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
+    for (const outcome of rawOutcomes) assert.match(outcome, /missing:\s*0,\s+provider_errors:\s*0,\s+rejected_yenc:\s*1/);
   }
   console.log("Raw decode faults", JSON.stringify(faults));
 }
