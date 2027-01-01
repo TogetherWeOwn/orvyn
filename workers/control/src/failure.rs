@@ -28,6 +28,17 @@ impl ProofFixture {
 pub const YENC_FILENAME_MISMATCH: &str = "Articles in the same file have different yEnc filenames";
 pub const YENC_SIZE_MISMATCH: &str = "Articles in the same file declare different yEnc sizes";
 
+/// Callers request deferred volumes first. Returning a failure as step output
+/// prevents the workflow from retrying verification with the same inputs.
+pub fn plan_failure(err: nzb_par2::Error, retain: bool) -> nzb_par2::Result<String> {
+    use nzb_par2::Error;
+    match err {
+        Error::InsufficientRecovery { .. } => Ok(err.to_string()),
+        Error::RepairMatrixLimit { .. } | Error::RepairChecksum if retain => Ok(err.to_string()),
+        _ => Err(err),
+    }
+}
+
 /// Platform Workflow exceptions can be collected by Workers Logs. Only send
 /// fixed messages, with numeric substitutions where the shape is known.
 pub fn safe_failure(message: &str) -> String {

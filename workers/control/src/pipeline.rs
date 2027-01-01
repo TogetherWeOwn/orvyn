@@ -2810,7 +2810,13 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                         return Ok(cancelled);
                     }
                     return pipeline
-                        .retain_failed(workflow, state.artifacts, repair_failure, &name, cancelled)
+                        .finish_failed(
+                            workflow,
+                            policy.retain_failed_output.then_some(state.artifacts),
+                            repair_failure,
+                            &name,
+                            cancelled,
+                        )
                         .await;
                 }
             };
@@ -2906,9 +2912,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 policy.retain_failed_output,
             )?;
             return pipeline
-                .retain_failed(
+                .finish_failed(
                     workflow,
-                    state.artifacts,
+                    Some(state.artifacts),
                     repair_failure,
                     "group archive volumes",
                     cancelled,
@@ -3309,7 +3315,13 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 checks::ExtractedVerification::Changed(false) => {}
                 checks::ExtractedVerification::Unrepairable { repair_failure } => {
                     return pipeline
-                        .retain_failed(workflow, state.artifacts, repair_failure, &name, cancelled)
+                        .finish_failed(
+                            workflow,
+                            policy.retain_failed_output.then_some(state.artifacts),
+                            repair_failure,
+                            &name,
+                            cancelled,
+                        )
                         .await;
                 }
             }

@@ -652,7 +652,7 @@ pub struct ProviderConnections {
     /// A list, because an object has few endpoints and a map makes the Worker larger.
     sessions: RefCell<Vec<(String, u16, Weak<CancellationToken>)>>,
     idle: RefCell<Vec<IdleSession>>,
-    idle_alarm: futures_util::lock::Mutex<Option<u64>>,
+    idle_alarm: Mutex<IdleAlarm>,
     /// Connections the running batches may open or have open.
     promised: Rc<Cell<usize>>,
     /// The original object's ledger of connections leased to lane objects.
@@ -681,6 +681,12 @@ pub struct ProviderConnections {
     leasing: Rc<Cell<usize>>,
 }
 
+#[derive(Default)]
+struct IdleAlarm {
+    scheduled: Option<u64>,
+    earliest: u64,
+}
+
 struct IdleSession {
     server: config::Server,
     client: Client,
@@ -700,7 +706,7 @@ impl DurableObject for ProviderConnections {
             connection_peaks: RefCell::default(),
             sessions: RefCell::default(),
             idle: RefCell::default(),
-            idle_alarm: futures_util::lock::Mutex::new(None),
+            idle_alarm: Mutex::default(),
             promised: Rc::new(Cell::new(0)),
             leases: RefCell::default(),
             sockets_open: Cell::new(false),
@@ -749,25 +755,20 @@ impl ProviderConnections {
         if self.settling() && !matches!(path.as_str(), "/provider" | "/satellite" | "/lease") {
             return Response::error("Provider is busy", 429);
         }
-        if request.method() == Method::Post && request.path() == "/provider" {
+        if request.method() == Method::Post && matches!(path.as_str(), "/provider" | "/satellite") {
             let bytes = bounded(request.stream()?, 1024).await?;
             let command =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
-            return self.manage(command, Some(&bytes)).await;
+            let forward = (path == "/provider").then_some(bytes.as_slice());
+            return self.manage(command, forward).await;
         }
-        if request.method() == Method::Post && request.path() == "/satellite" {
-            let bytes = bounded(request.stream()?, 1024).await?;
-            let command =
-                serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
-            return self.manage(command, None).await;
-        }
-        if request.method() == Method::Post && request.path() == "/lease" {
+        if request.method() == Method::Post && path == "/lease" {
             let bytes = bounded(request.stream()?, 1024).await?;
             let lease =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider lease"))?;
             return self.lease(lease).await;
         }
-        if request.method() == Method::Post && request.path() == "/release" {
+        if request.method() == Method::Post && path == "/release" {
             if self.leasing.get() != 0 {
                 return Response::error("Provider is busy", 429);
             }
@@ -792,10 +793,8 @@ impl ProviderConnections {
         let Some((snapshot, current)) = settings.await? else {
             return job_stopped();
         };
-        let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
-        let server = server.as_ref();
-        let saved = current.saved_server(server);
-        let live = saved.unwrap_or(server);
+        let server = provider(&snapshot, batch.server)?;
+        let live = current.saved_server(server).unwrap_or(server);
         let now = worker::Date::now().as_millis();
         if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
             self.close_idle(server);
@@ -919,27 +918,29 @@ impl ProviderConnections {
             Delay::from(Duration::from_millis(poll)).await;
         };
         let reservation = InFlight::new(self.in_flight.clone(), count);
-        let fresh = if waited {
+        // Use the same live settings for the route, reuse and any later socket-close check.
+        let current = if waited {
             let settings =
                 config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
             let Some((_, fresh)) = settings.await? else {
                 return job_stopped();
             };
-            Some(fresh)
+            fresh
         } else {
-            None
+            current
         };
-        let live = match &fresh {
-            Some(fresh) => fresh.saved_server(server).unwrap_or(server),
-            None => live,
-        };
+        let selected = server;
+        let server = server.with_proxy(current.outbound_proxy.as_ref());
+        let server = server.as_ref();
+        let saved = current.saved_server(server);
+        let live = saved.unwrap_or(server);
         let now = worker::Date::now().as_millis();
         if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
             self.close_idle(server);
             return Ok(Response::empty()?.with_status(204));
         }
-        if let Some(fresh) = &fresh {
-            let now_cap = server.connection_cap(snapshot.servers.iter().chain(&fresh.servers));
+        if waited {
+            let now_cap = server.connection_cap(snapshot.servers.iter().chain(&current.servers));
             if usize::from(now_cap) < limit.maximum() {
                 drop(promise);
                 let Some(picked) = pick(now_cap) else {
@@ -955,16 +956,22 @@ impl ProviderConnections {
             keys: &keys,
             now: None,
         };
-        match provider_gate::recheck(&second, live.policy.quota_bytes != 0, waited).await? {
-            Some(provider_gate::Refusal::QuotaReached) => {
-                self.close_idle(server);
-                return Response::error("Provider transfer quota is reached", 423);
+        let refuse = |reason| {
+            self.close_idle(server);
+            match reason {
+                provider_gate::Refusal::QuotaReached => {
+                    Response::error("Provider transfer quota is reached", 423)
+                }
+                provider_gate::Refusal::CoolingDown => {
+                    Response::error("Provider is cooling down", 503)
+                }
+                provider_gate::Refusal::JobChanged => job_stopped(),
             }
-            Some(provider_gate::Refusal::CoolingDown) => {
-                self.close_idle(server);
-                return Response::error("Provider is cooling down", 503);
-            }
-            None => {}
+        };
+        if let Some(reason) =
+            provider_gate::recheck(&second, live.policy.quota_bytes != 0, waited).await?
+        {
+            return refuse(reason);
         }
         let session = self.session(server);
         let keep = saved.is_some_and(|live| {
@@ -983,8 +990,15 @@ impl ProviderConnections {
         let settings =
             config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
         let settings = settings.await;
-        if !matches!(settings, Ok(Some(_))) {
-            // This batch opens no socket after all.
+        // The last read also covers a kept socket, which skips the check
+        // after waiting for a new connection. Retry with a consistent policy.
+        let can_read = |next: &config::ArticleSettings| {
+            current.same_batch(next, &snapshot, selected)
+                && live
+                    .policy
+                    .eligible(batch.posted_at, worker::Date::now().as_millis())
+        };
+        if !matches!(&settings, Ok(Some((_, verified))) if can_read(verified)) {
             drop(promise);
             self.forget_sockets().await?;
             settings?;
@@ -1004,12 +1018,48 @@ impl ProviderConnections {
                 let ids = &batch.ids[count * lane / lanes..count * (lane + 1) / lanes];
                 let limit = &limit;
                 let reused_peak = &reused_peak;
+                let (second, refuse) = (&second, &refuse);
                 let (db, batch, ended, halted) = (&db, &batch, &ended, &halted);
                 async move {
+                    let limit = &limit.lane();
                     let client = self.take_idle(server, keep, limit.maximum());
                     let reused = client.is_some();
                     if reused {
                         reused_peak.set(reused_peak.get().max(limit.occupancy()));
+                    } else if limit
+                        .wait_for_slot(patience, CAPACITY_POLL_MS, halted)
+                        .await
+                        && !halted()
+                    {
+                        // take_idle may have retired an expired client whose socket is still closing.
+                        let still_current = async {
+                            let mut expected = batch.snapshot.clone();
+                            let settings = config::ArticleSettings::for_batch(
+                                &self.env,
+                                db,
+                                &batch.job,
+                                &mut expected,
+                            )
+                            .await?;
+                            // A lane shares its batch's cap, route, and accounting.
+                            // Retry the whole batch if the live settings changed.
+                            Ok(settings.is_some_and(|(_, refreshed)| can_read(&refreshed)))
+                        };
+                        match provider_gate::after_slot(
+                            second,
+                            live.policy.quota_bytes != 0,
+                            still_current,
+                        )
+                        .await
+                        {
+                            Ok(None) => {}
+                            Ok(Some(reason)) => {
+                                ended.borrow_mut().get_or_insert_with(|| refuse(reason));
+                            }
+                            Err(err) => {
+                                ended.borrow_mut().get_or_insert(Err(err));
+                            }
+                        }
                     }
                     let first = read_articles(
                         server, ids, batch.stat, limit, charged, client, keep, halted,
@@ -1033,7 +1083,7 @@ impl ProviderConnections {
                             )
                             .await;
                             let answer = match settings {
-                                Ok(Some(_)) if !halted() => {
+                                Ok(Some((_, fresh))) if !halted() && can_read(&fresh) => {
                                     return read_articles(
                                         server, ids, batch.stat, limit, charged, None, keep, halted,
                                     )
@@ -1097,7 +1147,13 @@ impl ProviderConnections {
             .all(|lane| matches!(lane.failure, Some(NntpError::LocalConnectionLimit)))
         {
             usage?;
-            return Response::error("Provider is busy", 429);
+            // Halted lanes also report a local capacity failure without dialing.
+            // The idle alarm may have run while the replacement was reserved.
+            drop(promise);
+            self.forget_sockets().await?;
+            return ended
+                .into_inner()
+                .unwrap_or_else(|| Response::error("Provider is busy", 429));
         }
         if let Some(class) = results.iter().find_map(|lane| lane.cause) {
             observability::note(class);
@@ -1185,12 +1241,9 @@ impl ProviderConnections {
             return answer;
         }
         if !idle.is_empty() {
-            let mut scheduled = self.idle_alarm.lock().await;
+            let mut alarm = self.idle_alarm.lock().await;
             let expires = worker::Date::now().as_millis() + hold_ms;
-            if self
-                .schedule_idle_alarm(&mut scheduled, expires)
-                .await
-                .is_ok()
+            if self.schedule_idle_alarm(&mut alarm, expires).await.is_ok()
                 && !session.is_cancelled()
             {
                 self.idle
@@ -1292,21 +1345,22 @@ impl ProviderConnections {
 
     async fn expire_idle(&self) -> Result<Response> {
         self.load().await?;
-        let mut scheduled = self.idle_alarm.lock().await;
+        let mut alarm = self.idle_alarm.lock().await;
         let now = worker::Date::now().as_millis();
-        if scheduled.is_some_and(|due| due <= now) {
-            *scheduled = None;
-        }
+        // A late delivery can be just before the next tick. Keep this floor
+        // even if the last socket closes and a later batch arms the alarm.
+        alarm.scheduled = None;
+        alarm.earliest = now.saturating_add(shards::IDLE_CLOSE_MS);
         let next = {
             let mut idle = self.idle.borrow_mut();
             idle.retain(|entry| entry.expires > now);
             idle.iter().map(|entry| entry.expires).min()
         };
         if let Some(next) = next {
-            self.schedule_idle_alarm(&mut scheduled, next).await?;
+            self.schedule_idle_alarm(&mut alarm, next).await?;
             return Response::empty();
         }
-        drop(scheduled);
+        drop(alarm);
         self.closed_to(0).await;
         self.forget_sockets().await?;
         Response::empty()
@@ -1429,17 +1483,19 @@ impl ProviderConnections {
         None
     }
 
-    async fn schedule_idle_alarm(&self, scheduled: &mut Option<u64>, due: u64) -> Result<()> {
-        if scheduled.is_some_and(|when| when <= due) {
+    async fn schedule_idle_alarm(&self, alarm: &mut IdleAlarm, due: u64) -> Result<()> {
+        // Coalesce close alarms while keeping the original per-connection expiry for reuse.
+        let due = shards::idle_close_tick(due).max(alarm.earliest);
+        if alarm.scheduled.is_some_and(|when| when <= due) {
             return Ok(());
         }
         let storage = self.state.storage();
         if let Some(when) = storage
             .get_alarm()
             .await?
-            .filter(|when| *when <= due as i64)
+            .filter(|when| (alarm.earliest as i64..=due as i64).contains(when))
         {
-            *scheduled = Some(when as u64);
+            alarm.scheduled = Some(when as u64);
             return Ok(());
         }
         storage
@@ -1447,7 +1503,7 @@ impl ProviderConnections {
                 due.saturating_sub(worker::Date::now().as_millis()),
             ))
             .await?;
-        *scheduled = Some(due);
+        alarm.scheduled = Some(due);
         Ok(())
     }
 
@@ -2139,6 +2195,7 @@ async fn read_articles(
     let mut idle = None;
     let connected = match client {
         Some(client) => Ok(client),
+        None if halted() => Err(ConnectError::Nntp(NntpError::LocalConnectionLimit)),
         None => {
             Client::connect(
                 &origin,

@@ -11,6 +11,16 @@ pub const POOL: u16 = 4;
 /// cooldown set elsewhere takes to reach it.
 pub const LEASE_MS: u64 = 1_000;
 
+/// Minimum time between idle close alarms for one object.
+pub const IDLE_CLOSE_MS: u64 = 6_000;
+
+/// The alarm times used to close idle connections in groups.
+pub fn idle_close_tick(expires: u64) -> u64 {
+    expires
+        .div_ceil(IDLE_CLOSE_MS)
+        .saturating_mul(IDLE_CLOSE_MS)
+}
+
 /// The objects that read for `share` concurrent lanes, or zero when the original object reads
 /// alone. Each has a connection, and one is left for the original object.
 pub fn count(share: u32, cap: u8) -> u8 {
@@ -127,6 +137,28 @@ impl Leases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_close_ticks_coalesce_staggered_expiries() {
+        let expiries = (0..16).map(|batch| 5_000 + batch * 4_000);
+        let mut alarms = Vec::new();
+        for expires in expiries {
+            let at = idle_close_tick(expires);
+            assert!((expires..expires + 6_000).contains(&at));
+            if alarms.last() != Some(&at) {
+                alarms.push(at);
+            }
+        }
+        assert_eq!(
+            alarms,
+            (1..=11).map(|tick| tick * 6_000).collect::<Vec<_>>()
+        );
+        assert!(alarms
+            .windows(11)
+            .all(|minute| minute[10] - minute[0] >= 60_000));
+        assert_eq!(idle_close_tick(6_000), 6_000);
+        assert_eq!(idle_close_tick(6_001), 12_000);
+    }
 
     #[test]
     fn lanes_use_other_objects_only_when_a_connection_is_left_for_the_original() {

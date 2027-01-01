@@ -3,6 +3,7 @@ pub mod article_name;
 pub mod lane_slots;
 pub mod observability;
 pub mod provider_shards;
+pub mod ui_asset_route;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppBranding {

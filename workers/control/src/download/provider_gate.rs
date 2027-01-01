@@ -2,6 +2,7 @@ use std::future::Future;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
+    JobChanged,
     QuotaReached,
     CoolingDown,
 }
@@ -42,4 +43,18 @@ pub(super) async fn recheck<R: Reads>(
         return Ok(Some(refusal));
     }
     cooldown(reads).await
+}
+
+/// A closing socket can outlive the batch's earlier checks. Re-read the job last,
+/// so a stop during either slow read prevents opening a replacement connection.
+pub(super) async fn after_slot<R: Reads>(
+    reads: &R,
+    quota_capped: bool,
+    still_current: impl Future<Output = Result<bool, R::Error>>,
+) -> Result<Option<Refusal>, R::Error> {
+    let refusal = recheck(reads, quota_capped, true).await?;
+    if !still_current.await? {
+        return Ok(Some(Refusal::JobChanged));
+    }
+    Ok(refusal)
 }
