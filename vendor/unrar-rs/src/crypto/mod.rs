@@ -17,7 +17,7 @@
 //!
 //! One deliberate exception: the RAR5 PBKDF2 loop. Its per-iteration
 //! HMAC-SHA256 is `kdf_hmac`, which runs on the `sha2` crate on *every*
-//! backend so that a derivation of up to 2^24 iterations never crosses FFI.
+//! backend so that a derivation of up to 2^16 iterations never crosses FFI.
 //! That module is not a backend and has no alternative implementation; see its
 //! docs. Everything else — AES, SHA-1, the non-KDF SHA-256 and HMAC uses — is
 //! the selected backend's, unchanged.
@@ -78,7 +78,14 @@ pub(crate) use backend::{encrypt_aes128_cbc_for_test, encrypt_aes256_cbc_for_tes
 use crate::error::{RarError, RarResult};
 use crate::rar4::types::Rar4EncryptionMethod;
 
-pub const CRYPT5_KDF_LG2_COUNT_MAX: u8 = 24;
+/// The highest RAR5 PBKDF2 count this crate derives a key for, as a power of
+/// two. An archive that asks for more is refused with
+/// [`RarError::UnsupportedEncryptionKdf`] before any key is derived.
+///
+/// RAR writes 2^15, and the format allows up to 2^24. The archive picks the
+/// count, so the limit is what one hostile header can cost. In WebAssembly on V8
+/// one derivation took 15 ms at 2^16, and 4 s at 2^24 (AMD Ryzen 9 9950X).
+pub const CRYPT5_KDF_LG2_COUNT_MAX: u8 = 16;
 
 /// RAR standard crypto uses AWS-LC on supported targets. RAR4's
 /// custom RAR29 SHA-1 KDF and legacy RAR 1.5/2.0 ciphers are RAR-specific
@@ -183,7 +190,7 @@ pub fn derive_rar5_material(
     let count = 1u32 << kdf_count;
     let password = rar_password_compat(password);
     // The derivation's HMAC is `crypto::kdf_hmac`, not the backend seam: this
-    // loop runs up to 2^24 times, so it goes straight to `sha2`'s SHA-256
+    // loop runs up to 2^16 times, so it goes straight to `sha2`'s SHA-256
     // compression on every backend rather than crossing FFI twice per
     // iteration. Everything else in this module still uses the backend.
     let password_mac = kdf_hmac::KdfHmacKey::new(password.as_bytes());
@@ -570,7 +577,7 @@ impl fmt::Debug for Kdf3Entry {
 ///
 /// Stores the most recent key derivation results and returns cached values
 /// when the same password+salt combination is requested again. This avoids
-/// re-running expensive KDF iterations (262k SHA-1 for RAR4, up to 2^24
+/// re-running expensive KDF iterations (262k SHA-1 for RAR4, up to 2^16
 /// PBKDF2 rounds for RAR5) on every member in an encrypted archive.
 #[derive(Debug)]
 pub struct KdfCache {
@@ -597,7 +604,7 @@ impl KdfCache {
 
     /// How many RAR5 key derivations this cache has actually performed.
     ///
-    /// Each one is a full PBKDF2-HMAC-SHA256 run of up to 2^24 iterations, so
+    /// Each one is a full PBKDF2-HMAC-SHA256 run of up to 2^16 iterations, so
     /// this is the cost that matters to a caller which parses the same archive
     /// repeatedly: hand one cache to every parse and this must stop growing
     /// after the first.
@@ -3600,7 +3607,7 @@ mod tests {
     /// longer than the 64-byte SHA-256 block (the over-long ones are hashed
     /// down first), non-ASCII UTF-8, and a password past RAR's 127-unit
     /// truncation limit — crossed with four salts and KDF counts from 2^0 to
-    /// 2^17 (the last exercising the long iteration chain, plus both extended
+    /// 2^16 (the last exercising the long iteration chain, plus both extended
     /// +16 tails that produce the hash key and the password-check value).
     #[test]
     fn test_rar5_material_matches_pinned_pre_change_vectors() {
@@ -3741,14 +3748,6 @@ mod tests {
                 "4ef1f48c1324fba00a6b40a8d8e821fb98c39588f2be20bd4678d063a0de9754",
                 "b946e9545a6cfd41199102d32d85533eb8df0440a8eb4cce8ef36602a686461c",
                 "8accb57e06f2d95d",
-            ),
-            (
-                7,
-                2,
-                17,
-                "ce82fc96c2e8300c9ea4606dee63e82f31fdbf994ca0015db5d477b5655df896",
-                "a798401f41e64686bb4390dee0c36150a59ac467401aea80676fd97530416387",
-                "665f3487f57a4431",
             ),
             (
                 0,
