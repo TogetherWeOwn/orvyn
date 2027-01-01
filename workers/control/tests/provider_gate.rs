@@ -148,3 +148,46 @@ fn provider_without_a_quota_never_reads_usage() {
     assert_eq!(reads.usage_reads.get(), 0);
     assert_eq!(reads.cooldown_reads.get(), 1);
 }
+
+#[test]
+fn closing_socket_rechecks_capacity_policy_before_the_last_job_read() {
+    for (used, cooling, expected) in [
+        (0, false, None),
+        (0, true, Some(Refusal::CoolingDown)),
+        (1, false, Some(Refusal::QuotaReached)),
+    ] {
+        let reads = Counting::default();
+        reads.quota.set(1);
+        reads.used.set(used);
+        reads.cooling.set(cooling);
+        for current in [true, false] {
+            let before = reads.usage_reads.get();
+            let state = async {
+                assert_eq!(reads.usage_reads.get(), before + 1);
+                assert_eq!(
+                    reads.cooldown_reads.get(),
+                    if used == 1 { 0 } else { before + 1 }
+                );
+                Ok(current)
+            };
+            let answer = block_on(provider_gate::after_slot(&reads, true, state)).unwrap();
+            assert_eq!(
+                answer,
+                if current {
+                    expected
+                } else {
+                    Some(Refusal::JobChanged)
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_job_read_after_close_is_preserved() {
+    let reads = Counting::default();
+    let answer = block_on(provider_gate::after_slot(&reads, false, async { Err(()) }));
+    assert_eq!(answer, Err(()));
+    assert_eq!(reads.usage_reads.get(), 0);
+    assert_eq!(reads.cooldown_reads.get(), 1);
+}

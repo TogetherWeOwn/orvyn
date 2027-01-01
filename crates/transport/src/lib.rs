@@ -1,3 +1,5 @@
+#[cfg(any(target_arch = "wasm32", test))]
+mod idle_slots;
 pub mod nntp;
 pub mod yenc;
 
