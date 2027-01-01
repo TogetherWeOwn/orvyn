@@ -371,7 +371,6 @@ impl RangeStore for CountingStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-#[ignore = "tracked in #393; codecs.rs and input.rs are modified by open PR #335"]
 fn multivolume_zip_fake_eocds_do_not_amplify_range_reads() {
     let store = CountingStore::new();
     let cancel = CancellationToken::new();
