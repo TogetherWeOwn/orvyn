@@ -239,6 +239,8 @@ class WindowTest(unittest.TestCase):
                         self.assert_window_closed(paused)
                         self.assertIsNone(self.world.pause_owner)
                         self.assertGreaterEqual(finished_at, arrives_at)
+                        if before_deadline:
+                            self.assertLessEqual(finished_at, deadline)
                         self.assert_clean_recoveries(paused)
 
     def test_an_operator_resume_survives_the_cleanup_wake(self):
