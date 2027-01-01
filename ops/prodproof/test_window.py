@@ -195,6 +195,52 @@ class WindowTest(unittest.TestCase):
         self.assertTrue(receipt["ok"], receipt.get("failure"))
         self.assert_window_closed(paused=1)
 
+    def test_recovery_waits_for_a_pending_open_until_it_lands_or_expires(self):
+        for paused in (0, 1):
+            for before_deadline in (True, False):
+                with self.subTest(paused=paused, before_deadline=before_deadline):
+                    shutil.rmtree(self.root / "run", ignore_errors=True)
+                    self.world = FakeWorld(deployment.load("staging"))
+                    self.world.paused = paused
+                    run = self.new_run()
+                    sql = self.world.sql
+                    now = 1000
+                    pending, landed = [], []
+
+                    def delay_open(database, query, *params):
+                        if query.startswith("UPDATE queue_control SET dispatch_tag = ?"):
+                            pending.append((database, query, *params))
+                            raise TimeoutError("open")
+                        return sql(database, query, *params)
+
+                    def advance(seconds):
+                        nonlocal now
+                        wake_at = now + seconds
+                        if pending and arrives_at <= wake_at:
+                            now = arrives_at
+                            sql(*pending.pop())
+                            landed.append(self.world.tag == run.tag)
+                        now = wake_at
+
+                    with patch.multiple(proof.time, time=lambda: now, monotonic=lambda: now, sleep=advance):
+                        run.preflight()
+                        with patch.object(self.world, "sql", delay_open), self.assertRaisesRegex(TimeoutError, "open"):
+                            run.hold_queue()
+                        deadline = proof.read_recovery_journal(run.directory)["open_before"]
+                        arrives_at = deadline - int(before_deadline)
+                        self.world.waiting.append(self.OUTSIDE)
+                        receipt = self.new_run().recover()
+                        finished_at = now
+                        # Deliver even if recovery returned early, to expose a tag stranded after cleanup.
+                        advance(max(0, arrives_at - now))
+
+                        self.assertTrue(receipt["ok"], receipt.get("failure"))
+                        self.assertEqual(landed, [before_deadline])
+                        self.assert_window_closed(paused)
+                        self.assertIsNone(self.world.pause_owner)
+                        self.assertGreaterEqual(finished_at, arrives_at)
+                        self.assert_clean_recoveries(paused)
+
     def test_an_operator_resume_survives_the_cleanup_wake(self):
         self.world.paused = 1
         mode = self.world.mode
