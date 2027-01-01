@@ -4,6 +4,7 @@ const { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = requir
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const { jobs, steps, productionStatus } = require("./tests/workflow.cjs");
 
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
@@ -13,21 +14,10 @@ const workflows = readdirSync(dir)
     text: readFileSync(join(dir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
   }));
 
-function jobs(text) {
-  const body = text.split(/^jobs:\n/m)[1] ?? "";
-  const found = {};
-  for (const block of body.split(/^(?=  [\w-]+:\n)/m)) {
-    const name = /^  ([\w-]+):\n/.exec(block)?.[1];
-    if (name) found[name] = block;
-  }
-  return found;
-}
-
 const workflow = (file) => workflows.find((w) => w.file === file).text;
 // A shell other than bash can skip a script and still succeed.
 const otherShell = (text) => /^ *["']?shell["']?\s*:(?! *bash *$)/m.test(text);
 const header = (block) => block.split(/^ {4}steps:\n/m)[0];
-const steps = (block) => block.split(/^ {6}- /m).slice(1);
 const canWrite = (block) =>
   /contents: write|write-all|create-github-app-token|packages: write/.test(block);
 const runsProjectCode = (block) =>
@@ -170,11 +160,20 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
 });
 
 test("a run that stops before it deploys leaves the production status of its commit alone", () => {
-  const publish = jobs(workflow("deploy-production.yml"));
-  const step = steps(publish["deploy_production"]).find((text) => text.includes("createCommitStatus"));
-  assert.match(step, /^ {8}if: always\(\) && steps\.deploy\.outputs\.started == 'true'$/m);
-  assert.match(step, /^ {10}JOB_STATUS: \$\{\{ job\.status \}\}$/m);
-  assert.ok(steps(publish["deploy_production"]).some((text) => /^(?: {8})?id: deploy$/m.test(text)));
+  const { publisher } = productionStatus(workflow("deploy-production.yml"));
+  assert.match(publisher, /^ {8}if: always\(\) && steps\.deploy\.outputs\.started == 'true'$/m);
+  assert.match(publisher, /^ {10}JOB_STATUS: \$\{\{ job\.status \}\}$/m);
+});
+
+test("only the production deploy owns the output read by a single publisher", () => {
+  const text = workflow("deploy-production.yml");
+  const { publisher } = productionStatus(text);
+  const id = "        id: deploy\n";
+  const onBuild = (source) => source.replace("        run: bash .github/scripts/build-workers.sh", id + "$&");
+  assert.throws(() => productionStatus(onBuild(text.replace(id, ""))), /must own id: deploy/);
+  assert.throws(() => productionStatus(onBuild(text)), /duplicate deploy id/);
+  const twice = text.replace(publisher, () => publisher + "\n      - " + publisher);
+  assert.throws(() => productionStatus(twice), /expected one production status publisher/);
 });
 
 test("a release stops unless its commit is the head of main with a passed Check", (t) => {

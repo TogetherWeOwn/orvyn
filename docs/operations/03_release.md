@@ -122,7 +122,7 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 - Or merge a revert and deploy it. Check the resulting commit first, and do not merge a revert that fails. A revert of the change that made deploys manual (#417) brings back the deploy on every merge, so first run `gh workflow disable deploy-production.yml`.
 - `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
 - Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Articles has a [rollback floor](#lease-reports): do not take it back to a version without `lease-reports=1`.
-- `wrangler rollback` does not change the `deploy / production` status, so version tags keep following the last successful deploy until the next one; hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
+- `wrangler rollback` does not change `deploy / production` statuses. Nightly and manually dispatched stable version tags follow the newest commit whose latest production deploy status is `success`. If a retry of the same commit posts `failure`, it supersedes the earlier success, so tags may follow an older eligible commit. Verify the serving version separately for each Worker with `wrangler deployments status -c <config>`. Hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.
 
 ### Lease reports

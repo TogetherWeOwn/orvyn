@@ -6,6 +6,7 @@ const { delimiter, join } = require("node:path");
 const test = require("node:test");
 const { runInNewContext } = require("node:vm");
 const { resolveLiveCommit } = require("./check-nightly-release.cjs");
+const { productionStatus } = require("./tests/workflow.cjs");
 
 const root = join(__dirname, "../..");
 const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
@@ -158,9 +159,9 @@ function stepOutputs(output) {
 // Exercise the workflow's publisher and the nightly release's reader against the same newest-first history.
 function production() {
   const workflow = readFileSync(join(__dirname, "../workflows/deploy-production.yml"), "utf8");
-  const step = workflow.split(/^      - /m).find((text) => text.includes("createCommitStatus"));
-  const condition = /^        if: (.+)$/m.exec(step)[1];
-  const script = /^          script: \|\n((?: {12}.*\n?)+)/m.exec(step)[1];
+  const { deployId, publisher } = productionStatus(workflow);
+  const condition = /^        if: (.+)$/m.exec(publisher)[1];
+  const script = /^          script: \|\n((?: {12}.*\n?)+)/m.exec(publisher)[1];
   const context = {
     repo: { owner: "example", repo: "orvyn" }, sha, serverUrl: "https://example.invalid",
     payload: { repository: { default_branch: "main" } },
@@ -178,13 +179,13 @@ function production() {
   return {
     writes,
     live: () => resolveLiveCommit({ github, context, core: { info() {} } }),
-    async finish({ output, status, signal, runId }) {
-      const outcome = signal ? "cancelled" : status === 0 ? "success" : "failure";
-      const outputs = stepOutputs(output);
-      // Both the old outcome check and the marker check are valid JS expressions.
-      if (!runInNewContext(condition, { always: () => true, steps: { deploy: { outputs, outcome } } })) return;
+    async finish({ output, status, signal, runId, skipped = false }) {
+      const jobStatus = signal ? "cancelled" : status === 0 ? "success" : "failure";
+      const outcome = skipped ? "skipped" : jobStatus;
+      const outputs = stepOutputs(skipped ? "" : output);
+      if (!runInNewContext(condition, { always: () => true, steps: { [deployId]: { outputs, outcome } } })) return;
       await runInNewContext(`(async () => {\n${script}\n})()`, {
-        github, context: { ...context, runId }, process: { env: { JOB_STATUS: outcome } },
+        github, context: { ...context, runId }, process: { env: { JOB_STATUS: jobStatus } },
       });
     },
   };
@@ -205,6 +206,13 @@ for (const [name, output, started] of [
     assert.equal(await client.live(), started ? "older" : sha);
   });
 }
+
+test("a failed job that skips the deploy leaves the live commit's deployment status alone", async () => {
+  const client = production();
+  await client.finish({ skipped: true, status: 1, runId: 1 });
+  assert.deepEqual(client.writes, []);
+  assert.equal(await client.live(), sha);
+});
 
 test("a failed bookmark leaves the live commit's deployment status alone", async (t) => {
   const result = deploy(t, { ...running(known), bookmarkError: true });
@@ -304,6 +312,7 @@ test("replaying a completion preserves the live commit unless the same run posts
   assert.equal(completed.status, 0, completed.stderr);
   assert.equal(completed.output, "started=true\n");
   await client.finish(completed);
+  assert.deepEqual(client.writes.map((post) => post.state), ["success"]);
   await client.finish(completed);
   assert.equal(client.writes.length, 2);
   assert.deepEqual(client.writes[0], client.writes[1]);
