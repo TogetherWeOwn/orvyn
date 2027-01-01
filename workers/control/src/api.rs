@@ -26,7 +26,8 @@ use crate::{
     meter::{self, route_io, Binding},
     output, permissions,
     pipeline::{root_path, MAX_FILES, MAX_INDEX},
-    staging, ui_assets,
+    staging,
+    ui_assets::{self, AssetExt},
 };
 
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");

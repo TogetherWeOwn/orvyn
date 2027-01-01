@@ -1,7 +1,15 @@
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::ui_assets::{self, Asset};
+use nzb_core::ui_asset_route::{self, AssetFingerprints};
+
+const ASSET_FINGERPRINTS: AssetFingerprints = AssetFingerprints {
+    script: env!("DASHBOARD_SCRIPT_HASH"),
+    settings: env!("DASHBOARD_SETTINGS_HASH"),
+    stylesheet: env!("DASHBOARD_STYLESHEET_HASH"),
+    spanish_catalog: env!("DASHBOARD_CATALOG_HASH"),
+    spanish_jobs_catalog: env!("DASHBOARD_JOBS_CATALOG_HASH"),
+};
 
 pub const SCHEMA: &str = "job-receipt/v1";
 const MB: f64 = 1_000_000.0;
@@ -390,12 +398,8 @@ pub fn route_label(path: &str, mode: Option<&str>) -> String {
         | "/api/submit"
         | "/api/warnings"
         | "/api/webhooks/test" => path,
-        _ => match ui_assets::route(path) {
-            Some((Asset::Script, _)) => "/app.js",
-            Some((Asset::Settings, _)) => "/settings.js",
-            Some((Asset::Stylesheet, _)) => "/app.css",
-            Some((Asset::SpanishCatalog, _)) => "/translations/es.json",
-            Some((Asset::SpanishJobsCatalog, _)) => "/translations/es-jobs.json",
+        _ => match ui_asset_route::route(path, ASSET_FINGERPRINTS) {
+            Some((asset, _)) => asset.route_label(),
             None => job_route_label(path).unwrap_or("unknown"),
         },
     }
