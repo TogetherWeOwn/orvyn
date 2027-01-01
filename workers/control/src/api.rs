@@ -378,11 +378,11 @@ pub async fn serve(mut req: Request, env: &Env, context: &worker::Context) -> Re
 
 pub fn route_label(env: &Env, req: &Request) -> String {
     let Ok(url) = req.url() else {
-        return "/".into();
+        return "unknown".into();
     };
     let mount = base_path(env).unwrap_or_default();
-    let path = url.path()[mounted_base(url.path(), &mount).len()..].trim_end_matches('/');
-    let mode = (path == "/api")
+    let path = &url.path()[mounted_base(url.path(), &mount).len()..];
+    let mode = matches!(path, "/api" | "/api/")
         .then(|| url.query_pairs().filter(|(key, _)| key == "mode").last())
         .flatten()
         .map(|(_, mode)| mode.into_owned());
