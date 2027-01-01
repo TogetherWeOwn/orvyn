@@ -4100,9 +4100,12 @@ impl Archive {
 fn drop_copies(mut downloads: Vec<Artifact>) -> Vec<Artifact> {
     let mut seen = BTreeSet::new();
     downloads.retain(|file| {
-        file.crcs
-            .as_ref()
-            .is_none_or(|staged| seen.insert((file.name.clone(), file.bytes, staged.etag.clone())))
+        saved_names::keep_download(
+            &file.name,
+            file.bytes,
+            file.crcs.as_ref().map(|staged| staged.etag.as_str()),
+            &mut seen,
+        )
     });
     downloads
 }

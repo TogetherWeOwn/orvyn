@@ -29,6 +29,32 @@ fn fallback_skips_every_occupied_name() {
     assert!(reserved.contains("unknown-job-d0-3"));
 }
 
+/// Tracks `(name, bytes, etag)` to drop duplicate named postings. Unnamed files
+/// are never deduplicated here because distinct files with unsafe yEnc names
+/// and no safe subject fallback share the empty name before fallback naming.
+pub(super) fn keep_download(
+    name: &str,
+    bytes: u64,
+    etag: Option<&str>,
+    seen: &mut BTreeSet<(String, u64, String)>,
+) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    etag.is_none_or(|etag| seen.insert((name.to_owned(), bytes, etag.to_owned())))
+}
+
+#[test]
+fn keep_download_preserves_unnamed_files_and_drops_named_copies() {
+    let mut seen = BTreeSet::new();
+    assert!(keep_download("", 16, Some("same"), &mut seen));
+    assert!(keep_download("", 16, Some("same"), &mut seen));
+    assert!(keep_download("dup.bin", 16, Some("same"), &mut seen));
+    assert!(!keep_download("dup.bin", 16, Some("same"), &mut seen));
+    assert!(keep_download("dup.bin", 16, None, &mut seen));
+    assert!(keep_download("dup.bin", 16, None, &mut seen));
+}
+
 pub(super) trait Staged {
     fn identity(&self) -> (&str, &str, u64);
 }
