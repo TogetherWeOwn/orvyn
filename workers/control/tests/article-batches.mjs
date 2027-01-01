@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
+import { readArticleCount } from "./article-batch-response.mjs";
 import { migrate } from "./migrations.mjs";
 
 const root = new URL("../", import.meta.url);
@@ -127,12 +128,8 @@ export async function assertArticleBatches(wrangler) {
       const body = Buffer.from(await response.arrayBuffer());
       let read = false;
       if (response.status === 200) {
-        const headerEnd = 4 + body.readUInt32LE();
-        const header = JSON.parse(body.subarray(4, headerEnd));
-        const raw = response.headers.get("x-raw-articles") === "1";
-        assert.equal(raw, !opaqueNames);
-        const envelope = raw ? header.batch : header;
-        read = envelope.articles.filter(Boolean).length;
+        assert.equal(response.headers.get("x-raw-articles") === "1", !opaqueNames);
+        read = readArticleCount(response, body);
       }
       return { status: response.status, read, asked: asked.slice(before).map((line) => line.split(" ")[0]) };
     };
