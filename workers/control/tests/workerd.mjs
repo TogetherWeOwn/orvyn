@@ -6675,16 +6675,19 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     if (expected.length === 1) assert.equal(result.storage, `${result.path}/${expected[0][0]}`, name);
     const landed = { early: ["first/first.txt"], extra: ["film.bin", "stale.bin"], returned: ["film.bin", "stale.bin"] };
     const late = (landed[mode] ?? []).map((file) => `${prefix}/${file}`);
-    assert.deepEqual((await left()).filter((key) => !published.includes(key)), late, name);
+    // Terminal cleanup removes the late writes before the job appears in history.
+    assert.deepEqual((await left()).filter((key) => !published.includes(key)), [], name);
     assert.equal(await db.prepare("SELECT attempt FROM jobs WHERE id = ?").bind(id).first("attempt"), attempt, name);
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
     verdicts[name] = result.status;
-    if (late.length) { // deleting the job with its files also deletes the late ones, and no other file
+    if (late.length) { // deleting the job with its files also deletes post-completion late writes, and no other file
+      for (const key of late) await bucket.put(key, "landed after history");
       const other = `${prefix} other/film.bin`;
       await bucket.put(other, "another job");
       await arr("history", { name: "delete", value: id, del_files: 1 });
       await until(async () => (await left()).length === 1);
       assert.deepEqual(await left(), [other], name);
+      assert.equal(await db.prepare("SELECT count(*) AS n FROM final_objects WHERE job_id = ?").bind(id).first("n"), 0, name);
       await bucket.delete(other);
     }
     if (mode === "late") { // the earlier version's last statement ends a job, also one that waits to start again

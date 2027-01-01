@@ -1283,6 +1283,23 @@ impl Db {
             ),
             args,
         )?;
+        // Once completed job tombstones are handed off to completed_objects (or discarded when
+        // keeping files), drop obsolete journal rows unless failed-output or upload cleanup needs them.
+        let retire_final = self.sql(
+            &format!(
+                "{selected} DELETE FROM final_objects
+             WHERE job_id IN (SELECT id FROM selected WHERE {allowed})
+             AND NOT EXISTS (
+                 SELECT 1 FROM jobs WHERE jobs.id = final_objects.job_id AND state = 'failed'
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM final_uploads
+                 WHERE final_uploads.job_id = final_objects.job_id
+                   AND final_uploads.object_key = final_objects.object_key
+             )"
+            ),
+            args,
+        )?;
         let update = self.sql(&format!(
             "{selected} UPDATE jobs SET hidden = 1, history_removed = 1, history_pinned = 0,
                grab_payload = NULL, cleanup = max(cleanup, state = 'failed'),
@@ -1291,11 +1308,13 @@ impl Db {
              WHERE id IN (SELECT id FROM selected WHERE {allowed})
              RETURNING id"
         ), args)?;
-        let batch = self.0.batch(vec![summary, discard, late, update]);
+        let batch = self
+            .0
+            .batch(vec![summary, discard, late, retire_final, update]);
         let results = crate::meter::route_io(crate::meter::Binding::D1, batch).await?;
         let missing = || crate::error("missing history deletion result");
-        let [summary, _, _, update] =
-            <[worker::D1Result; 4]>::try_from(results).map_err(|_| missing())?;
+        let [summary, _, _, _, update] =
+            <[worker::D1Result; 5]>::try_from(results).map_err(|_| missing())?;
         let summary = summary.results::<Selection>()?.pop().ok_or_else(missing)?;
         if summary.count > 2000 {
             return Ok(HistoryDeletion::TooMany);
