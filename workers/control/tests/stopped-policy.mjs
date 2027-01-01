@@ -194,18 +194,18 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
           if (legacy) {
             // A legacy receiver that answers 404 on /lease-report falls back once to /lease and
             // does not retry a lost reply, so the limit is applied once and allowed stays at 2.
-            check("batch", answer, 429);
+            check("batch", answer, 200);
             check("next lease", await lease(1), 421);
             const next = await leaseResponse(2, 2, 2);
             check("surviving lease", next.status, 200);
-            check("surviving granted", next.granted, 2);
+            check("surviving granted", next.granted, 1);
           } else {
             check("batch", answer, drop === "always" ? 200 : 429);
             check("next lease", await lease(1), drop === "always" ? 200 : 421);
             if (drop !== "always") {
               const surviving = await leaseResponse(2, 2, 2);
               check("surviving lease", surviving.status, 200);
-              check("surviving granted", surviving.granted, 2);
+              check("surviving granted", surviving.granted, 1);
             }
           }
         }

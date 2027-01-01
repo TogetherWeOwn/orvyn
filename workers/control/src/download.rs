@@ -1652,6 +1652,17 @@ impl ProviderConnections {
         let fallback_legacy = || async {
             match send("lease").await {
                 Ok(reply) if is_app_reply(&reply) => Ok(reply),
+                Ok(mut reply) if reply.status_code() == 503 => {
+                    if reply
+                        .text()
+                        .await
+                        .is_ok_and(|text| text == "Provider is cooling down")
+                    {
+                        Ok(reply)
+                    } else {
+                        Err(500u16)
+                    }
+                }
                 Ok(_) | Err(_) => Err(500u16),
             }
         };
@@ -1748,15 +1759,22 @@ impl ProviderConnections {
                 }
                 if !duplicate {
                     if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
-                        reported_slot.set(Some(id));
-                        if let Some((cooldown_key, length)) = &request.cooldown {
-                            if *length != 0 {
-                                storage
-                                    .put(cooldown_key, worker::Date::now().as_millis() + length)
-                                    .await?;
+                        let prev = reported_slot.replace(Some(id));
+                        let saved = async {
+                            if let Some((cooldown_key, length)) = &request.cooldown {
+                                if *length != 0 {
+                                    storage
+                                        .put(cooldown_key, worker::Date::now().as_millis() + length)
+                                        .await?;
+                                }
                             }
+                            storage.put(key, id).await
                         }
-                        storage.put(key, id).await?;
+                        .await;
+                        if let Err(write_err) = saved {
+                            reported_slot.set(prev);
+                            return Err(write_err);
+                        }
                     }
                 }
                 return Err(err);
@@ -1779,8 +1797,8 @@ impl ProviderConnections {
         }
         let Some(snapshot) = snapshot.filter(|_| active || request.cooldown.is_none()) else {
             if !duplicate {
-                if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
-                    reported_slot.set(Some(id));
+                let prev = request.report.map(|id| reported_slot.replace(Some(id)));
+                let saved = async {
                     if let Some((cooldown_key, length)) = &request.cooldown {
                         // The remembered live settings may be old, so they count only after a read.
                         let length = if refusal.is_ok() {
@@ -1794,18 +1812,17 @@ impl ProviderConnections {
                                 .await?;
                         }
                     }
-                    storage.put(key, id).await?;
+                    if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
+                        storage.put(key, id).await?;
+                    }
+                    Ok(())
                 }
-            } else if let Some((cooldown_key, length)) = &request.cooldown {
-                let length = if refusal.is_ok() {
-                    Cooldown::live_length(&current, cooldown_key, *length)
-                } else {
-                    *length
-                };
-                if length != 0 {
-                    storage
-                        .put(cooldown_key, worker::Date::now().as_millis() + length)
-                        .await?;
+                .await;
+                if let Err(write_err) = saved {
+                    if let Some(prev) = prev {
+                        reported_slot.set(prev);
+                    }
+                    return Err(write_err);
                 }
             }
             return refusal;
@@ -1822,11 +1839,12 @@ impl ProviderConnections {
             LimitScope::Account
         };
         let limited = request.limited.unwrap_or(0);
-        let claim_report = if !duplicate {
-            request.report.inspect(|&id| reported_slot.set(Some(id)))
+        let prev_report = if !duplicate {
+            request.report.map(|id| reported_slot.replace(Some(id)))
         } else {
             None
         };
+        let claim_report = if !duplicate { request.report } else { None };
         let lowered = active && limited != 0 && {
             // The lease may be for more connections than the object has.
             let mut leases = self.leases.borrow_mut();
@@ -1834,13 +1852,25 @@ impl ProviderConnections {
             drop(leases);
             self.lower(request.cap, limited)
         };
-        if lowered {
-            storage.put(LIMITED, self.limited.get()).await?;
-        } else {
-            keys.record(&storage, &live.policy, failure, scope).await?;
+        let recorded = async {
+            if lowered {
+                storage.put(LIMITED, self.limited.get()).await?;
+            } else {
+                keys.record(&storage, &live.policy, failure, scope).await?;
+            }
+            if let (Some(id), Some(key)) = (claim_report, reported_key.as_deref()) {
+                storage.put(key, id).await?;
+            }
+            Ok(())
         }
-        if let (Some(id), Some(key)) = (claim_report, reported_key.as_deref()) {
-            storage.put(key, id).await?;
+        .await;
+        if let Err(write_err) = recorded {
+            if !lowered {
+                if let Some(prev) = prev_report {
+                    reported_slot.set(prev);
+                }
+            }
+            return Err(write_err);
         }
         if !active {
             return refusal;
