@@ -302,8 +302,8 @@ pub(crate) fn rar_open(
         return Err(Error::Format);
     }
     // Metadata parsing tolerates EOF between headers. Require a physical
-    // end for an empty plaintext catalog without spending the budget twice.
-    if archive.is_empty() && !archive.saw_end_of_archive() && !archive.metadata().is_encrypted {
+    // end for an empty catalog without spending the budget twice.
+    if archive.is_empty() && !archive.saw_end_of_archive() {
         return Err(Error::Invalid("truncated RAR archive"));
     }
     let mut limits = Limits::default();
