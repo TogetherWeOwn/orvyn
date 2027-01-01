@@ -393,6 +393,7 @@ fn article_route(request: &Request) -> &'static str {
         "/original" => "/original",
         "/provider" => "/provider",
         "/lease" => "/lease",
+        "/lease-report" => "/lease-report",
         "/release" => "/release",
         "/satellite" => "/satellite",
         _ => "unknown",
@@ -766,7 +767,12 @@ impl ProviderConnections {
     async fn serve(&self, request: &mut Request) -> Result<Response> {
         self.load().await?;
         let path = request.path();
-        if self.settling() && !matches!(path.as_str(), "/provider" | "/satellite" | "/lease") {
+        if self.settling()
+            && !matches!(
+                path.as_str(),
+                "/provider" | "/satellite" | "/lease" | "/lease-report"
+            )
+        {
             return Response::error("Provider is busy", 429);
         }
         if request.method() == Method::Post && matches!(path.as_str(), "/provider" | "/satellite") {
@@ -776,7 +782,7 @@ impl ProviderConnections {
             let forward = (path == "/provider").then_some(bytes.as_slice());
             return self.manage(command, forward).await;
         }
-        if request.method() == Method::Post && path == "/lease" {
+        if request.method() == Method::Post && matches!(path.as_str(), "/lease" | "/lease-report") {
             let bytes = bounded(request.stream()?, 1024).await?;
             let lease =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider lease"))?;
@@ -1624,13 +1630,27 @@ impl ProviderConnections {
             limited: Some(limited),
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
-        // A thrown call may have lost the request or just its answer. Retry a report
-        // once with the same identity. A real 429 already acknowledges the report.
-        let send = || provider_object(&self.env, server, "lease", &body, 0);
-        let mut reply = match send().await {
-            Ok(reply) => reply,
-            Err(_) if request.report.is_some() => send().await.map_err(|_| 500u16)?,
-            Err(_) => return Err(429),
+        // Send retryable reports to `/lease-report`, which older original objects reject
+        // with 404 before applying anything. Retry once on transport or 5xx failure with the
+        // same identity. On 404, fall back once to `/lease` without retrying so an older
+        // handler never applies the same report twice. A real 4xx already acknowledges it.
+        let send = |route| provider_object(&self.env, server, route, &body, 0);
+        let mut reply = if request.report.is_some() {
+            match send("lease-report").await {
+                Ok(reply) if reply.status_code() == 404 => {
+                    send("lease").await.map_err(|_| 429u16)?
+                }
+                Ok(reply) if reply.status_code() < 500 => reply,
+                Ok(_) | Err(_) => match send("lease-report").await {
+                    Ok(reply) if reply.status_code() == 404 => {
+                        send("lease").await.map_err(|_| 429u16)?
+                    }
+                    Ok(reply) if reply.status_code() < 500 => reply,
+                    Ok(_) | Err(_) => return Err(500),
+                },
+            }
+        } else {
+            send("lease").await.map_err(|_| 429u16)?
         };
         if reply.status_code() != 200 {
             if reply.headers().has(CONNECTION_LIMIT).unwrap_or(false) {
@@ -1680,25 +1700,49 @@ impl ProviderConnections {
             &request.job,
             &mut request.snapshot,
         );
-        // Without its settings the job may have stopped or changed accounts, so nothing is granted.
-        // The failure then needs its own `cooldown` or settings that are still cached to start one.
-        let ((snapshot, current, active), refusal) = match settings.await {
-            Ok(settings) => (settings, job_stopped()),
-            // The lane saw no penalty. A cached policy could re-enable one.
-            Err(err) if request.report.is_some() && request.cooldown.is_none() => return Err(err),
-            Err(err) => (
-                config::ArticleSettings::remembered(request.snapshot.as_deref()),
-                Err(err),
-            ),
-        };
         let storage = self.state.storage();
-        let reported = &self.reported[usize::from(request.shard - 1)];
-        if request.report.is_some() && reported.get() == request.report {
+        let reported_slot = &self.reported[usize::from(request.shard - 1)];
+        let reported_key = request
+            .report
+            .map(|_| format!("reported:{}", request.shard));
+        let duplicate = match (request.report, reported_key.as_deref()) {
+            (Some(id), Some(key)) => {
+                reported_slot.get() == Some(id) || storage.get::<u64>(key).await? == Some(id)
+            }
+            _ => false,
+        };
+        if duplicate {
             request.failure = None;
             request.refused = None;
             request.cooldown = None;
             request.limited = Some(0);
         }
+        // Without its settings the job may have stopped or changed accounts, so nothing is granted.
+        // The failure then needs its own `cooldown` or settings that are still cached to start one.
+        let ((snapshot, current, active), refusal) = match settings.await {
+            Ok(settings) => (settings, job_stopped()),
+            // Never consult remembered outage policy for a versioned report when settings fail.
+            Err(err) if request.report.is_some() => {
+                if !duplicate {
+                    if let Some((key, length)) = &request.cooldown {
+                        if *length != 0 {
+                            storage
+                                .put(key, worker::Date::now().as_millis() + length)
+                                .await?;
+                        }
+                    }
+                    if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
+                        storage.put(key, id).await?;
+                        reported_slot.set(Some(id));
+                    }
+                }
+                return Err(err);
+            }
+            Err(err) => (
+                config::ArticleSettings::remembered(request.snapshot.as_deref()),
+                Err(err),
+            ),
+        };
         let Some(snapshot) = snapshot.filter(|_| active || request.cooldown.is_none()) else {
             if let Some((key, length)) = &request.cooldown {
                 // The remembered live settings may be old, so they count only after a read.
@@ -1713,7 +1757,12 @@ impl ProviderConnections {
                         .await?;
                 }
             }
-            reported.set(request.report);
+            if !duplicate {
+                if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
+                    storage.put(key, id).await?;
+                    reported_slot.set(Some(id));
+                }
+            }
             return refusal;
         };
         let server =
@@ -1738,7 +1787,12 @@ impl ProviderConnections {
         if !lowered {
             keys.record(&storage, &live.policy, failure, scope).await?;
         }
-        reported.set(request.report);
+        if !duplicate {
+            if let (Some(id), Some(key)) = (request.report, reported_key.as_deref()) {
+                storage.put(key, id).await?;
+                reported_slot.set(Some(id));
+            }
+        }
         if !active {
             return refusal;
         }

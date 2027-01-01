@@ -49,6 +49,8 @@ const faults = [
   { kind: "auth", drop: "always" },
   { kind: "limit", drop: "before" },
   { kind: "limit", drop: "after" },
+  { kind: "limit", drop: "after", cold: true },
+  { kind: "limit", drop: "after", legacy: true },
   { kind: "limit", drop: "always" },
   { kind: "outage", failing: "job", seconds: 0, warm: true },
 ];
@@ -112,7 +114,7 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
       name: fault.drop ?? "backoff disabled after warmup", job: "running", policy: usual, ...fault,
     })));
     for (const [index, test] of checks.entries()) {
-      const { kind, name, job, policy, seconds, alone, elsewhere, failing, status, cold, drop, warm } = test;
+      const { kind, name, job, policy, seconds, alone, elsewhere, failing, status, cold, drop, warm, legacy } = test;
       const limit = drop && kind === "limit";
       const host = `case-${index}.example.net`;
       const id = `job-${index}`;
@@ -137,11 +139,23 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
       const lane = (pair = false) => send(`${host}#1`, "lane", {
         ...batch(id, before), ...(pair && { ids: ["<one>", "<two>"] }), shard: 1, shards: 2,
       });
-      const lease = (shard) => send(host, "lease", {
-        job: id, server: 0, snapshot: digest(before), shard, shards: 2, holding: 0, cap: 4, limited: 0,
-      });
+      const leaseResponse = async (shard, holding = 0) => {
+        const response = await providers.get(providers.idFromName(host)).fetch("https://provider.internal/lease", {
+          method: "POST",
+          body: JSON.stringify({
+            job: id, server: 0, snapshot: digest(before), shard, shards: 2, holding, cap: 4, limited: 0,
+          }),
+        });
+        const text = await response.text();
+        return { status: response.status, granted: response.status === 200 ? JSON.parse(text) : undefined };
+      };
+      const lease = async (shard, holding = 0) => (await leaseResponse(shard, holding)).status;
       // Two other connections survive the limit. Applying it twice would leave none.
-      if (limit) check("other lease", await lease(2), 200);
+      if (limit) {
+        const other = await leaseResponse(2);
+        check("other lease", other.status, 200);
+        check("other granted", other.granted, 2);
+      }
       if (warm) {
         // Reuse the lease but ask for two sockets. The new login fails under
         // the updated policy while the original still remembers the old one.
@@ -162,17 +176,37 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
       let reports = 0;
       onReport = () => {
         reports += 1;
-        return { cold, failing, drop: drop === "always" ? "before" : reports === 1 && drop };
+        return {
+          cold,
+          failing,
+          legacy,
+          attempt: legacy ? reports - 1 : reports,
+          drop: drop === "always" ? "before" : (legacy ? reports === 2 : reports === 1) && drop,
+        };
       };
       const prior = lost;
       const answer = await lane(limit || warm);
       onLogin = undefined;
       check("reports", reports, drop ? 2 : 1);
       if (drop) {
-        check("lost reports", lost - prior, drop === "always" ? 1 : 0);
+        check("lost reports", lost - prior, drop === "always" || legacy ? 1 : 0);
         if (limit) {
-          check("batch", answer, drop === "always" ? 200 : 429);
-          check("next lease", await lease(1), drop === "always" ? 200 : 421);
+          if (legacy) {
+            // A legacy receiver that answers 404 on /lease-report falls back once to /lease and
+            // does not retry a lost reply, so the limit is applied once and shard 2 keeps 2.
+            check("batch", answer, 429);
+            const next = await leaseResponse(2, 2);
+            check("surviving lease", next.status, 200);
+            check("surviving granted", next.granted, 2);
+          } else {
+            check("batch", answer, drop === "always" ? 200 : 429);
+            check("next lease", await lease(1), drop === "always" ? 200 : 421);
+            if (drop !== "always") {
+              const surviving = await leaseResponse(2, 2);
+              check("surviving lease", surviving.status, 200);
+              check("surviving granted", surviving.granted, 2);
+            }
+          }
         }
         if (limit || drop === "always") continue;
       }

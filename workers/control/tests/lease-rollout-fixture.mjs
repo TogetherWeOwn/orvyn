@@ -55,7 +55,7 @@ export class ProviderConnections extends DurableObject {
       this.provider = new Restarted(this.ctx, this.observed);
       return new Response(null, { status: 204 });
     }
-    if (pathname !== "/lease") return this.provider.fetch(request);
+    if (pathname !== "/lease" && pathname !== "/lease-report") return this.provider.fetch(request);
     const lease = await request.json();
     const { failure, refused, cooldown } = lease;
     const report = failure || refused || cooldown;
