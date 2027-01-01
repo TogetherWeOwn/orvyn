@@ -98,6 +98,7 @@ export async function assertSocketMarker(wrangler) {
     const fixture = (path, body) => within(
       worker.fetch(`https://fixture.internal/${path}`, { method: "POST", body }).then((reply) => reply.json()), `fixture ${path}`);
     const advance = (ms) => fixture("advance", String(ms));
+    const clock = async () => (await fixture("")).clock;
 
     const wrong = [];
     const check = (label, actual, expected) => {
@@ -109,12 +110,13 @@ export async function assertSocketMarker(wrangler) {
     };
 
     /// A provider of its own, read through its original object or through a lane object.
-    const provider = async (route, name) => {
+    const provider = async (route, name, connections = 4) => {
       const host = `${route}-${name}.example.net`;
-      const sealed = seal({ servers: [{
-        host, port: 563, connections: 4, login: { username: "user", password: "password" },
+      const server = {
+        host, port: 563, connections, login: { username: "user", password: "password" },
         transport: { mode: "direct_tls" }, policy: { reuse_connections: true },
-      }] });
+      };
+      const sealed = seal({ servers: [server] });
       const id = providers.idFromName(route === "lane" ? `${host}#1` : host);
       const call = (path, body) => within((async () => {
         const response = await providers.get(id).fetch(`https://provider.internal/${path}`, { method: "POST", body });
@@ -123,11 +125,13 @@ export async function assertSocketMarker(wrangler) {
       const run = () => db.prepare("UPDATE jobs SET state = 'active', running = 1, started = 1, cleanup = 0, snapshot = ? WHERE id = 'a'")
         .bind(sealed).run();
       let sent = 0;
+      const saveSettings = (settings) => db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1")
+        .bind(seal(settings(server))).run();
       // An object keeps the sockets only of a provider that is still saved.
       await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(sealed).run();
       await run();
-      const request = () => call(route, JSON.stringify({
-        job: "a", server: 0, ids: [`<${route}-${name}-${sent += 1}>`], lanes: 1,
+      const request = (count = 1) => call(route, JSON.stringify({
+        job: "a", server: 0, ids: Array.from({ length: count }, () => `<${route}-${name}-${sent += 1}>`), lanes: 1,
         snapshot: createHash("sha256").update(sealed).digest("hex").slice(0, 32),
         ...(route === "lane" && { shard: 1, shards: 2 }),
       }));
@@ -135,10 +139,16 @@ export async function assertSocketMarker(wrangler) {
         object: id.toString(),
         run,
         request,
-        send: async () => (await request()).status,
+        send: async (count) => (await request(count)).status,
+        saveSettings,
+        save: (policy, enabled = true) => saveSettings(() => ({
+          servers: [{ ...server, enabled, policy: { ...server.policy, ...policy } }],
+        })),
         checks: () => checks.get(id.toString()) ?? 0,
         faults: async () => (await fixture("")).faults[id.toString()] ?? [],
         marked: async () => JSON.parse((await call("fixture-marked")).body),
+        due: async () => JSON.parse((await call("fixture-due")).body),
+        expire: async () => JSON.parse((await call("fixture-expire")).body),
         alarm: async () => JSON.parse((await call("fixture-alarm")).body),
         restart: () => assert.rejects(call("fixture-restart"), /fixture restart/),
         connects: async () => (await fixture("")).connects[host] ?? 0,
@@ -203,6 +213,279 @@ export async function assertSocketMarker(wrangler) {
       statuses.push(await target.send());
       check(`${label}, batches after the restart`, statuses, [429, 429, 200]);
     };
+
+    // Deliver the 6 s alarm just before the renewed socket expires. Keep sending
+    // batches every 4 s, delivering subsequent alarms on time, even between batches.
+    {
+      const target = await provider("original", "staggered", 1);
+      await target.save({ reuse_connections: false });
+      const start = Math.ceil(await clock() / 6_000) * 6_000;
+      const until = async (at) => advance(start + at - await clock());
+      const alarms = [];
+      const fire = async () => {
+        assert.equal(await target.alarm(), true);
+        alarms.push(await clock() - start);
+      };
+      for (const at of [0, 4_000, 7_000]) {
+        await until(at);
+        assert.equal(await target.send(), 200);
+      }
+      assert.equal(await target.due(), start + 6_000);
+      await until(11_999);
+      await fire();
+      for (let at = 12_000; at <= 72_000; at += 4_000) {
+        const due = await target.due();
+        if (due !== null && due <= start + at) await fire();
+        await until(at);
+        assert.equal(await target.send(), 200);
+      }
+      // Deliver late again, this time with no replacement client until after
+      // the close. A new batch would otherwise arm the next tick just 5 s later.
+      await until(85_000);
+      await fire();
+      assert.equal(await target.due(), null);
+      assert.equal(await target.send(), 200);
+      await fire();
+      check("after the last close", [await target.marked(), await target.due()], [false, null]);
+      for (let i = 10; i < alarms.length; i++) {
+        assert.ok(alarms[i] - alarms[i - 10] >= 60_000, `rolling minute: ${alarms}`);
+      }
+      assert.deepEqual(alarms.slice(0, 2), [11_999, 17_999]);
+      assert.ok(alarms.every((at, i) => !i || at - alarms[i - 1] >= 6_000), `alarm spacing: ${alarms}`);
+    }
+
+    // Run expiry early, just before each cutoff, and late after the replacement.
+    // Neither changes the last millisecond in which a socket can be reused.
+    for (const hold of [5_000, 30_000]) {
+      const target = await provider("original", `cutoff-${hold}`, 1);
+      await target.save({ reuse_connections: hold === 30_000 });
+      for (let i = 0; i < 2; i++) {
+        assert.equal(await target.send(), 200);
+        await advance(hold - 1);
+        assert.equal(await target.expire(), true);
+        assert.equal(await target.due(), await clock() + 6_000);
+        assert.equal(await target.send(), 200);
+        assert.equal(await target.connects(), 2 * i + 1);
+        await advance(hold);
+        assert.equal(await target.send(), 200);
+        assert.equal(await target.connects(), 2 * i + 2);
+        await advance(hold + 6_000);
+        assert.equal(await target.expire(), true);
+        assert.equal(await target.marked(), false);
+        assert.equal(await target.alarm(), false);
+      }
+    }
+
+    // Save another provider at the final read on both attempts. A spurious
+    // 409 on each would use up the default article retry budget.
+    {
+      const target = await provider("original", "unrelated");
+      const statuses = [];
+      let bodies = 0;
+      on.body = () => { bodies++; };
+      for (const connections of [1, 2]) {
+        const [last] = hold(target, 1, 1);
+        const answer = target.send();
+        await reach(last.reached.promise, answer, "unrelated save");
+        await target.saveSettings(server => ({
+          servers: [{ ...server, host: "other.example.net", connections }, server],
+        }));
+        last.go.resolve();
+        statuses.push(await answer);
+      }
+      delete on.check;
+      delete on.body;
+      check("unrelated saves, statuses, dials and bodies", [statuses, await target.connects(), bodies],
+        [[200, 200], 1, 2]);
+    }
+
+    // The final read must still guard a kept socket, even when time alone
+    // makes the provider ineligible while the database is answering.
+    for (const [action, expected] of Object.entries({
+      cap: 409, proxy: 409, policy: 409, expired: 409, fail: 500, metadata: 200, retries: 200,
+    })) {
+      const target = await provider("original", `last-${action}`);
+      if (action === "expired") await target.save({ expires_at: Math.floor(await clock() / 1000) + 1 });
+      assert.equal(await target.send(), 200);
+      const [last] = hold(target, 1, 1);
+      let bodies = 0;
+      on.body = () => { bodies++; };
+      const answer = target.send();
+      await reach(last.reached.promise, answer, action);
+      if (action === "cap") {
+        // A second endpoint can lower this provider's connection cap.
+        await target.saveSettings(server => ({ servers: [server, { ...server, port: 443, connections: 1 }] }));
+      }
+      if (action === "proxy") await target.saveSettings(server => ({
+        servers: [server], outbound_proxy: { host: "proxy.example.net", port: 1080 },
+      }));
+      if (action === "policy") await target.save({ reuse_connections: false });
+      if (action === "retries") await target.save({ article_attempts: 3 });
+      if (action === "expired") await advance(1000);
+      if (action === "metadata") await target.saveSettings(server => ({
+        servers: [{ ...server, notes: "edited" }], download: { direct_decode: false },
+      }));
+      last.go.resolve(action === "fail" ? "fail" : undefined);
+      check(`${action} before reuse, status, dials and bodies`, [await answer, await target.connects(), bodies],
+        [expected, 1, expected === 200 ? 1 : 0]);
+      delete on.check;
+      delete on.body;
+    }
+
+    // The last settings read happens after the waiter picks up the reader's
+    // policy. Changing that policy again must also stop a reused connection.
+    for (const disable of [false, true]) {
+      const label = disable ? "disabled before reuse" : "stable before reuse";
+      const target = await provider("original", `reuse-wait-${disable}`, 1);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const reader = await read(target);
+        await target.save({ timeout_seconds: 10 });
+        const waiting = gate();
+        on.waiting = waiting.resolve;
+        await fixture("watch-poll");
+        const [last] = hold(target, 1, 2);
+        const late = target.send();
+        await reach(waiting.promise, late, label);
+        delete on.waiting;
+        await target.save({ timeout_seconds: 30 });
+        reader.go();
+        check(`${label}, reader`, await reader.answer, 200);
+        await reach(last.reached.promise, late, label);
+        let bodies = 0;
+        on.body = () => { bodies++; };
+        if (disable) await target.save({ timeout_seconds: 30 }, false);
+        last.go.resolve();
+        check(`${label}, status and reads`, [await late, bodies], disable ? [409, 0] : [200, 1]);
+        delete on.body;
+        delete on.check;
+        if (disable) await target.save({ timeout_seconds: 30 });
+        check(`${label}, next batch`, await target.send(), 200);
+        if (!disable) check(`${label}, total dials`, await target.connects(), 1);
+      }
+    }
+
+    // The first wait refreshes the live policy. The socket left by the reader
+    // has a different timeout, so the next batch must also wait for its close.
+    for (const revert of [false, true]) {
+      const label = revert ? "changed again during close" : "stable after refresh";
+      const target = await provider("original", `closing-refresh-${revert}`, 1);
+      const reader = await read(target);
+      await target.save({ timeout_seconds: 10 });
+      const waiting = gate();
+      on.waiting = waiting.resolve;
+      await fixture("watch-poll");
+      const late = target.send();
+      await reach(waiting.promise, late, label);
+      delete on.waiting;
+      await target.save({ timeout_seconds: 20 });
+      const closing = gate();
+      on.closing = async () => {
+        delete on.closing;
+        closing.resolve();
+        if (revert) await target.save({ timeout_seconds: 10 });
+      };
+      reader.go();
+      check(`${label}, reader`, await reader.answer, 200);
+      await reach(closing.promise, late, label);
+      check(`${label}, status and total dials`, [await late, await target.connects()],
+        revert ? [409, 1] : [200, 2]);
+    }
+
+    // Deliver the last idle alarm while a replacement owns the released slot
+    // but is still checking the job. No socket has opened to arm another alarm.
+    for (const action of ["cancel", "fail", "read", "compete"]) {
+      const label = `alarm during replacement, ${action}`;
+      const cap = action === "compete" ? 2 : 1;
+      const target = await provider("original", `closing-alarm-${action}`, cap);
+      assert.equal(await target.send(cap), 200);
+      await advance(30_000);
+      const closing = gate();
+      const release = gate();
+      let closed = 0;
+      on.closing = () => {
+        if (++closed === cap) closing.resolve();
+        return release.promise;
+      };
+      const answer = target.request();
+      await reach(closing.promise, answer, label);
+      const [last] = hold(target);
+      release.resolve();
+      assert.equal(await reach(last.reached.promise, answer, label), true);
+      delete on.closing;
+      assert.equal(await target.alarm(), true);
+      assert.deepEqual([await target.marked(), await target.due(), await target.connects()], [true, null, cap]);
+
+      let competitor;
+      if (action === "compete") {
+        const [other] = hold(target, 1, 1);
+        const second = target.send();
+        await reach(other.reached.promise, second, label);
+        competitor = { other, second };
+      }
+      if (action === "cancel" || competitor) await stop();
+      last.go.resolve(action === "fail" ? "fail" : undefined);
+      const response = await answer;
+      if (action === "read") {
+        assert.deepEqual([response.status, await target.connects(), await target.marked()], [200, 2, true]);
+        await delayed(label, target);
+        continue;
+      }
+      if (action === "fail") {
+        assert.deepEqual(response, { status: 500, body: "Internal service unavailable" });
+        assert.deepEqual(await target.faults(), [true]);
+      } else {
+        assert.equal(response.status, 409);
+      }
+      if (competitor) {
+        assert.equal(await target.marked(), true);
+        competitor.other.go.resolve();
+        assert.equal(await competitor.second, 409);
+      }
+      check(label, [await target.marked(), await target.connects()], [false, cap]);
+      await target.run();
+      await target.restart();
+      check(`${label}, immediate restart`, await target.send(), 200);
+    }
+
+    // Both lanes find expired sockets. Keep each close pending independently.
+    for (const [action, expected] of Object.entries({
+      cancel: [409, 0, 0],
+      change: [409, 0, 0],
+      unrelated: [200, 2, 2],
+      busy: [429, 0, 0],
+      one: [200, 1, 1],
+    })) {
+      const target = await provider("original", `closing-${action}`, 2);
+      check(`${action}, prime`, [await target.send(2), await target.connects()], [200, 2]);
+      await advance(30_000);
+      const closing = [gate(), gate()];
+      let count = 0;
+      const both = gate();
+      on.closing = () => {
+        const close = closing[count++];
+        if (count === 2) both.resolve();
+        return close.promise;
+      };
+      const reading = gate();
+      let bodies = 0;
+      on.body = () => { bodies++; reading.resolve(); };
+      const late = target.send(2);
+      await reach(both.promise, late, action);
+      if (action === "cancel") await stop();
+      if (action === "change") await target.save({ timeout_seconds: 10 });
+      if (action === "unrelated") {
+        await target.saveSettings(server => ({ servers: [server, { ...server, host: "other.example.net" }] }));
+        closing[1].resolve();
+      }
+      if (action !== "busy") closing[0].resolve();
+      if (action === "one") await reach(reading.promise, late, action);
+      if (action === "busy" || action === "one") await advance(10_000);
+      const status = await late;
+      closing.forEach(({ resolve }) => resolve());
+      delete on.closing;
+      delete on.body;
+      check(`${action}, status, new dials and bodies`, [status, await target.connects() - 2, bodies], expected);
+    }
 
     for (const route of ["original", "lane"]) {
       // The refusals below hold a batch at its last check in these four states.
@@ -289,6 +572,7 @@ export async function assertSocketMarker(wrangler) {
       check(`${route}, batch that ends after the refusal`, await reading.answer, 200);
       check(`${route}, marker while its socket is kept`, await target.marked(), true);
       check(`${route}, alarm and marker after it`, [await target.alarm(), await target.marked()], [true, false]);
+      check(`${route}, no alarm after the last close`, await target.alarm(), false);
 
       // Only a kept socket is left.
       target = await provider(route, "idle");

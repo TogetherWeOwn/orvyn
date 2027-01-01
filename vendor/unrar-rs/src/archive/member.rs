@@ -10912,6 +10912,7 @@ mod tests {
             limits: Limits::default(),
             password: None,
             kdf_cache: Arc::new(crate::crypto::KdfCache::default()),
+            saw_end_of_archive: false,
             prefix_cursor: None,
             held_segments: None,
             catalog: super::chains::CatalogIndex::default(),

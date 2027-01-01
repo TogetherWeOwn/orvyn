@@ -96,9 +96,10 @@ jobs:
           OPS_ALERT_WEBHOOK: ${{ secrets.OPS_ALERT_WEBHOOK }}
         run: bash .github/scripts/alert.sh "Production deploy failed"
 
-      # A run that stopped before the deploy changed nothing: the status of a live commit stays.
+      # Each step gets a fresh GITHUB_OUTPUT file, including on reruns. Only this
+      # run's deploy step can set started, so a preflight stop leaves prior statuses alone.
       - name: Publish production deploy commit status
-        if: always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'
+        if: always() && steps.deploy.outputs.started == 'true'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
         env:
           JOB_STATUS: ${{ job.status }}

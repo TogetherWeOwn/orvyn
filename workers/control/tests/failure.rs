@@ -97,3 +97,24 @@ fn file_names_cannot_fake_a_storage_limit() {
         assert!(!storage_limit(&safe_failure(raw)), "{raw}");
     }
 }
+
+#[test]
+fn exhausted_recovery_completes_the_check_with_a_failure() {
+    for retain in [false, true] {
+        let message = failure::plan_failure(
+            nzb_par2::Error::InsufficientRecovery {
+                missing: 3,
+                available: 1,
+            },
+            retain,
+        )
+        .expect("exhausted recovery must not retry the workflow step");
+        assert_eq!(
+            safe_failure(&message),
+            "PAR2 repair needs more recovery data"
+        );
+        assert!(
+            failure::plan_failure(nzb_par2::Error::Worker("temporary".into()), retain).is_err()
+        );
+    }
+}

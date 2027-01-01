@@ -335,6 +335,8 @@ pub struct RarArchive {
     pub(super) members: Vec<MemberEntry>,
     /// RAR5 service entries, such as comments and recovery records.
     pub(super) services: Vec<ServiceEntry>,
+    /// Physical end record observed when opening the initial volume.
+    saw_end_of_archive: bool,
     /// Whether more volumes follow.
     pub(super) more_volumes: bool,
     /// Volume readers, indexed by volume number.
@@ -911,6 +913,13 @@ impl RarArchive {
         self.has_authenticity_verification
     }
 
+    /// Whether opening the initial volume reached a physical end record.
+    /// This includes an end that announces more volumes. A Quick Open
+    /// answer or a restored catalog alone cannot establish this.
+    pub fn saw_end_of_archive(&self) -> bool {
+        self.saw_end_of_archive
+    }
+
     /// Returns whether more volumes follow.
     pub fn more_volumes(&self) -> bool {
         self.more_volumes
@@ -1174,6 +1183,7 @@ mod tests {
             limits: Limits::default(),
             password: None,
             kdf_cache: Arc::new(crate::crypto::KdfCache::new()),
+            saw_end_of_archive: false,
             prefix_cursor: None,
             held_segments: None,
             catalog: chains::CatalogIndex::default(),
