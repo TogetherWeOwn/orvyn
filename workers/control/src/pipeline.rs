@@ -1810,6 +1810,7 @@ impl Pipeline {
             // The scopes of the PAR2 posts that no set accounts for. Those whose bytes are not proven
             // are left out.
             let mut unaccounted = BTreeMap::new();
+            let mut proven_parity = BTreeSet::new();
             let mut packets = BTreeMap::new();
             let mut judged = BTreeSet::new();
             let mut retained = Vec::new();
@@ -2285,6 +2286,7 @@ impl Pipeline {
                             accounted.insert(staged.key().to_owned());
                         } else {
                             unaccounted.insert(artifact.scope.clone(), true);
+                            proven_parity.insert(artifact.scope.clone());
                         }
                     }
                 }
@@ -2381,9 +2383,13 @@ impl Pipeline {
                     return true;
                 };
                 let posts = origins.values();
+                let unique = posts
+                    .filter(|post| post.name.eq_ignore_ascii_case(&file.name))
+                    .count()
+                    == 1;
                 let left_out = left_out
                     && !covered.contains(&file.name)
-                    && posts.filter(|post| post.name.eq_ignore_ascii_case(&file.name)).count() == 1;
+                    && (unique || proven_parity.contains(&file.scope));
                 if left_out || file.complete {
                     notes.push(format!("{} could not be checked.", file.name));
                 }

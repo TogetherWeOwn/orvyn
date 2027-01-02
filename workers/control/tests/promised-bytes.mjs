@@ -494,6 +494,10 @@ export async function promisedBytesSmoke(context) {
     const named = [0, 1, 2].map((n) => ({ ...all[n], name: set[n][0] }));
     done("control, everything arrived", [...all, index, spare, vol(b)], []);
     done("control, PAR2 has its own names, a volume lost one article", [...all, { ...index, name: "own.par2" }, { ...spare, name: "own.vol0+1.par2" }, vol("own.vol1+1.par2", { lost: 1 })], ["own.vol1+1.par2"]);
+    // Two posts share one .par2 name: only an incomplete copy whose arrived bytes match the set may be omitted.
+    done("two posts with one .par2 name, second lost article 1", [...all, { ...index, name: "dup.par2" }, { ...spare, name: "dup.vol0+1.par2" }, vol("dup.vol0+1.par2", { lost: 1 })], ["dup.vol0+1.par2"]);
+    refuse("two posts with one .par2 name, second has foreign bytes", [...all, { ...index, name: "dup.par2" }, { ...spare, name: "dup.vol0+1.par2" }, vol("dup.vol0+1.par2", { body: changed(vbody, 200), lost: 1 })]);
+    refuse("two posts with one .par2 name, second lost all articles", [...all, { ...index, name: "dup.par2" }, { ...spare, name: "dup.vol0+1.par2" }, vol("dup.vol0+1.par2", { lost: [0, 1, 2] })]);
     for (const lost of [1, 2, [1, 2]]) {
       done(`one of two volumes lost article ${lost}`, [...all, index, spare, vol(b, { lost })], [b]);
       done(`only PAR2, one of two volumes lost article ${lost}`, [...named, index, spare, vol(b, { lost })], [b]);
