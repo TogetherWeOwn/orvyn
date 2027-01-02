@@ -218,42 +218,143 @@ impl RepairPlan<'_> {
                 fill_volume(set, store, (number, volume), &order, &mut matches, cancel).await?,
             );
         }
-        self.compare_slices(executor, store, damaged, &layouts, &mut matches, cancel)
-            .await?;
         let mut proven = vec![false; damaged.len()];
-        for ((number, volume), layout) in damaged.iter().enumerate().zip(&layouts) {
+        let first_starts: Vec<Vec<u32>> = damaged
+            .iter()
+            .zip(&layouts)
+            .map(|(volume, layout)| {
+                let Some(layout) = layout else {
+                    return Vec::new();
+                };
+                if layout.starts.len() == 1 {
+                    layout.starts.clone()
+                } else if let Some(hint) = volume.exponent.filter(|h| layout.starts.contains(h)) {
+                    vec![hint]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        self.try_starts(
+            executor,
+            store,
+            damaged,
+            &layouts,
+            &first_starts,
+            &mut matches,
+            &mut proven,
+            cancel,
+        )
+        .await?;
+        let rest_starts: Vec<Vec<u32>> = layouts
+            .iter()
+            .enumerate()
+            .map(|(number, layout)| {
+                let Some(layout) = layout.as_ref().filter(|_| !proven[number]) else {
+                    return Vec::new();
+                };
+                layout
+                    .starts
+                    .iter()
+                    .copied()
+                    .filter(|start| !first_starts[number].contains(start))
+                    .collect()
+            })
+            .collect();
+        self.try_starts(
+            executor,
+            store,
+            damaged,
+            &layouts,
+            &rest_starts,
+            &mut matches,
+            &mut proven,
+            cancel,
+        )
+        .await?;
+        Ok(proven)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal pass helper sharing accounts_for state"
+    )]
+    async fn try_starts(
+        &self,
+        executor: &impl StripeExecutor,
+        store: &impl RangeStore,
+        damaged: &[Damaged],
+        layouts: &[Option<Layout>],
+        candidate_starts: &[Vec<u32>],
+        matches: &mut Matches,
+        proven: &mut [bool],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if candidate_starts.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        self.compare_slices(
+            executor,
+            store,
+            damaged,
+            layouts,
+            candidate_starts,
+            matches,
+            cancel,
+        )
+        .await?;
+        let set = self.set();
+        for ((number, volume), (layout, starts)) in damaged
+            .iter()
+            .enumerate()
+            .zip(layouts.iter().zip(candidate_starts))
+        {
+            if proven[number] || starts.is_empty() {
+                continue;
+            }
             let Some(layout) = layout else { continue };
-            for &start in &layout.starts {
+            for &start in starts {
                 let ranges = (&layout.ranges[..], start);
-                if proves(set, store, (number, volume), ranges, &matches, cancel).await? {
+                if proves(set, store, (number, volume), ranges, matches, cancel).await? {
                     proven[number] = true;
                     break;
                 }
             }
         }
-        Ok(proven)
+        Ok(())
     }
 
     /// Computes the slices in these fillings and compares them with what arrived.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal slice helper sharing accounts_for state"
+    )]
     async fn compare_slices(
         &self,
         executor: &impl StripeExecutor,
         store: &impl RangeStore,
         damaged: &[Damaged],
         layouts: &[Option<Layout>],
+        candidate_starts: &[Vec<u32>],
         matches: &mut Matches,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let set = self.set();
         let block_size = set.block_size();
         let mut places = BTreeSet::new();
-        for (number, layout) in layouts.iter().enumerate() {
-            let Some(layout) = layout else { continue };
+        for (number, (layout, starts)) in layouts.iter().zip(candidate_starts).enumerate() {
+            let Some(layout) = layout.as_ref().filter(|_| !starts.is_empty()) else {
+                continue;
+            };
             for filling in layout.ranges.iter().flatten() {
                 for &(start, packet) in &filling.packets {
                     if let Packet::Slice(slice) = packet {
-                        let exponents = layout.starts.iter().map(|first| first.wrapping_add(slice));
-                        places.extend(exponents.map(|exponent| (exponent, number, start)));
+                        for &first in starts {
+                            let exponent = first.wrapping_add(slice);
+                            if !matches.contains_key(&(number, start, Packet::Slice(exponent))) {
+                                places.insert((exponent, number, start));
+                            }
+                        }
                     }
                 }
             }
