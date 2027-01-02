@@ -2280,7 +2280,7 @@ async function assertRawDecode(bucket, settings) {
     const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
       && references.some((ref) => line.includes(`ref: '${ref}'`)));
     assert.equal(rawOutcomes.length, references.length, fault);
-    for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
+    for (const outcome of rawOutcomes) assert.match(outcome, /missing:\s*0,\s+provider_errors:\s*0,\s+rejected_yenc:\s*1(?=\s*[,}])/);
   }
   const savedMinimum = settings.download.minimum_completion_percent;
   settings.download.minimum_completion_percent = 0;
@@ -2446,8 +2446,8 @@ async function assertYencNames(bucket) {
   }
 
   for (const [slug, opts, expectedOutcome] of [
-    ["missing-second", { lost: 1 }, /missing: 1, provider_errors: 0, rejected_yenc: 0\b/],
-    ["corrupt-second", { corrupt: 1 }, /missing: 0, provider_errors: 0, rejected_yenc: 1\b/],
+    ["missing-second", { lost: 1 }, /missing:\s*1,\s+provider_errors:\s*0,\s+rejected_yenc:\s*0(?=\s*[,}])/],
+    ["corrupt-second", { corrupt: 1 }, /missing:\s*0,\s+provider_errors:\s*0,\s+rejected_yenc:\s*1,\s+rejected_checksum:\s*1(?=\s*[,}])/],
   ]) {
     await check(`raw ${slug} still fails`, async () => {
       const { ids, file } = postRaw(slug, ["Show: The Film.bin", "Show: The Film.bin"], '"film.bin" yEnc', opts);

@@ -341,7 +341,7 @@ impl RawEnvelope {
         observability::ArticleBatchOutcome {
             missing: (self.counters.articles_missing as usize).min(count),
             provider_errors: self.batch.errors.len().min(count),
-            rejected_yenc: 0,
+            ..observability::ArticleBatchOutcome::default()
         }
     }
 }
@@ -490,13 +490,16 @@ async fn decode_batch(
                 }
                 BodyStream::Chunks(_) => decode(&payload.part(len).await?),
             };
-            if let Some(article) = article {
-                envelope.articles[position] = Some(article.meta);
-                output.push(article.body);
-                counters.articles_ok += 1;
-            } else {
-                counters.errors += 1;
-                outcome.rejected_yenc += 1;
+            match article {
+                Ok(article) => {
+                    envelope.articles[position] = Some(article.meta);
+                    output.push(article.body);
+                    counters.articles_ok += 1;
+                }
+                Err(reason) => {
+                    counters.errors += 1;
+                    outcome.record_rejection(reason);
+                }
             }
         }
     }
@@ -1287,14 +1290,15 @@ impl ProviderConnections {
             .filter_map(|(index, len)| len.map(|_| index));
         let decoded = positions
             .zip(output)
-            .filter_map(|(index, body)| {
-                if let Some(article) = decode(&body) {
+            .filter_map(|(index, body)| match decode(&body) {
+                Ok(article) => {
                     envelope.articles[index] = Some(article.meta);
                     counters.articles_ok += 1;
                     Some(article.body)
-                } else {
+                }
+                Err(reason) => {
                     counters.errors += 1;
-                    outcome.rejected_yenc += 1;
+                    outcome.record_rejection(reason);
                     None
                 }
             })
@@ -2428,14 +2432,18 @@ impl BatchBody {
     }
 }
 
-fn decode(body: &[u8]) -> Option<Article> {
-    let begin = yenc::begin(body)?;
+fn decode(body: &[u8]) -> std::result::Result<Article, observability::ArticleRejection> {
+    let begin = yenc::begin(body).ok_or(observability::ArticleRejection::Framing)?;
     let raw_name = begin.filename();
-    let (decoded, info) = begin.decode_owned().ok()?;
+    let (decoded, info) = begin.decode_owned().map_err(|err| match err {
+        yenc::Error::Checksum { .. } => observability::ArticleRejection::Checksum,
+        yenc::Error::Size | yenc::Error::Output => observability::ArticleRejection::Size,
+        yenc::Error::Framing(_) => observability::ArticleRejection::Framing,
+    })?;
     if info.file_size > (PART_SIZE as u64) * 10_000 {
-        return None;
+        return Err(observability::ArticleRejection::Size);
     }
-    Some(Article {
+    Ok(Article {
         meta: ArticleMeta {
             name: ArticleName::from_yenc(raw_name),
             offset: info.offset,
@@ -2565,7 +2573,7 @@ impl LaneProvider {
             .enumerate()
             .map(|(index, len)| {
                 if len.is_some() {
-                    let article = output.next().and_then(|body| decode(&body));
+                    let article = output.next().and_then(|body| decode(&body).ok());
                     if let Some(article) = article {
                         counters.articles_ok += 1;
                         return Reply::Received(Fetched::Body(article));
