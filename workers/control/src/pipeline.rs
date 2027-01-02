@@ -134,12 +134,19 @@ struct FetchedPart {
     tail: Option<Vec<u8>>,
 }
 
-/// Runs `side` too while `main` runs.
-async fn meanwhile<M: Future>(main: M, mut side: Pin<&mut MaybeDone<impl Future>>) -> M::Output {
+/// Runs `side` too while `main` runs, stopping `main` early if `side` finishes with an error.
+async fn meanwhile<M: Future, T, E>(
+    main: M,
+    mut side: Pin<&mut MaybeDone<impl Future<Output = std::result::Result<T, E>>>>,
+) -> Option<M::Output> {
     let mut main = pin!(main);
     poll_fn(|cx| {
-        let _ = side.as_mut().poll(cx);
-        main.as_mut().poll(cx)
+        if side.as_mut().poll(cx).is_ready()
+            && matches!(side.as_mut().output_mut(), Some(Err(_)))
+        {
+            return std::task::Poll::Ready(None);
+        }
+        main.as_mut().poll(cx).map(Some)
     })
     .await
 }
@@ -1561,7 +1568,7 @@ impl Pipeline {
             }
             saved
         };
-        let mut previous = None;
+        let mut previous: Option<(FetchedPart, Pin<Box<MaybeDone<_>>>)> = None;
         loop {
             let (feed, arriving) = download::PartFeed::new(slow, download_only);
             let start = download.cursor.offset;
@@ -1573,16 +1580,22 @@ impl Pipeline {
                 arriving,
             )));
             // R2 confirms a part some time after its last byte. The next articles are read meanwhile.
+            let mut pending = previous.take();
             let fetched = meanwhile(
                 async {
                     let fetch = download.part(more_parts(part), tracked, feed);
                     let finish = async {
-                        match previous.take() {
-                            Some((fetched, uploading)) => {
-                                save(fetched, ended(uploading).await?, &mut receipt).await
-                            }
-                            None => Ok(()),
+                        if let Some((_, prev)) = pending.as_mut() {
+                            prev.as_mut().await;
                         }
+                        if let Some((fetched, mut prev)) = pending.take() {
+                            let uploaded = prev
+                                .as_mut()
+                                .take_output()
+                                .expect("its output is taken once")?;
+                            save(fetched, uploaded, &mut receipt).await?;
+                        }
+                        Ok::<_, worker::Error>(())
                     };
                     match select(pin!(fetch), pin!(finish)).await {
                         Either::Left((fetched, finish)) => {
@@ -1598,12 +1611,21 @@ impl Pipeline {
                 uploading.as_mut(),
             )
             .await;
+            if fetched.as_ref().is_none_or(Result::is_err) {
+                if let Some((_, mut prev)) = pending {
+                    prev.as_mut().await;
+                }
+            }
             let (eof, crc) = match fetched {
-                Ok(fetched) => fetched,
+                Some(Ok(fetched)) => fetched,
                 // An upload that is still open has to end first. It could replace the part that a retry sends.
-                Err(err) => match ended(uploading).await {
+                Some(Err(err)) => match ended(uploading).await {
                     Err(cause) if download::upload_stopped(&err) => return Err(cause),
                     _ => return Err(err),
+                },
+                None => match ended(uploading).await {
+                    Err(cause) => return Err(cause),
+                    Ok(_) => unreachable!("meanwhile stops early only when uploading fails"),
                 },
             };
             if slow {

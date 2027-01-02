@@ -1265,6 +1265,70 @@ fn a_streamed_part_reports_what_stopped_it() {
 }
 
 #[test]
+fn upload_rejection_stops_waiting_for_stalled_input() {
+    struct ImmediateReject;
+
+    impl MultipartStore for ImmediateReject {
+        const STREAMS_PARTS: bool = true;
+
+        async fn begin(&self, _key: &str) -> Result<String> {
+            Ok("u-1".to_owned())
+        }
+
+        async fn upload_part(
+            &self,
+            _key: &str,
+            _upload_id: &str,
+            _number: u16,
+            _bytes: &[u8],
+        ) -> Result<String> {
+            unreachable!()
+        }
+
+        async fn upload_stream(
+            &self,
+            _key: &str,
+            _upload_id: &str,
+            _number: u16,
+            _length: usize,
+            chunks: PartChunks,
+        ) -> Result<String> {
+            drop(chunks);
+            Err(failure("upload rejected immediately"))
+        }
+
+        async fn complete(&self, _key: &str, _upload_id: &str, _parts: &[Part]) -> Result<String> {
+            unreachable!()
+        }
+
+        async fn abort(&self, _key: &str, _upload_id: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn put_empty(&self, _key: &str) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    let store = ImmediateReject;
+    let cancel = CancellationToken::new();
+    let input = stream::pending::<Result<Vec<u8>>>();
+    let result = block_on(crate::multipart::transfer(
+        &store,
+        "out",
+        "u-1",
+        input,
+        20,
+        &cancel,
+        TransferWindow::SERIAL,
+    ));
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        failure("upload rejected immediately").to_string()
+    );
+}
+
+#[test]
 fn cancelling_a_streamed_part_ends_its_upload() {
     let store = MockStore::default();
     let cancel = CancellationToken::new();

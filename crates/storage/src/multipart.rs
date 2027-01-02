@@ -6,7 +6,7 @@ use std::{
 
 use futures_channel::mpsc;
 use futures_util::{
-    future::{join, select, Either},
+    future::{select, Either},
     stream::{FuturesUnordered, Stream},
     SinkExt, StreamExt,
 };
@@ -231,17 +231,26 @@ async fn stream_parts(
             }
             Ok(())
         };
-        // Both have to end, because a late part could replace the one that a retry sends.
-        let (filled, etag) = join(
-            fill,
-            store.upload_stream(key, upload_id, number, length, chunks),
+        // Stop producing as soon as the upload fails, but always wait for the upload to settle
+        // when the producer stops first so a late part cannot replace the one that a retry sends.
+        let etag = match select(
+            pin!(fill),
+            pin!(store.upload_stream(key, upload_id, number, length, chunks)),
         )
-        .await;
-        filled?;
-        parts.push(Part {
-            number,
-            etag: etag?,
-        });
+        .await
+        {
+            Either::Left((filled, upload)) => {
+                let etag = upload.await;
+                filled?;
+                etag?
+            }
+            Either::Right((etag, fill)) => {
+                let etag = etag?;
+                fill.await?;
+                etag
+            }
+        };
+        parts.push(Part { number, etag });
     }
     // The input reports a failed checksum after its last byte.
     loop {
