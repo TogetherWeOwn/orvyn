@@ -1,3 +1,5 @@
+pub mod article_batch;
+pub mod article_name;
 pub mod checksum_lists;
 pub mod lane_slots;
 pub mod loss;
