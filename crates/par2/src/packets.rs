@@ -488,27 +488,32 @@ impl Index {
             position = candidate + 1;
             let mut header = [0; HEADER];
             reader.fill(candidate, &mut header).await?;
+            let set_id = array_at(&header, 32);
+            let same_set = self.id.is_none_or(|id| id == set_id);
+            let packet_type: &[u8; 16] = &array_at(&header, 48);
             let length = u64_at(&header, 8);
             let Some(end) = candidate.checked_add(length).filter(|&end| end <= size) else {
+                if mode == ReadMode::Described && same_set && packet_type == FILE_DESC {
+                    return Err(Error::Invalid("damaged file description"));
+                }
                 continue;
             };
             if length < HEADER as u64 || !length.is_multiple_of(4) || length > hash_budget {
+                if mode == ReadMode::Described && same_set && packet_type == FILE_DESC {
+                    return Err(Error::Invalid("damaged file description"));
+                }
                 continue;
             }
-
-            let set_id = array_at(&header, 32);
-            if self.id.is_some_and(|id| id != set_id) {
+            if !same_set && mode != ReadMode::Described {
                 continue;
             }
-            let packet_type: &[u8; 16] = &array_at(&header, 48);
-            if mode == ReadMode::FindMain && packet_type != MAIN
-                || mode == ReadMode::Described && packet_type != FILE_DESC
-            {
+            if mode == ReadMode::FindMain && packet_type != MAIN {
                 continue;
             }
             let start = candidate + HEADER as u64;
             let body_size = end - start;
-            if packet_type == RECOVERY
+            if mode == ReadMode::Full
+                && packet_type == RECOVERY
                 && self
                     .main
                     .as_ref()
@@ -516,13 +521,21 @@ impl Index {
             {
                 continue;
             }
-            let retained = match packet_type {
-                MAIN => 12 + 16 * MAX_FILES,
-                FILE_DESC => 56 + MAX_NAME,
-                IFSC => 16 + 20 * MAX_BLOCKS,
-                CREATOR => MAX_CREATOR,
-                RECOVERY => 4,
-                _ => 0,
+            let retained = if mode == ReadMode::Described {
+                if same_set && packet_type == FILE_DESC {
+                    56 + MAX_NAME
+                } else {
+                    0
+                }
+            } else {
+                match packet_type {
+                    MAIN => 12 + 16 * MAX_FILES,
+                    FILE_DESC => 56 + MAX_NAME,
+                    IFSC => 16 + 20 * MAX_BLOCKS,
+                    CREATOR => MAX_CREATOR,
+                    RECOVERY => 4,
+                    _ => 0,
+                }
             };
             hash_budget -= length;
             let mut body = vec![0; body_size.min(retained as u64) as usize];
@@ -545,6 +558,23 @@ impl Index {
             }
             let expected = array_at(&header, 16);
             let intact = checksum.finalize()[..] == expected;
+            if mode == ReadMode::Described {
+                if !intact {
+                    if same_set && packet_type == FILE_DESC {
+                        return Err(Error::Invalid("damaged file description"));
+                    }
+                    continue;
+                }
+                position = end;
+                if !same_set || packet_type != FILE_DESC {
+                    continue;
+                }
+                if body_size > retained as u64 {
+                    return Err(Error::Limit("packet metadata"));
+                }
+                self.add_described(&body)?;
+                continue;
+            }
             if !intact && !packet_type.starts_with(b"PAR 2.0\0") {
                 continue;
             }

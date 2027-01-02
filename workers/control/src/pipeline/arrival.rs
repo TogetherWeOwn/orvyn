@@ -145,9 +145,10 @@ impl Arrivals {
             };
             // Output filenames and archive volumes are case-insensitively unique, so an unused
             // set cannot publish a copy that collides with a file that is already present.
+            let lower = name.to_lowercase();
             if files
                 .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
+                .any(|existing| existing.to_lowercase() == lower)
             {
                 continue;
             }

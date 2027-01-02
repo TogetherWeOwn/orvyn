@@ -438,7 +438,7 @@ fn described_reads_refused_sets_and_rejects_malformed_file_descriptions() {
             assert_eq!(described[0].name, b"extra.bin");
 
             // A malformed FileDesc fails closed so callers do not ignore an unreadable description.
-            let mut bad_desc = desc_a;
+            let mut bad_desc = desc_a.clone();
             bad_desc[0] ^= 1;
             let mut bad_vol = Vec::new();
             append_packet(&mut bad_vol, &set_id, b"PAR 2.0\0FileDesc", &bad_desc);
@@ -447,6 +447,32 @@ fn described_reads_refused_sets_and_rejects_malformed_file_descriptions() {
                 RecoverySet::described(&storage, set_id, &[&bad_vol], &cancel).await,
                 Err(Error::Invalid("file description ID"))
             ));
+
+            // A checksum-damaged FileDesc also fails closed instead of returning a partial list.
+            let mut damaged_vol = Vec::new();
+            append_packet(&mut damaged_vol, &set_id, b"PAR 2.0\0FileDesc", &desc_a);
+            damaged_vol[64] ^= 1;
+            let damaged_vol = job
+                .stage("damaged-desc", stream::iter([Ok(damaged_vol)]))
+                .await?;
+            assert!(matches!(
+                RecoverySet::described(&storage, set_id, &[&damaged_vol], &cancel).await,
+                Err(Error::Invalid("damaged file description"))
+            ));
+
+            // A matching FileDesc embedded inside another intact packet's payload is skipped.
+            let mut embedded = Vec::new();
+            append_packet(&mut embedded, &set_id, b"PAR 2.0\0FileDesc", &desc_a);
+            let mut carrier = Vec::new();
+            let mut slice_body = vec![0; 4];
+            slice_body.extend_from_slice(&embedded);
+            let other_set = [0x55; 16];
+            append_packet(&mut carrier, &other_set, b"PAR 2.0\0RecvSlic", &slice_body);
+            let carrier = job.stage("carrier", stream::iter([Ok(carrier)])).await?;
+            let described = RecoverySet::described(&storage, set_id, &[&carrier], &cancel)
+                .await
+                .unwrap();
+            assert!(described.is_empty());
             Ok(())
         },
     ))
