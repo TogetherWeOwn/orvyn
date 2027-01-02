@@ -1588,12 +1588,14 @@ impl Pipeline {
                         None => Ok(()),
                     }
                 }));
+                let mut finish_consumed = false;
                 let fetched = meanwhile(
                     async {
                         let fetch = download.part(more_parts(part), tracked, feed);
                         match select(pin!(fetch), finish.as_mut()).await {
                             Either::Left((fetched, _)) => {
                                 finish.as_mut().await;
+                                finish_consumed = true;
                                 finish
                                     .as_mut()
                                     .take_output()
@@ -1601,6 +1603,7 @@ impl Pipeline {
                                 fetched
                             }
                             Either::Right(((), fetch)) => {
+                                finish_consumed = true;
                                 finish
                                     .as_mut()
                                     .take_output()
@@ -1612,7 +1615,7 @@ impl Pipeline {
                     uploading.as_mut(),
                 )
                 .await;
-                if fetched.as_ref().is_none_or(Result::is_err) {
+                if fetched.as_ref().is_none_or(Result::is_err) && !finish_consumed {
                     finish.as_mut().await;
                 }
                 fetched
