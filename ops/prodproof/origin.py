@@ -744,7 +744,10 @@ class Lease:
             def listed(backend):
                 rules = []
                 # Records end only at "\n": a quoted comment may hold other line separators.
-                for line in self._root(_variant(backend), "-w", "5", "-S").split("\n"):
+                # Pass the lease hostname to the helper so it refuses if its policy does not cover it.
+                list_args = (_variant(backend), "-w", "5", "-S", host) if cfg.get("firewall_helper") \
+                    else (_variant(backend), "-w", "5", "-S")
+                for line in self._root(*list_args).split("\n"):
                     try:
                         words = shlex.split(line)
                     except ValueError:

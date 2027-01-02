@@ -124,7 +124,9 @@ class FirewallHelperTest(unittest.TestCase):
     def test_only_rules_that_match_the_policy_are_inserted(self):
         rule = self.opened()._rule(1565)
         late = (datetime.now(timezone.utc) + timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%S")
-        for index, value in ((1, "lo"), (3, "0.0.0.0/0"), (5, "udp"), (7, "22"), (11, late), (11, "never"), (11, ""),
+        past = (datetime.now(timezone.utc) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
+        for index, value in ((1, "lo"), (3, "0.0.0.0/0"), (5, "udp"), (7, "22"), (11, late), (11, past),
+                             (11, "1970-01-01T00:00:00"), (11, "never"), (11, ""),
                              (15, "a1b2c3d4.other.example"), (15, "x.a1b2c3d4.proof.example.test"), (17, "DROP"),
                              (0, "--modprobe=/tmp/x")):
             with self.subTest(index=index, value=value):
@@ -190,6 +192,50 @@ class FirewallHelperTest(unittest.TestCase):
                               check=False)
         self.assertEqual((done.returncode, done.stdout), (1, ""))
         self.assertRegex(done.stderr, r"\Aprodproof-firewall: .*\n\Z")
+
+    def test_retire_refuses_and_keeps_record_when_policy_excludes_lease_host(self):
+        lease = self.opened()
+        self.policy.write_text(json.dumps({"chain": "ufw-user-input", "interface": "eth0", "address": "192.0.2.1",
+                                           "ports": [1565, 1566], "hosts": "other.example.test"}))
+        errors = lease.retire()
+        self.assertTrue(errors, "expected retire to report an error when policy excludes lease host")
+        self.assertIn("not covered by the policy", errors[0])
+        self.assertTrue(self.lease().state.get("firewall"), "expected firewall record to be kept")
+
+    def test_hold_checks_lstat_before_open_and_marks_fd_inheritable(self):
+        self.opened()
+        lock = self.root / "run" / "firewall.lock"
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)
+        with patch.object(helper.os, "open", side_effect=AssertionError("os.open must not run on non-regular lock")):
+            with self.assertRaises(helper.Refused):
+                helper.hold(str(fifo))
+        fd = helper.hold(str(lock))
+        try:
+            self.assertTrue(os.get_inheritable(fd), "lock descriptor must remain inheritable across execve")
+        finally:
+            os.close(fd)
+        # Replacing the lock between lstat() and open() must be refused.
+        other = self.root / "run" / "other.lock"
+        other.write_text("")
+        real_open = helper.os.open
+        def swap_open(path, flags):
+            return real_open(str(other), flags)
+        with patch.object(helper.os, "open", side_effect=swap_open):
+            with self.assertRaisesRegex(helper.Refused, "changed while opening"):
+                helper.hold(str(lock))
+
+    def test_triage_distinguishes_cloudflare_auth_and_non_owned_domain(self):
+        import triage
+        cf_auth = triage.rules({"step": "preflight", "reason": "GET /client/v4/accounts/abc/d1/database: HTTP 403"})
+        self.assertEqual(cf_auth["class"], "credentials")
+        self.assertIn("Cloudflare credentials", cf_auth["action"])
+        worker_auth = triage.rules({"step": "terminal", "reason": "GET /api: HTTP 401"})
+        self.assertEqual(worker_auth["class"], "credentials")
+        self.assertIn("Access service token", worker_auth["action"])
+        domain = triage.rules({"step": "preflight", "reason": "paused.example is not a custom domain of nzb-control"})
+        self.assertEqual(domain["class"], "harness")
+        self.assertIn("custom domain", domain["action"])
 
 
 if __name__ == "__main__":
