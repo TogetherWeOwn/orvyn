@@ -594,10 +594,14 @@ fn check_zip64_disks(reader: &Reader, total: u32, record_disk: u32, split: bool)
 }
 
 fn absolute(reader: &Reader, disk: u32, offset: u64) -> Result<u64> {
-    let ranges = reader.volume_offsets();
+    absolute_from(reader.volume_offsets(), disk, offset)
+}
+
+fn absolute_from(ranges: &[u64], disk: u32, offset: u64) -> Result<u64> {
     let disk = disk as usize;
-    let end = ranges
-        .get(disk + 1)
+    let end = disk
+        .checked_add(1)
+        .and_then(|next| ranges.get(next))
         .ok_or(Error::Invalid("missing ZIP volume"))?;
     ranges[disk]
         .checked_add(offset)
@@ -656,5 +660,19 @@ impl Seek for Normalized {
         };
         self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_rejects_max_disk_number_without_overflow() {
+        assert!(matches!(
+            absolute_from(&[0, 16, 32], u32::MAX, 0),
+            Err(Error::Invalid("missing ZIP volume"))
+        ));
+        assert_eq!(absolute_from(&[0, 16, 32], 1, 8).ok(), Some(24));
     }
 }
