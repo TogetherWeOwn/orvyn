@@ -25,6 +25,17 @@ Cloudflare may run several Durable Objects of one class in the same isolate, whe
 - When a provider refuses a login over its connection limit, the original object lowers the cap to the connections the provider accepted, for 60 seconds. Until then it reads alone (`READ_ALONE`), so that no lane object holds a connection it does not use. When the provider accepted none, every account of the provider pauses for 60 seconds instead.
 - A wake-up from one object runs the waiting code inside that object, where the other object's requests never finish. Wait for shared state on the object's own timer.
 
+## Memory
+
+An isolate holds at most 128 MB, JavaScript and WebAssembly together. WebAssembly memory never shrinks, so what one archive needed is gone for every archive after it.
+
+- [`heap.rs`](../../crates/unpack/src/heap.rs) keeps the large buffers of the archive module in two regions. Decoder windows fill the first, of 52 MiB, from its start and reads from its end. The second, of 16 MiB, is for whole storage parts and stays unclaimed until one comes. Use `passing_buffer` for a large buffer that is gone before a decoder runs.
+- A buffer in a request, a response or a storage call counts until that call ends. Read a large object in pieces, as `load_tail` does in [`rar5.rs`](../../workers/control/src/pipeline/rar5.rs), and ask `range_limit` in [`isolate.rs`](../../crates/storage/src/isolate.rs) how much to read at once.
+- Pass the size of an upload with `stage_sized` when it is known. R2 then gets the bytes while they are produced, so no part waits in memory. S3 needs whole parts and gets smaller ones once memory is tight. An archive member is only unpacked once all its volumes are there, so such an upload never waits for a download.
+- Downloads share an isolate with each other and with the unpacker, so they send R2 each article as it arrives. A download that starts paused or with a limit below 1 MiB/s collects each part first, one at a time, because R2 may give up an upload that nothing reaches for minutes. How long it waits is not documented. If R2 drops an upload, the step reads that part again.
+- The [memory test](../evidence/worker-memory/README.md) searches for the archives that need the most. Run it again after a change to any of these.
+- One job runs at a time, but it can unpack two archives at once while its lanes download. Count all of them together, because workerd runs them in one isolate and Cloudflare doesn't say whether it does.
+
 ## Data
 
 - D1 is the only SQL database, one per environment, shared by control and articles.

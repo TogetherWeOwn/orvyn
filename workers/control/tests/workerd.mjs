@@ -15,6 +15,7 @@ import { promisedBytesSmoke } from "./promised-bytes.mjs";
 import { groups, manual, parts as groupParts } from "./groups.mjs";
 import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
+import { laneUploadsSmoke } from "./lane-uploads.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 if (process.argv[3] === "paused") {
@@ -248,11 +249,18 @@ function yencFrame(name, file, offset, part, number, whole, checked = true) {
 }
 const rawYencFaults = new Map([
   ["corrupt", ["raw.txt", 3, "052441c2"]],
-  ["invalid-name", ["../raw.txt", 3, "352441c2"]],
   ["wrong-size", ["raw.txt", 4, "352441c2"]],
 ]);
 const rawFaults = [...rawYencFaults.keys(), "truncated", "trailing", "limited"];
 for (const fault of rawFaults) parts.set(`<download-raw-${fault}>`, ["raw.txt", Buffer.from("abc")]);
+const invalidNameFrame = Buffer.from(
+  "=ybegin line=128 size=3 name=../raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n",
+  "latin1",
+);
+for (const id of ["<download-raw-invalid-name>", "<download-raw-invalid-name-subject>"]) {
+  rawFrames.set(id, invalidNameFrame);
+  parts.set(id, ["raw.txt", Buffer.from("abc")]);
+}
 const rawYencRejectionReferences = new Map();
 const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
 for (const [position, segment] of cooldownSegments.entries()) {
@@ -535,7 +543,10 @@ async function articles(request) {
   if (new URL(request.url).pathname === "/provider") {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
-  const { ids, server, stat, posted_at } = await request.json();
+  const { ids, server, stat, opaque_names, posted_at } = await request.json();
+  if (!stat && ids.some((id) => id.startsWith("<latin1-direct-"))) {
+    assert.equal(opaque_names, true);
+  }
   if (slowRetention && server === 1) {
     await setTimeout(4_500);
     if (Date.now() / 1000 - posted_at > 30 * 86_400) return new Response(null, { status: 204 });
@@ -588,6 +599,15 @@ async function articles(request) {
       references.push(request.headers.get("x-request-id"));
       rawYencRejectionReferences.set(fault, references);
     }
+    if (!stat) {
+      for (const id of ids) {
+        if (id.startsWith("<download-raw-yenc-") || id === "<download-raw-invalid-name>") {
+          const references = rawYencRejectionReferences.get(id) ?? [];
+          references.push(request.headers.get("x-request-id"));
+          rawYencRejectionReferences.set(id, references);
+        }
+      }
+    }
     const present = stat ? ids.flatMap((id, i) => parts.has(id) ? [i] : []) : [];
     const frames = ids.map((id) => stat || rawFrames.get(id) === null ? null : rawFrames.get(id) ?? single);
     const payloads = frames.filter(Boolean);
@@ -600,7 +620,12 @@ async function articles(request) {
         wire_ms: 1,
         present,
       },
-      counters: { bytes: wireBytes, articles_ok: 0, articles_missing: 0, errors: 0 },
+      counters: {
+        bytes: wireBytes,
+        articles_ok: 0,
+        articles_missing: stat ? 0 : frames.filter((frame) => frame === null).length,
+        errors: 0,
+      },
     }));
     const length = Buffer.alloc(4);
     length.writeUInt32LE(header.length);
@@ -1251,6 +1276,7 @@ import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagedChangeFixture } from "./tests/staged-change-fixture.mjs";
 import { earlierVersionFixture } from "./tests/earlier-version-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
+import { LaneUploads } from "./tests/lane-uploads-fixture.mjs";
 import { heldCounterWrites } from "./tests/counter-writes-fixture.mjs";
 const stageJournal = (db) => {
   const inner = new WeakMap();
@@ -1484,16 +1510,25 @@ class CountingDownloadLane extends Lane {
       super(ctx, heldCounterWrites(env));
       return;
     }
+    const uploads = new LaneUploads();
     super(ctx, new Proxy(env, {
       get: (target, property) => {
-        if (property === "STAGING") return countStagedHeads(target.STAGING);
+        if (property === "STAGING") return uploads.wrap(countStagedHeads(target.STAGING));
         if (property === "DB") return stageJournal(target.DB);
         return Reflect.get(target, property);
       },
     }));
+    this.uploads = uploads;
   }
-  fetch(request) {
-    if (new URL(request.url).pathname === "/fixture-abort") this.ctx.abort("fixture lane abort");
+  async fetch(request) {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/fixture-abort") this.ctx.abort("fixture lane abort");
+    const fault = /^\\/fixture-upload\\/(\\w+)$/.exec(pathname)?.[1];
+    if (fault) {
+      if (["reached", "release"].includes(fault)) await this.uploads[fault]();
+      else this.uploads.fault(fault);
+      return new Response(null, { status: 204 });
+    }
     return super.fetch(request);
   }
 }
@@ -1928,6 +1963,8 @@ const controlModules = [
     contents: await read(root, "tests/staged-change-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/earlier-version-fixture.mjs", root)),
     contents: await read(root, "tests/earlier-version-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/lane-uploads-fixture.mjs", root)),
+    contents: await read(root, "tests/lane-uploads-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -2207,6 +2244,25 @@ async function assertRawDecode(bucket, settings) {
   settings.download.direct_decode = true;
   await save();
   await assertRawBatch(bucket, 16);
+  const latin = Buffer.from("Blüte.bin", "latin1");
+  const token = `:sha256:${createHash("sha256").update(latin).digest("hex")}:${latin.toString()}`;
+  for (const pp of ["0", "1"]) {
+    for (const mode of ["download-raw", "latin1-direct"]) {
+      const article = `${mode}-latin1-${pp}`;
+      const title = `Latin1 ${mode} ${pp}`;
+      parts.set(`<${article}>`, [token, Buffer.from("ABC")]);
+      rawFrames.set(`<${article}>`, Buffer.from(
+        "=ybegin line=128 size=3 name=Blüte.bin\r\nklm\r\n=yend size=3 crc32=a3830348\r\n", "latin1",
+      ));
+      const id = await addIndex(title, `<nzb><file poster="fixture" date="1" subject='"film.bin" yEnc'>`
+        + `<groups><group>alt.test</group></groups><segments><segment bytes="3" number="1">${article}</segment></segments></file></nzb>`,
+      0, { pp });
+      const result = await finished(id);
+      assert.equal(result.status, "Completed", result.fail_message);
+      const object = await bucket.get(`tv/${title}-${id}-1/${latin.toString()}`);
+      assert.equal(await object.text(), "ABC");
+    }
+  }
   settings.download.direct_decode = false;
   await save();
   const faults = {};
@@ -2224,9 +2280,195 @@ async function assertRawDecode(bucket, settings) {
     const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
       && references.some((ref) => line.includes(`ref: '${ref}'`)));
     assert.equal(rawOutcomes.length, references.length, fault);
-    for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
+    for (const outcome of rawOutcomes) assert.match(outcome, /missing:\s*0,\s+provider_errors:\s*0,\s+rejected_yenc:\s*1(?=\s*[,}])/);
+  }
+  const savedMinimum = settings.download.minimum_completion_percent;
+  settings.download.minimum_completion_percent = 0;
+  await save();
+  try {
+    await assertYencNames(bucket);
+  } finally {
+    settings.download.minimum_completion_percent = savedMinimum;
+    await save();
   }
   console.log("Raw decode faults", JSON.stringify(faults));
+}
+
+async function assertYencNames(bucket) {
+  const digest = (data) => createHash("sha256").update(data).digest("hex");
+  const payload = Buffer.from(Array.from({ length: 20_000 }, (_, i) => (i * 31 + 7) % 251));
+  const split = [payload.subarray(0, 10_000), payload.subarray(10_000)];
+  const failures = [];
+  const check = async (label, run) => {
+    try {
+      await run();
+    } catch (err) {
+      failures.push(`${label}: ${err.message}`);
+    }
+  };
+  const postRaw = (slug, names, subject, { pp = "1", sizes = [payload.length, payload.length], lost = -1, corrupt = -1 } = {}) => {
+    const ids = split.map((part, i) => {
+      const id = `download-raw-yenc-${slug}-${i}`;
+      parts.set(`<${id}>`, ["film.bin", part]);
+      if (i === lost) {
+        rawFrames.set(`<${id}>`, null);
+      } else {
+        const frameBody = sizes[i] === payload.length ? payload : Buffer.alloc(sizes[i]);
+        let frame = yencFrame(names[i], frameBody, i * 10_000, part, i + 1);
+        if (i === corrupt) {
+          const mark = frame.lastIndexOf(Buffer.from("pcrc32="));
+          const pos = mark + 7;
+          frame = Buffer.from(frame);
+          frame[pos] = frame[pos] === 0x30 ? 0x31 : 0x30;
+        }
+        rawFrames.set(`<${id}>`, frame);
+      }
+      return id;
+    });
+    const segments = ids.map((id, i) =>
+      `<segment bytes="${split[i].length}" number="${i + 1}">${id}</segment>`).join("");
+    return {
+      ids,
+      file: `<file poster="fixture" date="1" subject='${subject}'><groups><group>alt.test</group></groups><segments>${segments}</segments></file>`,
+      pp,
+    };
+  };
+  const postDecoded = (slug, names, subject) => {
+    const ids = split.map((part, i) => {
+      const id = `yenc-decoded-${slug}-${i}`;
+      parts.set(`<${id}>`, [names[i], part, i * 10_000, payload.length]);
+      return id;
+    });
+    const segments = ids.map((id, i) =>
+      `<segment bytes="${split[i].length}" number="${i + 1}">${id}</segment>`).join("");
+    return `<file poster="fixture" date="1" subject='${subject}'><groups><group>alt.test</group></groups><segments>${segments}</segments></file>`;
+  };
+  const assertPublished = async (title, nzb, expectedFiles, pp = "1") => {
+    const id = await addIndex(title, nzb, 0, { pp });
+    const done = await finished(id);
+    assert.equal(done.status, "Completed", `${title}: ${done.fail_message}`);
+    const prefix = `tv/${title}-${id}-1/`;
+    const { objects } = await bucket.list({ prefix });
+    const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+      key.slice(prefix.length).replace(id, "job"),
+      digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+    ])));
+    assert.deepEqual(actual, Object.fromEntries(expectedFiles.map(([name, body]) => [name, digest(body)])));
+    assert.equal(await bucket.get("tv/raw.txt"), null);
+    const allTv = (await bucket.list({ prefix: "tv/" })).objects.map(({ key }) => key);
+    assert.equal(allTv.some((key) => key.includes("..")), false, `path traversal key found: ${allTv.join(", ")}`);
+  };
+
+  await check("raw ../raw.txt with safe subject", async () => {
+    const id = await add("Raw body invalid-name", ["download-raw-invalid-name"], 0, "", { pp: "0" });
+    const done = await finished(id);
+    assert.equal(done.status, "Completed", done.fail_message);
+    const prefix = `tv/Raw body invalid-name-${id}-1/`;
+    const { objects } = await bucket.list({ prefix });
+    assert.deepEqual(objects.map(({ key }) => key.slice(prefix.length)), ["raw.txt"]);
+    assert.equal(Buffer.from(await (await bucket.get(`${prefix}raw.txt`)).arrayBuffer()).toString(), "abc");
+    assert.equal(await bucket.get("tv/raw.txt"), null);
+    const refs = rawYencRejectionReferences.get("<download-raw-invalid-name>") ?? [];
+    assert.ok(refs.length > 0);
+    const outcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
+      && refs.some((ref) => line.includes(`ref: '${ref}'`)));
+    assert.deepEqual(outcomes, []);
+  });
+
+  await check("raw ../raw.txt with unsafe subject", async () => {
+    const nzb = `<nzb><file poster="fixture" date="1" subject='"../raw.txt" yEnc'><groups><group>alt.test</group></groups>`
+      + `<segments><segment bytes="3" number="1">download-raw-invalid-name-subject</segment></segments></file></nzb>`;
+    await assertPublished("Raw body invalid-name-subject", nzb, [["d0", Buffer.from("abc")]], "0");
+  });
+
+  const longName = `${"a".repeat(241)}.bin`;
+  for (const [slug, yencName, subject, expectedName, pp] of [
+    ["colon-subject", "Show: The Film.bin", '"film.bin" yEnc', "film.bin", "1"],
+    ["colon-position", "Show: The Film.bin", '"Show: The Film.bin" yEnc', "d0", "1"],
+    ["slash", "sub/film.bin", '"sub/film.bin" yEnc', "d0", "1"],
+    ["backslash", "C:\\Users\\film.bin", '"C:\\Users\\film.bin" yEnc', "d0", "1"],
+    ["empty-subject", "", '"film.bin" yEnc', "film.bin", "1"],
+    ["empty-position", "", '"" yEnc', "d0", "1"],
+    ["long-245", longName, '"" yEnc', "d0", "1"],
+    ["control-subject", "show\x01.bin", '"film.bin" yEnc', "film.bin", "1"],
+    ["control-position", "show\x01.bin", '"" yEnc', "d0", "1"],
+    ["dotdot", "..", '"" yEnc', "d0", "0"],
+  ]) {
+    await check(`raw #377 ${slug}`, async () => {
+      const { file } = postRaw(slug, [yencName, yencName], subject, { pp });
+      await assertPublished(`Yenc ${slug}`, `<nzb>${file}</nzb>`, [[expectedName, payload]], pp);
+    });
+  }
+
+  await check("raw #377 colon matched by PAR2", async () => {
+    const { file } = postRaw("colon-par2", ["Show: The Film.bin", "Show: The Film.bin"], '"Show: The Film.bin" yEnc');
+    const par2Body = par2Index([["film.bin", payload]]);
+    const par2Id = "download-raw-yenc-colon-par2-idx";
+    parts.set(`<${par2Id}>`, ["film.par2", par2Body]);
+    rawFrames.set(`<${par2Id}>`, yencFrame("film.par2", par2Body, 0, par2Body, 1));
+    const par2File = `<file poster="fixture" date="1" subject='"film.par2" yEnc'><groups><group>alt.test</group></groups>`
+      + `<segments><segment bytes="${par2Body.length}" number="1">${par2Id}</segment></segments></file>`;
+    await assertPublished("Yenc colon par2", `<nzb>${file}${par2File}</nzb>`, [["film.bin", payload]], "1");
+  });
+
+  await check("raw #377 position collision avoids duplicate", async () => {
+    const other = Buffer.from("taken slot");
+    const takenId = "download-raw-yenc-taken-d1";
+    parts.set(`<${takenId}>`, ["d1", other]);
+    rawFrames.set(`<${takenId}>`, yencFrame("d1", other, 0, other, 1));
+    const takenFile = `<file poster="fixture" date="1" subject='"d1" yEnc'><groups><group>alt.test</group></groups>`
+      + `<segments><segment bytes="${other.length}" number="1">${takenId}</segment></segments></file>`;
+    const { file } = postRaw("collide-d1", ["Show: The Film.bin", "Show: The Film.bin"], '"Show: The Film.bin" yEnc');
+    await assertPublished("Yenc position collision", `<nzb>${takenFile}${file}</nzb>`, [["d1", other], ["unknown-job-d1", payload]], "1");
+  });
+
+  await check("decoded #377 slash never becomes a path", async () => {
+    const file = postDecoded("slash", ["sub/film.bin", "sub/film.bin"], '"sub/film.bin" yEnc');
+    await assertPublished("Yenc decoded slash", `<nzb>${file}</nzb>`, [["d0", payload]], "1");
+  });
+
+  const nameMismatch = "Articles in the same file have different yEnc filenames";
+  const sizeMismatch = "Articles in the same file declare different yEnc sizes";
+  for (const [label, title, nzb, expectedMessage] of [
+    ["raw #378 differing safe names", "Yenc raw diff safe", `<nzb>${postRaw("diff-safe", ["a1b2c3", "d4e5f6"], '"film.bin" yEnc').file}</nzb>`, nameMismatch],
+    ["decoded #378 differing safe names", "Yenc decoded diff safe", `<nzb>${postDecoded("diff-safe", ["a1b2c3", "d4e5f6"], '"film.bin" yEnc')}</nzb>`, nameMismatch],
+    ["raw #378 differing unsafe names", "Yenc raw diff unsafe", `<nzb>${postRaw("diff-unsafe", ["sub/a.bin", "sub/b.bin"], '"film.bin" yEnc').file}</nzb>`, nameMismatch],
+    ["decoded #378 differing unsafe names", "Yenc decoded diff unsafe", `<nzb>${postDecoded("diff-unsafe", ["sub/a.bin", "sub/b.bin"], '"film.bin" yEnc')}</nzb>`, nameMismatch],
+    ["raw #378 differing sizes", "Yenc raw diff size", `<nzb>${postRaw("diff-size", ["film.bin", "film.bin"], '"film.bin" yEnc', { sizes: [payload.length, payload.length + 4_000] }).file}</nzb>`, sizeMismatch],
+  ]) {
+    await check(label, async () => {
+      const id = await addIndex(title, nzb, 0, { pp: "1" });
+      const failed = await finished(id);
+      assert.equal(failed.status, "Failed", `${label}: expected failure`);
+      assert.equal(failed.fail_message, expectedMessage, `${label}: got ${failed.fail_message}`);
+      assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}-` })).objects, []);
+    });
+  }
+
+  for (const [slug, opts, expectedOutcome] of [
+    ["missing-second", { lost: 1 }, /missing:\s*1,\s+provider_errors:\s*0,\s+rejected_yenc:\s*0(?=\s*[,}])/],
+    ["corrupt-second", { corrupt: 1 }, /missing:\s*0,\s+provider_errors:\s*0,\s+rejected_yenc:\s*1,\s+rejected_checksum:\s*1(?=\s*[,}])/],
+  ]) {
+    await check(`raw ${slug} still fails`, async () => {
+      const { ids, file } = postRaw(slug, ["Show: The Film.bin", "Show: The Film.bin"], '"film.bin" yEnc', opts);
+      const title = `Yenc ${slug}`;
+      const id = await addIndex(title, `<nzb>${file}</nzb>`, 0, { pp: "1" });
+      const failed = await finished(id);
+      assert.equal(failed.status, "Failed");
+      assert.match(failed.fail_message, /missing or damaged files and no PAR2 recovery data/);
+      assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}-` })).objects, []);
+      const refs = rawYencRejectionReferences.get(`<${ids[0]}>`) ?? [];
+      assert.ok(refs.length > 0, `${slug}: no raw batch ref recorded`);
+      const outcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
+        && refs.some((ref) => line.includes(`ref: '${ref}'`)));
+      assert.ok(outcomes.length > 0, `${slug}: no article_batch_outcome logged`);
+      for (const outcome of outcomes) {
+        assert.match(outcome, expectedOutcome, `${slug}: ${outcome}`);
+      }
+    });
+  }
+
+  assert.deepEqual(failures, [], `yEnc name checks failed:\n${failures.join("\n")}`);
 }
 
 async function assertRequestReferences() {
@@ -6947,6 +7189,13 @@ async function damagedStartSmoke(bucket, published, fetched) {
 
   const unchecked = (name, output = repaired) => [output, "1", name + " could not be checked."];
   for (const [name, files, expected, pp, notice] of [
+    ...["d0", "D0"].map((target) => {
+      const download = Buffer.alloc(3_000, 0x44);
+      const recovered = [target, Buffer.alloc(2_000, 0x43)];
+      return [`unrelated recovery named ${target}`, [post(download, { name: "" }),
+        post(par2Index([recovered], 4_096, true), { name: "unrelated.par2" })],
+      [recovered, ["unknown-job-d0", download]]];
+    }),
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
       [...repaired, [copy, changed(film, 16_383)]]],
     ["first byte after the first 16 KiB", [post(changed(film, 16_384), { name: copy }), ...parity()],
@@ -6970,7 +7219,7 @@ async function damagedStartSmoke(bucket, published, fetched) {
     // PAR2 describes a file that is not in the NZB. This one only has a name that reads the same.
     ["other file with a name that is not UTF-8", [post(tail.subarray(0, 6_000), { name: latinName }),
       post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]], ["d0", tail.subarray(0, 6_000)]]],
-    ["look-alike without a name", [post(tail, { name: "" }), ...parity()], [...repaired, ["unknown-job-d0", tail]]],
+    ["look-alike without a name", [post(tail, { name: "" }), ...parity()], [...repaired, ["d0", tail]]],
     // The name of the note and a path cannot be used, so the position in the NZB is the name.
     ["look-alikes without a usable name", [post(tail, { name: "Note.BIN" }), ...parity(), post(note[1]),
       post(par2Index([note]), { name: "note.par2" }), post(changed(video[1], 18_000), { name: "C:\\show.mkv" }),
@@ -9494,6 +9743,19 @@ try {
     "step-stats": () => stepStatsSmoke(db),
     "lane-stats": () => laneStatsSmoke(db),
     lanes: () => laneSmoke(db, bucket),
+    "lane-uploads": async () => {
+      const settings = await fixtureSettings();
+      const namespace = await mf.getDurableObjectNamespace("LANES", "control");
+      await laneUploadsSmoke({
+        events: (id) => {
+          const ref = `j-${createHash("sha256").update(id).update("\0job").digest("hex").slice(0, 20)}`;
+          return observations.filter((line) => line.includes(`job_ref: '${ref}'`));
+        },
+        addIndex, finished, until, arr, parts, articleGates, calls, db, bucket, staging,
+        lane: (id, number) => namespace.get(namespace.idFromName(`${id}-f${number}`)),
+        limit: (rate) => api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, global_bytes_per_second: rate }) }),
+      });
+    },
   };
   const runPart = {
     signatures: async () => signatureSmoke(bucket, await fixtureSettings()),
@@ -9521,7 +9783,7 @@ try {
   else if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
   else if (shard === "all") {
     for (const group of Object.keys(run)) {
-      if (!["step-stats", "lane-stats", "lanes"].includes(group)) await run[group]();
+      if (!["step-stats", "lane-stats", "lanes", "lane-uploads"].includes(group)) await run[group]();
     }
   } else await (run[shard] ?? runPart[shard])();
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
