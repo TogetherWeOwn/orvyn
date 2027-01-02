@@ -6566,6 +6566,14 @@ function furtherSets(first, extra) {
   };
 }
 
+function conflictingFurtherSet(first, extra) {
+  const index = par2Index([extra]);
+  const desc = Buffer.from(firstPacket(index, "FileDesc"));
+  desc[64 + 16] ^= 1;
+  createHash("md5").update(desc.subarray(32)).digest().copy(desc, 16);
+  return Buffer.concat([par2Index([first]), index, desc]);
+}
+
 // The first header of a volume can name another set. Its other packets show what it describes.
 async function misplacedVolumeSmoke(bucket, published, mode) {
   const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
@@ -6643,6 +6651,35 @@ async function misplacedVolumeSmoke(bucket, published, mode) {
     });
     const whole = [...posted, ...(label.endsWith("file missing") ? [extra] : []), volume];
     await check(`further set, ${label}`, articles, whole);
+  }
+  {
+    const a = ["a.bin", sharedBytes];
+    const refused = ["refused.par2", conflictingFurtherSet(a, extra)];
+    parts.set("<refused-par2>", refused);
+    parts.set("<refused-extra>", extra);
+    await check("refused further set, file missing", ["misplaced-a", "refused-par2"], "fails");
+    await check("refused further set, file present", ["misplaced-a", "refused-extra", "refused-par2"], [a, extra, refused]);
+    const subSame = ["sub-same.par2", Buffer.concat([own, par2Index([["sub/a.bin", sharedBytes]])])];
+    parts.set("<sub-same-par2>", subSame);
+    await check("unused set, unpublishable path, same content", ["misplaced-a", "sub-same-par2"], [a, subSame]);
+    const flippedMain = (files) => {
+      const body = Buffer.from(par2Index(files));
+      body[64] ^= 1;
+      return body;
+    };
+    const subDamaged = ["w.par2", flippedMain([["sub/a.bin", sharedBytes]])];
+    parts.set("<sub-damaged-par2>", subDamaged);
+    await check("unused set, damaged main, unpublishable path, same content", ["misplaced-a", "misplaced-a-par2", "sub-damaged-par2"], [a, subDamaged]);
+    const subMissing = ["w-miss.par2", flippedMain([["sub/missing.bin", extra[1]]])];
+    parts.set("<sub-missing-par2>", subMissing);
+    await check("unused set, damaged main, unpublishable path, missing content", ["misplaced-a", "misplaced-a-par2", "sub-missing-par2"], null);
+    const upperSame = ["upper-same.par2", Buffer.concat([own, par2Index([["A.BIN", sharedBytes]])])];
+    parts.set("<upper-same-par2>", upperSame);
+    await check("unused set, case-colliding name, same content", ["misplaced-a", "upper-same-par2"], [a, upperSame]);
+    const zipUpper = ["movie-upper.par2", Buffer.concat([par2Index([zip]), par2Index([["Movie.zip", zip[1]]])])];
+    parts.set("<zip-upper-par2>", zipUpper);
+    await check("unused set, case-colliding archive name, same content", ["misplaced-zip", "zip-upper-par2"],
+      [["movie/inside.txt", Buffer.from("stored in the archive")], zipUpper], { pp: "3" });
   }
   const inner = ["inner.txt", Buffer.from("a file inside the container")];
   // The base uses only the set of the first volume here. The other index may not fail the job.
@@ -7783,6 +7820,12 @@ async function extractedParitySmoke(bucket, staging, settings) {
       damage.startsWith("cut") && !framed && !leadless.includes(damage) || ["flipped magic", "flipped length"].includes(damage) ? "fails" : [disc]]),
     ...Object.entries(furtherSets(other[0], extra)).map(([label, [body, posted]]) => [`further set, ${label}`,
       [...posted, ["further.par2", body]], label.endsWith("file missing") ? [...posted, extra] : posted]),
+    ["refused further set, file missing", [other[0], ["refused.par2", conflictingFurtherSet(other[0], extra)]], null],
+    ["refused further set, file present", [other[0], extra, ["refused.par2", conflictingFurtherSet(other[0], extra)]], [other[0], extra]],
+    ["damaged Main type on second index of checked file", [other[0], ["a.par2", small],
+      ["b.par2", changed(large, (copy) => { copy[48] ^= 1; })]], [other[0]]],
+    ["damaged Main type on second index with missing file", [other[0], ["a.par2", small],
+      ["b.par2", changed(par2Index([other[0], extra], 8192), (copy) => { copy[48] ^= 1; })]], null],
     ["further set, overlap, first file damaged", [changedFile(other[0]), extra, ["further.par2", Buffer.concat([
       par2Index([other[0]], 4096, true), par2Index([other[0], extra], 4096, true)])]], [other[0], extra]],
     ["further set, overlap, first file damaged and second missing", [changedFile(other[0]), ["further.par2", Buffer.concat([
