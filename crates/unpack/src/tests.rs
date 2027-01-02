@@ -8,6 +8,10 @@ use super::*;
 #[path = "../../storage/test_support.rs"]
 mod support;
 
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static HEAP: ArchiveHeap = ArchiveHeap;
+
 const TEXT: &[u8] = b"archive output archive output archive output\n";
 const ZIP: &[u8] = include_bytes!("../fixtures/encrypted.zip");
 const SEVEN_ZIP: &[u8] = include_bytes!("../fixtures/encrypted.7z");
@@ -2514,4 +2518,183 @@ mod zip_names {
         volumes.last_mut().unwrap()[51 + 46] = b'c';
         check(&volumes, None);
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+async fn archives_leave_room_for_two_parts_in_javascript() {
+    use futures_util::StreamExt;
+    use nzb_storage::PART_SIZE;
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    for (id, archive) in [
+        ("window", &include_bytes!("../fixtures/window.7z")[..]),
+        ("arenas", include_bytes!("../fixtures/arenas.rar")),
+        ("windows", include_bytes!("../fixtures/windows.rar")),
+    ] {
+        run_job(&storage, &storage, id, &cancel, async |job| {
+            let volume = job
+                .stage("archive", stream::iter([Ok(archive.to_vec())]))
+                .await?;
+            decode_outputs(
+                &storage,
+                &[&volume],
+                id,
+                |_| None,
+                &cancel,
+                None::<&()>,
+                async |_, _, mut bytes| {
+                    let mut part = Vec::with_capacity(PART_SIZE);
+                    while let Some(chunk) = bytes.next().await {
+                        part.clear();
+                        part.extend(chunk?);
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let held = core::arch::wasm32::memory_size::<0>() * 64 * 1024;
+        assert!(
+            held <= 128_000_000 - 2 * PART_SIZE,
+            "{id} leaves linear memory at {held} bytes"
+        );
+    }
+
+    let free = 128_000_000 - 2 * PART_SIZE - core::arch::wasm32::memory_size::<0>() * 64 * 1024;
+    assert_ne!(
+        core::arch::wasm32::memory_grow::<0>(free / (64 * 1024)),
+        usize::MAX
+    );
+    let mut events = bridge::start(|bridge| {
+        std::io::Read::read(
+            &mut input::Reader::new(bridge, &[PART_SIZE as u64])?,
+            &mut [0],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let Some(Event::Read(_, _, length, _)) = events.next().await else {
+        panic!("the decoder reads first");
+    };
+    assert_eq!(length, 4 * 1024 * 1024);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn literal_tables_count_toward_the_decoder_limit() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let destination = Destination::<_, support::Memory>::R2(&storage);
+    futures_executor::block_on(run_job(&storage, &storage, "coders", &cancel, async |job| {
+        let input = include_bytes!("../fixtures/coders.7z").to_vec();
+        let volume = job.stage("archive", stream::iter([Ok(input)])).await?;
+        let error = extract(
+            &storage,
+            job,
+            &[&volume],
+            &destination,
+            "coders",
+            |_| None,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::DictionaryTooLarge { required, .. } if required > MAX_DICTIONARY_BYTES),
+            "{error}"
+        );
+        Ok(())
+    }))
+    .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_compressed_seven_zip_header_shares_one_memory_limit() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "header",
+        &cancel,
+        async |job| {
+            let input = include_bytes!("../fixtures/header.7z").to_vec();
+            let volume = job.stage("archive", stream::iter([Ok(input)])).await?;
+            let error = verify_archive(&storage, &[&volume], |_| None, &cancel, None::<&()>)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Invalid("7z catalog exceeds metadata limit")),
+                "{error}"
+            );
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
+/// How much the module has grown since a decoder last had a window and the Worker a whole part.
+#[cfg(target_arch = "wasm32")]
+fn growth() -> impl Fn() -> usize {
+    let held = || core::arch::wasm32::memory_size::<0>() * 64 * 1024;
+    drop(passing_buffer(1024 * 1024));
+    drop(Vec::<u8>::with_capacity(nzb_storage::PART_SIZE));
+    let before = held();
+    move || held() - before
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn articles_share_the_regions_with_the_parts_they_fill() {
+    use nzb_storage::PART_SIZE;
+
+    let grown = growth();
+    let part = Vec::<u8>::with_capacity(PART_SIZE);
+    let articles: Vec<_> = (0..16).map(|_| passing_buffer(768 * 1024)).collect();
+    let next = Vec::<u8>::with_capacity(PART_SIZE);
+    assert_eq!(grown(), 0);
+    drop((part, articles, next));
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn output_chunks_leave_no_gaps_between_the_pages_of_a_window() {
+    use nzb_storage::PART_SIZE;
+    use nzb_window::PAGE_BYTES;
+
+    let grown = growth();
+    heap::start();
+    heap::gather_behind_pages(1024 * 1024);
+    let (pages, chunks): (Vec<_>, Vec<_>) = (0..16)
+        .map(|_| {
+            let page = Vec::<u8>::with_capacity(PAGE_BYTES);
+            (page, Vec::<u8>::with_capacity(1024 * 1024))
+        })
+        .unzip();
+    drop(chunks);
+    let parts = [(); 2].map(|()| Vec::<u8>::with_capacity(PART_SIZE));
+    assert_eq!(grown(), 0);
+    drop((pages, parts));
+    heap::start();
+    heap::pause();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn the_largest_window_leaves_a_part_its_space() {
+    let grown = growth();
+    heap::start();
+    let window = Vec::<u8>::with_capacity(MAX_DICTIONARY_BYTES as usize);
+    heap::pause();
+    let part = Vec::<u8>::with_capacity(nzb_storage::PART_SIZE);
+    let read = Vec::<u8>::with_capacity(4 * 1024 * 1024);
+    assert_eq!(grown(), 0);
+    drop((window, part, read));
 }
