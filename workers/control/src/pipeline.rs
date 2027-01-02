@@ -2395,11 +2395,16 @@ impl Pipeline {
                 !left_out
             });
             // Resolve temporary signature-derived names before checksum lists run, reserving
-            // every present and PAR2-skipped name so fallback names cannot collide with them.
+            // every present, posted-alias, and PAR2-skipped name so fallback names cannot collide.
             let mut reserved: BTreeSet<_> = files
                 .values()
                 .chain(&retained)
                 .map(|file| file.name.to_ascii_lowercase())
+                .chain(
+                    origins
+                        .values()
+                        .map(|origin| origin.name.to_ascii_lowercase()),
+                )
                 .chain(
                     skipped
                         .iter()
