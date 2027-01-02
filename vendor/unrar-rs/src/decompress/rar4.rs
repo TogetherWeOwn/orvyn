@@ -3855,6 +3855,11 @@ impl Rar4LzDecoder {
                 // `RarPpmd`, so that no later block continues it.
                 return Err(self.reject_ppm_arena(arena));
             }
+            if arena != self.ppm_arena_declared {
+                // The reset discards the model, and a new arena is allocated
+                // before the old one is freed.
+                self.ppm.forget();
+            }
             self.ppm_arena_declared = arena;
             Some(PpmParams::rar(order as u32, mem_mb as u32).map_err(ppm_error)?)
         } else {
