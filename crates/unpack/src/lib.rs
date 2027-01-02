@@ -393,6 +393,129 @@ impl StoredZip {
     pub fn pieces(&self, offset: u64, length: u64) -> Vec<(usize, u64, u64)> {
         self.volume_pieces(offset, length).collect()
     }
+
+    /// Return the single volume range that satisfies an S3 `UploadPartCopy` for a
+    /// multipart slice of `length` bytes, or `None` if the slice spans volumes or
+    /// its source volume is at or below `min_copy_source`.
+    pub fn copyable_part(
+        &self,
+        offset: u64,
+        length: u64,
+        min_copy_source: u64,
+    ) -> Option<(usize, u64, u64)> {
+        let pieces = self.pieces(offset, length);
+        match pieces.as_slice() {
+            [(volume, start, copied)]
+                if *copied == length && self.volumes[*volume].1 > min_copy_source =>
+            {
+                Some((*volume, *start, *copied))
+            }
+            _ => None,
+        }
+    }
+
+    /// Return whether at least one multipart slice of the selected members can be
+    /// satisfied by `UploadPartCopy`.
+    pub fn has_copyable_part<'a>(
+        &self,
+        members: impl IntoIterator<Item = &'a StoredMember>,
+        min_copy_source: u64,
+    ) -> bool {
+        if self
+            .volumes
+            .iter()
+            .all(|(_, size)| *size <= min_copy_source)
+        {
+            return false;
+        }
+        let part_size = nzb_storage::PART_SIZE as u64;
+        let max_parts = nzb_storage::MAX_PARTS as u64;
+        let members: Vec<_> = members.into_iter().collect();
+        if members
+            .iter()
+            .any(|member| member.size.div_ceil(part_size) > max_parts)
+        {
+            return false;
+        }
+        members.into_iter().any(|member| {
+            let mut offset = 0u64;
+            while offset < member.size {
+                let length = (member.size - offset).min(part_size);
+                if self
+                    .copyable_part(member.offset + offset, length, min_copy_source)
+                    .is_some()
+                {
+                    return true;
+                }
+                offset += length;
+            }
+            false
+        })
+    }
+}
+
+#[cfg(test)]
+mod copy_plan_tests {
+    use super::*;
+
+    const MIN_COPY_SOURCE: u64 = 5 * 1024 * 1024;
+
+    fn member(offset: u64, size: u64) -> StoredMember {
+        StoredMember {
+            path: "sample.bin".into(),
+            offset,
+            size,
+            crc32: 0,
+        }
+    }
+
+    #[test]
+    fn skips_composition_when_16_mib_member_spans_two_8_mib_volumes() {
+        let half = 8 * 1024 * 1024;
+        let layout = StoredZip::new(
+            vec![("vol0".into(), half), ("vol1".into(), half)],
+            vec![member(0, nzb_storage::PART_SIZE as u64)],
+        );
+        assert!(!layout.has_copyable_part(&layout.members, MIN_COPY_SOURCE));
+    }
+
+    #[test]
+    fn skips_composition_when_volumes_are_small_or_members_are_empty() {
+        let small = StoredZip::new(
+            vec![("vol0".into(), MIN_COPY_SOURCE)],
+            vec![member(0, MIN_COPY_SOURCE)],
+        );
+        assert!(!small.has_copyable_part(&small.members, MIN_COPY_SOURCE));
+
+        let empty = StoredZip::new(
+            vec![("vol0".into(), MIN_COPY_SOURCE + 1)],
+            vec![member(0, 0)],
+        );
+        assert!(!empty.has_copyable_part(&empty.members, MIN_COPY_SOURCE));
+
+        let too_many_parts = nzb_storage::PART_SIZE as u64 * (nzb_storage::MAX_PARTS as u64 + 1);
+        let oversized = StoredZip::new(
+            vec![("vol0".into(), too_many_parts)],
+            vec![member(0, too_many_parts)],
+        );
+        assert!(!oversized.has_copyable_part(&oversized.members, MIN_COPY_SOURCE));
+    }
+
+    #[test]
+    fn allows_composition_when_a_later_part_fits_inside_one_large_volume() {
+        let vol_size = 10 * 1024 * 1024;
+        let member_size = 2 * vol_size;
+        let layout = StoredZip::new(
+            vec![("vol0".into(), vol_size), ("vol1".into(), vol_size)],
+            vec![member(0, member_size)],
+        );
+        let second_len = member_size - nzb_storage::PART_SIZE as u64;
+        assert_eq!(
+            layout.copyable_part(nzb_storage::PART_SIZE as u64, second_len, MIN_COPY_SOURCE),
+            Some((1, nzb_storage::PART_SIZE as u64 - vol_size, second_len))
+        );
+        assert!(layout.has_copyable_part(&layout.members, MIN_COPY_SOURCE));
+    }
 }
 
 /// CRC-32 of a stored member's bytes. Where `part_crcs` knows the CRC-32 of

@@ -220,6 +220,7 @@ const QUEUE_CONTROLS: &str = "SELECT (SELECT sealed FROM configuration WHERE id 
         FROM queue_control WHERE id = 1) AS paused,
     (SELECT pause_until FROM queue_control
         WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS pause_until,
+    (SELECT dispatch_tag FROM queue_control WHERE id = 1) AS dispatch_tag,
     (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit";
 
 const HISTORY_TOTALS: &str = "SELECT
@@ -245,12 +246,14 @@ pub struct QueueControls {
     pub paused: Option<u8>,
     pub speed_limit: Option<i64>,
     pause_until: Option<u64>,
+    dispatch_tag: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct StatusControls {
     pub paused: u8,
     pub pause_until: Option<u64>,
+    pub dispatch_tag: Option<String>,
     pub speed_limit: Option<i64>,
     pub post_processing_paused: u8,
     pub quota_enabled: u8,
@@ -279,6 +282,7 @@ pub struct Dashboard {
     pub sealed: Option<String>,
     pub paused: bool,
     pub pause_until: Option<u64>,
+    pub dispatch_tag: Option<String>,
     pub speed_limit: Option<i64>,
     pub queue: Vec<Job>,
     pub queue_total: u64,
@@ -508,7 +512,7 @@ impl Db {
         self.prepare(
             "SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch()) AS paused,
                     CASE WHEN paused = 1 AND pause_until > unixepoch() THEN pause_until END AS pause_until,
-                    speed_limit, post_processing_paused, quota_enabled
+                    dispatch_tag, speed_limit, post_processing_paused, quota_enabled
              FROM queue_control WHERE id = 1",
         )
         .first(None)
@@ -1180,6 +1184,7 @@ impl Db {
             sealed: control.sealed,
             paused: control.paused == Some(1),
             pause_until: control.pause_until,
+            dispatch_tag: control.dispatch_tag,
             speed_limit: control.speed_limit,
             queue: queue_list.results()?,
             queue_total: totals.queue_total,
