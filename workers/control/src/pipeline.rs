@@ -12,6 +12,7 @@ use futures_util::{
     StreamExt, TryStreamExt,
 };
 use nzb_core::{
+    article_name::{ArticleName, SafeName},
     checksum_lists::ListKind,
     lane_slots::{Claim, Slots},
     observability::{self, Par2RecoveryDispatch},
@@ -62,6 +63,7 @@ mod volumes;
 
 use arrival::{Arrivals, Skipped};
 use parity_sets::{Group, Placed};
+use saved_names::fallback_name;
 use staged_generation::StagedGeneration;
 use volumes::archive_volume;
 
@@ -1655,20 +1657,14 @@ impl Pipeline {
             journal.track(&key, None).await.map_err(storage_error)?;
         }
         let complete = cursor.meta.is_some() && !cursor.partial;
-        let name = cursor
-            .meta
-            .as_ref()
-            .map(|meta| meta.name.clone())
-            .unwrap_or_default();
-        let name = if name.is_empty() || !name.contains('.') {
-            output_name(
-                &name,
-                index.files().get(number).map(|file| file.subject.as_str()),
-            )
-            .to_owned()
-        } else {
-            name
-        };
+        let name = output_name(
+            cursor
+                .meta
+                .as_ref()
+                .map_or(&ArticleName::Empty, |meta| &meta.name),
+            index.files().get(number).map(|file| file.subject.as_str()),
+        )
+        .to_owned();
         context
             .db
             .file_committed(&self.id, context.file_id(number), &name, complete, progress)
@@ -1906,15 +1902,17 @@ impl Pipeline {
                     {
                         if let Some(extension) = signature_extension(&prefix) {
                             artifact.name = format!(
-                                "{}.{extension}",
+                                "\0{}.{extension}",
                                 artifact.scope.rsplit('-').next().unwrap_or("file")
                             );
                         }
                     }
                 }
+                // PAR2 rejects NUL in file descriptions. Until all sets are
+                // processed only a content match may claim a generated name.
                 if artifact.name.is_empty() {
-                    unknown += 1;
-                    artifact.name = format!("unknown-{}", artifact.scope);
+                    let position = artifact.scope.rsplit('-').next().unwrap_or("file");
+                    artifact.name = format!("\0{position}");
                 }
                 // Also when one of them is incomplete: what it lost can be the only difference.
                 if files.insert(artifact.name.clone(), artifact).is_some() {
@@ -2073,11 +2071,18 @@ impl Pipeline {
                 }
                 if !lost.is_empty() {
                     for member in set.files() {
-                        let Ok(name) = std::str::from_utf8(&member.name) else { continue };
-                        if let Some((posted, size, count)) = lost.get_mut(&name.to_ascii_lowercase()) {
+                        let Ok(name) = std::str::from_utf8(&member.name) else {
+                            continue;
+                        };
+                        if let Some((posted, size, count)) = lost.get_mut(&name.to_ascii_lowercase())
+                        {
                             *count += 1;
                             if posted != name || *size != member.length {
-                                return failed::unrepairable("download has missing or damaged files without usable recovery data", policy.retain_failed_output).map(|repair_failure| Verified::Unrepairable { repair_failure });
+                                return failed::unrepairable(
+                                    "download has missing or damaged files without usable recovery data",
+                                    policy.retain_failed_output,
+                                )
+                                .map(|repair_failure| Verified::Unrepairable { repair_failure });
                             }
                         }
                     }
@@ -2395,6 +2400,48 @@ impl Pipeline {
                 }
                 !left_out
             });
+            // Resolve temporary signature-derived names before checksum lists run, reserving
+            // every present, posted-alias, and PAR2-skipped name so fallback names cannot collide.
+            let mut reserved: BTreeSet<_> = files
+                .values()
+                .chain(&retained)
+                .map(|file| file.name.to_ascii_lowercase())
+                .chain(
+                    origins
+                        .values()
+                        .map(|origin| origin.name.to_ascii_lowercase()),
+                )
+                .chain(
+                    skipped
+                        .iter()
+                        .filter_map(|item| item.name().map(str::to_ascii_lowercase)),
+                )
+                .collect();
+            let mut renamed = BTreeMap::new();
+            let mut resolved = BTreeMap::new();
+            for (key, mut file) in files {
+                if let Some(preferred) = file.name.strip_prefix('\0') {
+                    let name = fallback_name(&file.scope, preferred, &mut reserved);
+                    file.name = name.clone();
+                    if key.starts_with('\0') {
+                        renamed.insert(key, name.clone());
+                        resolved.insert(name, file);
+                        continue;
+                    }
+                }
+                resolved.insert(key, file);
+            }
+            files = resolved;
+            for file in &mut retained {
+                if let Some(preferred) = file.name.strip_prefix('\0') {
+                    file.name = fallback_name(&file.scope, preferred, &mut reserved);
+                }
+            }
+            for (name, _) in &mut lenders {
+                if let Some(new) = renamed.get(name) {
+                    *name = new.clone();
+                }
+            }
             // A list can prove a download that PAR2 takes for a damaged copy of another file.
             let mut lists = checks::Lists::new()
                 .read(context, &files, &retained, &[], &origins, &described)
@@ -3192,17 +3239,28 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
 
     let (files, verify_only, covered, retained) = if pp == 0 {
-        let files = drop_copies(std::mem::take(&mut state.artifacts));
+        let mut files = drop_copies(std::mem::take(&mut state.artifacts));
         let mut names = BTreeSet::new();
-        if files.iter().any(|file| {
-            !file.complete
+        let mut reserved = BTreeSet::new();
+        for file in &files {
+            if !file.complete
                 || file.contradicted()
-                || !safe_name(&file.name)
-                || !names.insert(file.name.as_str())
-        }) {
-            return Err(error(
-                "download has missing or damaged files or invalid filenames",
-            ));
+                || (!file.name.is_empty()
+                    && (!safe_name(&file.name) || !names.insert(file.name.as_str())))
+            {
+                return Err(error(
+                    "download has missing or damaged files or invalid filenames",
+                ));
+            }
+            if !file.name.is_empty() {
+                reserved.insert(file.name.to_ascii_lowercase());
+            }
+        }
+        for file in &mut files {
+            if file.name.is_empty() {
+                let position = file.scope.rsplit('-').next().unwrap_or("file");
+                file.name = fallback_name(&file.scope, position, &mut reserved);
+            }
         }
         (files, false, BTreeSet::new(), Vec::new())
     } else {
@@ -4453,11 +4511,7 @@ fn manifest_key(scope: &str) -> String {
 }
 
 fn safe_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 240
-        && !name.contains(['/', '\\', ':'])
-        && !name.chars().any(char::is_control)
-        && !matches!(name, "." | "..")
+    SafeName::is_safe(name)
 }
 
 /// The exponents of the recovery slices that the name of a volume announces.
@@ -4500,14 +4554,14 @@ fn parity_key(name: &str, set: Option<[u8; 16]>) -> Option<String> {
         .or_else(|| parity_name(name).map(|base| format!("{HEADLESS}{base}")))
 }
 
-fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
-    if name.is_empty() || !name.contains('.') {
-        subject
+fn output_name<'a>(name: &'a ArticleName, subject: Option<&'a str>) -> &'a str {
+    match name.filename_str() {
+        Some(name) if name.contains('.') => name,
+        Some(name) => subject
             .and_then(subject_filename)
-            .filter(|hint| name.is_empty() || recognized_filename(hint))
-            .unwrap_or(name)
-    } else {
-        name
+            .filter(|hint| recognized_filename(hint))
+            .unwrap_or(name),
+        None => subject.and_then(subject_filename).unwrap_or(""),
     }
 }
 
@@ -4557,9 +4611,12 @@ fn drop_copies(mut downloads: Vec<Artifact>) -> Vec<Artifact> {
     downloads.retain(|file| {
         !file.complete
             || !file.checked
-            || file.crcs.as_ref().is_none_or(|staged| {
-                seen.insert((file.name.clone(), file.bytes, staged.etag.clone()))
-            })
+            || saved_names::keep_download(
+                &file.name,
+                file.bytes,
+                file.crcs.as_ref().map(|staged| staged.etag.as_str()),
+                &mut seen,
+            )
     });
     downloads
 }

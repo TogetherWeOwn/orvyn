@@ -25,6 +25,9 @@ impl ProofFixture {
     }
 }
 
+pub const YENC_FILENAME_MISMATCH: &str = "Articles in the same file have different yEnc filenames";
+pub const YENC_SIZE_MISMATCH: &str = "Articles in the same file declare different yEnc sizes";
+
 /// Callers request deferred volumes first. Returning a failure as step output
 /// prevents the workflow from retrying verification with the same inputs.
 pub fn plan_failure(err: nzb_par2::Error, retain: bool) -> nzb_par2::Result<String> {
@@ -57,6 +60,8 @@ pub fn safe_failure(message: &str) -> String {
         | "download has conflicting whole-file checksums"
         | "download has missing or damaged files or invalid filenames"
         | "download has missing or damaged files without usable recovery data"
+        | YENC_FILENAME_MISMATCH
+        | YENC_SIZE_MISMATCH
         | "PAR2 found damage outside its recoverable files"
         | "extracted PAR2 found damage outside its recoverable files"
         | "extracted PAR2 data is damaged and leaves files unchecked"
@@ -132,6 +137,7 @@ pub fn cause(message: &str) -> Option<&'static str> {
         "staged object changed after it was written" => "staged_object_changed",
         "download has conflicting whole-file checksums"
         | "download has missing or damaged files or invalid filenames" => "invalid_download",
+        YENC_FILENAME_MISMATCH | YENC_SIZE_MISMATCH => "yenc_mismatch",
         "PAR2 repair needs more recovery data" => "insufficient_recovery",
         "PAR2 found damage outside its recoverable files"
         | "extracted PAR2 found damage outside its recoverable files" => "uncovered_damage",

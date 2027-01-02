@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
+import { readArticleCount } from "./article-batch-response.mjs";
 import { migrate } from "./migrations.mjs";
 
 const root = new URL("../", import.meta.url);
@@ -131,7 +132,7 @@ export async function assertLaneAccount(wrangler) {
       });
       const reply = Buffer.from(await response.arrayBuffer());
       return [response.status, response.status === 200
-        && JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE())).articles.filter(Boolean).length];
+        && readArticleCount(response, reply)];
     };
     /// A batch's answer and the logins it took. An object can answer 429 while connections close.
     const attempt = async (...batch) => {
