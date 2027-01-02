@@ -353,10 +353,10 @@ Migration 0035 records when a proof pauses the queue. An operator pause, resume,
 
 The tag never expires. Resuming the queue does not clear it. If a run dies or reports a dispatch window cleanup failure, run `recover` for that run. If `preflight` finds an open window, it identifies the run by its tag, even when jobs are waiting.
 
-If a provider was deleted during a proof run so `recover` can no longer restore the saved settings, verify the live provider settings in the dashboard (or via `GET /api/settings`) to confirm the fixture host is removed and the intended production providers are configured. Once settings are confirmed, clear the stranded tag—and release `paused` only if this proof still owns an indefinite pause, preserving any operator pause—then wake the coordinator (for example, `POST /api?mode=rss_now`):
+If a provider was deleted during a proof run so `recover` can no longer restore the saved settings, stop the proof process first so no settings request remains in flight. Then verify the live provider settings in the dashboard (or via `GET /api/settings`) to confirm the fixture host is removed and the intended production providers are configured. Once settings are confirmed, clear the stranded tag using the Control Wrangler config (`--config workers/control/wrangler.toml`; add `--env staging` for staging)—and release `paused` only if this proof still owns an indefinite pause, preserving any operator pause—then wake the coordinator (for example, `POST /api?mode=rss_now`):
 
 ```sh
-wrangler d1 execute "$DATABASE_NAME" --remote --command \
+wrangler d1 execute DB --remote --config workers/control/wrangler.toml --command \
   "UPDATE queue_control
    SET dispatch_tag = NULL,
        paused = CASE WHEN paused = 1 AND pause_until IS NULL AND proof_pause_owner = '<tag>' THEN 0 ELSE paused END,
