@@ -12,6 +12,43 @@ pub enum Error {
     Checksum { expected: u32, actual: u32 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    Checksum,
+    Size,
+    Framing,
+    Name,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedArticle {
+    pub name: String,
+    pub body: Vec<u8>,
+    pub info: Decoded,
+}
+
+/// Decode a yEnc article and enforce the filename and whole-file size rules used for downloads.
+pub fn decode_article(article: &[u8], max_file_size: u64) -> Result<DecodedArticle, Rejection> {
+    let begin = begin(article).ok_or(Rejection::Framing)?;
+    let name = String::from_utf8_lossy(begin.filename().ok_or(Rejection::Name)?).into_owned();
+    if name.len() > 240
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+        || matches!(name.as_str(), "." | "..")
+    {
+        return Err(Rejection::Name);
+    }
+    let (body, info) = begin.decode_owned().map_err(|err| match err {
+        Error::Checksum { .. } => Rejection::Checksum,
+        Error::Size | Error::Output => Rejection::Size,
+        Error::Framing(_) => Rejection::Framing,
+    })?;
+    if info.file_size > max_file_size {
+        return Err(Rejection::Size);
+    }
+    Ok(DecodedArticle { name, body, info })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Decoded {
     pub bytes_written: usize,
@@ -522,5 +559,67 @@ mod tests {
         );
         let underflow = b"=ybegin size=2 name=x\nA\n=yend size=1";
         assert_eq!(decode(underflow, &mut output), Err(Error::Size));
+    }
+
+    #[test]
+    fn decode_article_classifies_each_rejection_reason() {
+        const MAX_FILE_SIZE: u64 = 1024;
+        // Byte 0x01 encoded in yEnc is (0x01 + 42) = 0x2b = '+'.
+        let valid = decode_article(
+            b"=ybegin size=1 name=sample.bin\n+\n=yend size=1\n",
+            MAX_FILE_SIZE,
+        )
+        .unwrap();
+        assert_eq!(valid.name, "sample.bin");
+        assert_eq!(valid.body, vec![1]);
+
+        let framing_cases: &[&[u8]] = &[
+            b"preamble only",
+            b"=ybegin size=1 name=sample.bin\n+\n",
+            b"=ybegin size=1 name=sample.bin\n=\n=yend size=1\n",
+            b"=ybegin part=1 size=2 name=sample.bin\n=ypart begin=1 end=3\n+\n=yend size=2\n",
+        ];
+        for case in framing_cases {
+            assert_eq!(
+                decode_article(case, MAX_FILE_SIZE).err(),
+                Some(Rejection::Framing)
+            );
+        }
+
+        let name_cases: &[&[u8]] = &[
+            b"=ybegin size=1\n+\n=yend size=1\n",
+            b"=ybegin size=1 name=../sample.bin\n+\n=yend size=1\n",
+            b"=ybegin size=1 name=dir:sample.bin\n+\n=yend size=1\n",
+            b"=ybegin size=1 name=..\n+\n=yend size=1\n",
+        ];
+        for case in name_cases {
+            assert_eq!(
+                decode_article(case, MAX_FILE_SIZE).err(),
+                Some(Rejection::Name)
+            );
+        }
+
+        let bad_crc = b"=ybegin size=1 name=sample.bin\n+\n=yend size=1 crc32=00000000\n";
+        assert_eq!(
+            decode_article(bad_crc, MAX_FILE_SIZE).err(),
+            Some(Rejection::Checksum)
+        );
+
+        let size_cases: &[&[u8]] = &[
+            b"=ybegin size=2 name=sample.bin\n+\n=yend size=1\n",
+            b"=ybegin size=1 name=sample.bin\n+\n=yend size=2\n",
+            b"=ybegin size=2000 name=sample.bin\n+\n=yend size=2000\n",
+        ];
+        for case in size_cases {
+            assert_eq!(
+                decode_article(case, MAX_FILE_SIZE).err(),
+                Some(Rejection::Size)
+            );
+        }
+
+        assert_eq!(
+            decode_article(b"=ybegin size=1 name=sample.bin\n+\n=yend size=1\n", 0).err(),
+            Some(Rejection::Size)
+        );
     }
 }

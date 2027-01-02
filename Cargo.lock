@@ -617,6 +617,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -1266,6 +1267,7 @@ name = "nzb-storage"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures-channel",
  "futures-executor",
  "futures-util",
  "hex",

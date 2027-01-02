@@ -2,12 +2,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     ops::AsyncFnOnce,
+    sync::Arc,
 };
 
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 
 use crate::{
-    multipart::{check_cancel, transfer, TransferWindow, MAX_PARTS},
+    multipart::{check_cancel, transfer, transfer_unsized, TransferWindow, MAX_PARTS},
     with_cleanup, CancellationToken, MultipartStore, Part, Result, StagingStore, StorageError,
     PART_SIZE,
 };
@@ -127,7 +128,8 @@ pub fn check_etag(staged: Option<&str>, found: &str) -> Result<()> {
 #[must_use]
 #[derive(Clone, Debug)]
 pub struct StagedArtifact {
-    key: String,
+    /// Shared with the job's entries. Thousands of long keys take megabytes.
+    key: Arc<str>,
     bytes: u64,
     etag: Option<String>,
 }
@@ -173,7 +175,7 @@ pub struct StagingJob<'a, B, J> {
     journal: &'a J,
     prefix: String,
     cancel: &'a CancellationToken,
-    entries: BTreeMap<String, Option<String>>,
+    entries: BTreeMap<Arc<str>, Option<String>>,
 }
 
 /// Run a job and clean up its temporary uploads and objects on success,
@@ -232,6 +234,10 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
     ) -> Result<Self> {
         let prefix = job_prefix(job_id)?;
         let entries = journal.pending(&prefix).await?;
+        let entries = entries
+            .into_iter()
+            .map(|(key, upload_id)| (key.into(), upload_id))
+            .collect();
         Ok(Self {
             store,
             journal,
@@ -243,23 +249,56 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
 
     pub fn artifact(&self, name: &str, bytes: u64) -> Result<StagedArtifact> {
         let key = format!("{}{name}", self.prefix);
-        if !matches!(self.entries.get(&key), Some(None)) {
+        let Some((key, None)) = self.entries.get_key_value(key.as_str()) else {
             return Err(StorageError::ForeignArtifact);
-        }
+        };
         Ok(StagedArtifact {
-            key,
+            key: key.clone(),
             bytes,
             etag: None,
         })
     }
 
+    /// Stages input whose length nobody knows yet, which takes memory for a whole part.
     pub async fn stage(
         &mut self,
         artifact_name: &str,
         input: impl Stream<Item = Result<Vec<u8>>>,
     ) -> Result<StagedArtifact> {
+        let (key, upload_id) = self.begin(artifact_name).await?;
+        let (bytes, etag) =
+            transfer_unsized(self.store, &key, &upload_id, input, self.cancel).await?;
+        self.record(&key, None).await?;
+        Ok(StagedArtifact { key, bytes, etag })
+    }
+
+    /// Fails when the input isn't `bytes` long. R2 takes the input while it is produced and may give up when nothing
+    /// arrives for minutes, so wait for a download before this and not inside `input`.
+    pub async fn stage_sized(
+        &mut self,
+        artifact_name: &str,
+        bytes: u64,
+        input: impl Stream<Item = Result<Vec<u8>>>,
+    ) -> Result<StagedArtifact> {
+        let (key, upload_id) = self.begin(artifact_name).await?;
+        let etag = transfer(
+            self.store,
+            &key,
+            &upload_id,
+            input,
+            bytes,
+            self.cancel,
+            TransferWindow::SERIAL,
+        )
+        .await?;
+        self.record(&key, None).await?;
+        Ok(StagedArtifact { key, bytes, etag })
+    }
+
+    /// Begins the upload of a new artifact and returns its key and upload ID.
+    async fn begin(&mut self, artifact_name: &str) -> Result<(Arc<str>, String)> {
         check_cancel(self.cancel)?;
-        let key = format!("{}{artifact_name}", self.prefix);
+        let key: Arc<str> = format!("{}{artifact_name}", self.prefix).into();
         if artifact_name.is_empty() || key.len() > 1024 {
             return Err(StorageError::InvalidKey);
         }
@@ -274,18 +313,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             self.record(&key, Some(upload_id)).await
         })
         .await?;
-        let (bytes, etag) = transfer(
-            self.store,
-            &key,
-            &upload_id,
-            input,
-            None,
-            self.cancel,
-            TransferWindow::SERIAL,
-        )
-        .await?;
-        self.record(&key, None).await?;
-        Ok(StagedArtifact { key, bytes, etag })
+        Ok((key, upload_id))
     }
 
     /// Stage an object of known size whose parts are produced independently,
@@ -305,14 +333,6 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         E: From<StorageError>,
         F: Future<Output = std::result::Result<String, E>>,
     {
-        check_cancel(self.cancel)?;
-        let key = format!("{}{artifact_name}", self.prefix);
-        if artifact_name.is_empty() || key.len() > 1024 {
-            return Err(StorageError::InvalidKey.into());
-        }
-        if self.entries.contains_key(&key) {
-            return Err(StorageError::DuplicateKey.into());
-        }
         if !(MIN_PART_SIZE..=PART_SIZE).contains(&part_size) {
             return Err(StorageError::Configuration("staging part size").into());
         }
@@ -321,13 +341,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             return Err(StorageError::PartLimit(MAX_PARTS).into());
         }
 
-        self.record(&key, None).await?;
-        check_cancel(self.cancel)?;
-        let store = self.store;
-        let upload_id = begin_recorded(store, &key, async |upload_id: &str| {
-            self.record(&key, Some(upload_id)).await
-        })
-        .await?;
+        let (key, upload_id) = self.begin(artifact_name).await?;
         let cancel = self.cancel;
         let parts: Vec<_> = stream::iter(0..count)
             .map(|index| {
@@ -389,9 +403,9 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             .await
     }
 
-    async fn record(&mut self, key: &str, upload_id: Option<&str>) -> Result<()> {
+    async fn record(&mut self, key: &Arc<str>, upload_id: Option<&str>) -> Result<()> {
         self.entries
-            .insert(key.into(), upload_id.map(str::to_owned));
+            .insert(key.clone(), upload_id.map(str::to_owned));
         self.journal.track(key, upload_id).await
     }
 }
@@ -425,7 +439,7 @@ impl StagedScopes {
         }
         Some(if matches!(self.entries.get(&key), Some(None)) {
             Ok(StagedArtifact {
-                key,
+                key: key.into(),
                 bytes,
                 etag: None,
             })
@@ -450,21 +464,22 @@ fn job_prefix(job_id: &str) -> Result<String> {
 async fn cleanup_entries(
     store: &impl StagingStore,
     journal: &impl CleanupJournal,
-    entries: BTreeMap<String, Option<String>>,
+    entries: BTreeMap<impl AsRef<str>, Option<String>>,
 ) -> Vec<StorageError> {
     let mut failures = Vec::new();
     for (key, upload_id) in entries {
+        let key = key.as_ref();
         let before = failures.len();
         if let Some(id) = upload_id {
-            if let Err(error) = store.abort(&key, &id).await {
+            if let Err(error) = store.abort(key, &id).await {
                 failures.push(error);
             }
         }
-        if let Err(error) = store.delete(&key).await {
+        if let Err(error) = store.delete(key).await {
             failures.push(error);
         }
         if failures.len() == before {
-            if let Err(error) = journal.forget(&key).await {
+            if let Err(error) = journal.forget(key).await {
                 failures.push(error);
             }
         }
@@ -496,7 +511,7 @@ async fn publish_to(
         return store.put_empty(key).await;
     }
     publish_multipart(store, key, journal, async |upload_id| {
-        transfer(store, key, upload_id, body, Some(bytes), cancel, window)
+        transfer(store, key, upload_id, body, bytes, cancel, window)
             .await
             .map(|_| ())
     })

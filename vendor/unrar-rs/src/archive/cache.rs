@@ -501,7 +501,7 @@ impl RarArchive {
                 .iter()
                 .map(|m| CachedMember {
                     name: m.file_header.name.clone(),
-                    name_raw: m.file_header.name_raw.clone(),
+                    name_raw: m.name_raw(),
                     unpacked_size: m.file_header.unpacked_size,
                     mtime_ns: encode_system_time(m.file_header.mtime),
                     ctime_ns: encode_system_time(m.file_header.ctime),

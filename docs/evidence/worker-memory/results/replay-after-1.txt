@@ -1,0 +1,28 @@
+lzma                         need  108.6 MB, wasm   87.6, js   21.0
+lzma, then a large one       need  108.6 MB, wasm   87.6, js   21.0
+chain                        need   77.5 MB, wasm   76.4, js    1.0
+chain, then a large one      need  105.9 MB, wasm   84.9, js   21.0
+ppmd                         need   89.7 MB, wasm   72.9, js   16.8
+ppmd, then a large one       need  103.0 MB, wasm   82.0, js   21.0
+catalog                      need  107.9 MB, wasm   87.0, js   21.0
+catalog, then a large one    need  107.9 MB, wasm   87.0, js   21.0
+rar5                         need  103.3 MB, wasm   86.6, js   21.0
+rar5, then a large one       need  103.3 MB, wasm   86.6, js   21.0
+rar4                         need  104.4 MB, wasm   83.4, js   21.0
+rar4, then a large one       need  104.4 MB, wasm   83.4, js   21.0
+members                      need  108.9 MB, wasm   87.9, js   21.0
+members, then a large one    need  108.9 MB, wasm   87.9, js   21.0
+zip                          need   46.7 MB, wasm   30.2, js   16.8
+zip, then a large one        need  105.8 MB, wasm   84.8, js   21.0
+tar                          need  106.6 MB, wasm   73.1, js   33.6
+tar, then a large one        need  106.6 MB, wasm   81.6, js   33.6
+intake                       need   62.3 MB, wasm   62.3, js    0.0
+intake, then a large one     need  104.3 MB, wasm   83.4, js   21.0
+mixed                        need  106.4 MB, wasm   85.4, js   21.0
+mixed, then a large one      need  106.4 MB, wasm   85.4, js   21.0
+rising                       need   98.8 MB, wasm   86.2, js   21.0
+rising, then a large one     need  103.1 MB, wasm   90.5, js   21.0
+sliced                       need   66.5 MB, wasm   58.1, js    8.4
+sliced, then a large one     need  104.4 MB, wasm   83.4, js   21.0
+everything in one isolate    need  110.7 MB, wasm   89.7, js   21.0
+the replay itself held at most  806.5 MB

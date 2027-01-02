@@ -4,9 +4,8 @@ use futures_util::{stream, StreamExt};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_core::checksum_lists::{Checksum, Claims, ListKind};
 use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
-use nzb_storage::{
-    RangeStore, StagedArtifact, StagedScopes, StorageError, MAX_RANGE_BYTES, PART_SIZE,
-};
+use nzb_storage::{RangeStore, StagedArtifact, StagedScopes, StorageError, PART_SIZE};
+use nzb_transport::workers::ByobReader;
 use serde::{Deserialize, Serialize};
 use worker::Result;
 
@@ -18,6 +17,8 @@ use crate::{error, output};
 
 const MAX_LIST_BYTES: u64 = 256 * 1024;
 const LIST_READS_IN_FLIGHT: usize = 2;
+/// A range is read in small pieces so it never sits in JavaScript as a whole.
+const SFV_READ: usize = 1024 * 1024;
 pub(super) const MAX_RANGE_SCAN_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const PREFIX_BYTES: usize = 16 * 1024;
 const MAX_EXTRACTED_PARITY_SETS: usize = 24;
@@ -698,14 +699,15 @@ pub(super) async fn sfv_crc(
     }
     let mut crc = crc32fast::Hasher::new();
     let mut generation = None;
-    for offset in (0..file.bytes).step_by(MAX_RANGE_BYTES) {
+    let mut buffer = vec![0; SFV_READ];
+    for offset in (0..file.bytes).step_by(PART_SIZE) {
         if context.cancel.is_cancelled() {
             return Err(error("SFV verification cancelled"));
         }
-        let length = (file.bytes - offset).min(MAX_RANGE_BYTES as u64) as usize;
-        let (object, bytes) = context
+        let length = (file.bytes - offset).min(part_size) as usize;
+        let (object, body) = context
             .store
-            .read_range_with_metadata(key, offset, length)
+            .open_range_with_metadata(key, offset, length)
             .await
             .map_err(storage_error)?;
         check_object(&object)?;
@@ -713,7 +715,15 @@ pub(super) async fn sfv_crc(
         if *generation.get_or_insert_with(|| version.clone()) != version {
             return Err(error("staged object changed during SFV verification"));
         }
-        crc.update(&bytes);
+        let mut reader = ByobReader::new(&body, SFV_READ as u32)?;
+        for read in (0..length).step_by(SFV_READ) {
+            let bytes = &mut buffer[..SFV_READ.min(length - read)];
+            reader.read_exact(bytes).await?;
+            crc.update(bytes);
+        }
+        if !reader.at_end().await? {
+            return Err(error("staged range is longer than requested"));
+        }
     }
     Ok(crc.finalize())
 }
