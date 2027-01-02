@@ -272,12 +272,7 @@ impl Pipeline {
                 let all_checked = |described: &[nzb_par2::File]| {
                     !described.is_empty()
                         && described.iter().all(|file| {
-                            checked.contains(&(
-                                directory,
-                                file.name.clone(),
-                                file.length,
-                                file.md5,
-                            ))
+                            checked.contains(&(directory, file.name.clone(), file.length, file.md5))
                         })
                 };
                 let set =
@@ -304,9 +299,9 @@ impl Pipeline {
                                     continue;
                                 }
                                 Ok(_)
-                                | Err(
-                                    nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_),
-                                ) => return damaged(),
+                                | Err(nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_)) => {
+                                    return damaged()
+                                }
                                 Err(err) => return Err(error(err.to_string())),
                             }
                         }
@@ -327,9 +322,9 @@ impl Pipeline {
                                     continue;
                                 }
                                 Ok(_)
-                                | Err(
-                                    nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_),
-                                ) => return damaged(),
+                                | Err(nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_)) => {
+                                    return damaged()
+                                }
                                 Err(err) => return Err(error(err.to_string())),
                             }
                         }
