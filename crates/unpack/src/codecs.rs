@@ -563,6 +563,7 @@ fn seven_zip_error(error: sevenz_rust2::Error) -> Error {
 }
 
 fn open_zip(reader: Reader) -> Result<(ZipArchive<split_zip::Normalized>, split_zip::Names, u64)> {
+    reader.set_catalog_budget(Some((64 * 1024, 16 * 1024 * 1024)))?;
     let (reader, mut names) = split_zip::normalize(reader)?;
     let body_limit = reader.body_limit;
     let archive = ZipArchive::new(reader).map_err(zip_error)?;
@@ -647,7 +648,9 @@ pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<St
 }
 
 fn zip(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
+    let reader_budget = reader.clone();
     let (mut archive, mut names, _) = open_zip(reader)?;
+    reader_budget.set_catalog_budget(None)?;
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
         let Some(path) = names.check(&entry)? else {
