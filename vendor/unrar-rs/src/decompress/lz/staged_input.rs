@@ -1,7 +1,7 @@
 //! Fixed-capacity input staging with a zeroed readable tail.
 
-/// Logical input capacity, in bytes.
-pub const LOGICAL_CAPACITY: usize = 4 * 1024 * 1024;
+/// Logical input capacity, in bytes. The Worker's reader holds 4 MiB of its own behind this.
+pub const LOGICAL_CAPACITY: usize = 512 * 1024;
 
 /// Bytes kept readable after the logical input and always maintained as zero.
 pub const ZERO_TAIL: usize = 1024;

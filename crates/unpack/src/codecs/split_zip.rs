@@ -4,6 +4,10 @@ use crate::{input::Reader, Error, Result, MAX_ENTRIES};
 
 const CENTRAL_LIMIT: u64 = 8 * 1024 * 1024;
 const DIRECTORY_BUFFER_BYTES: usize = 64 * 1024;
+/// The ZIP64 field that an entry gets when its volume starts beyond 4 GiB.
+const OFFSET_FIELD_BYTES: usize = 4 + 8;
+/// The ZIP64 end record, its locator and the end record.
+const END_BYTES: usize = 56 + 20 + 22;
 const EOCD: &[u8; 4] = b"PK\x05\x06";
 const ZIP64_END: &[u8; 4] = b"PK\x06\x06";
 const ZIP64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
@@ -47,7 +51,9 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
         });
     }
     reader.seek(SeekFrom::Start(end.offset))?;
-    let mut directory = Vec::with_capacity(end.size as usize);
+    let mut directory = Vec::with_capacity(
+        end.size as usize + end.entries as usize * OFFSET_FIELD_BYTES + END_BYTES,
+    );
     let mut scan = BufReader::with_capacity(DIRECTORY_BUFFER_BYTES, reader.by_ref().take(end.size));
     let mut remaining = end.size;
     for _ in 0..end.entries {

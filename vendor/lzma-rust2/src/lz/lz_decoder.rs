@@ -77,9 +77,8 @@ impl LzDecoder {
     /// Grows the preset buffer to the dictionary size on first use.
     /// Returns an out of memory error if reservation fails.
     ///
-    /// The window is not allocated up front: it grows with the decoded data (see
-    /// [`Self::grow_to`]), so memory follows the output rather than the dictionary size
-    /// declared in the stream header. Bytes never written read as zero either way.
+    /// The window is allocated when the first byte is decoded (see [`Self::grow_to`]).
+    /// Bytes never written read as zero either way.
     pub(crate) fn ensure_capacity(&mut self) -> crate::Result<()> {
         if self.allocated {
             return Ok(());
@@ -91,8 +90,7 @@ impl LzDecoder {
         Ok(())
     }
 
-    /// Makes `buf[..len]` addressable, growing the window geometrically (zero-filled),
-    /// never past `buf_size`.
+    /// Makes `buf[..len]` addressable by allocating the whole zero-filled window.
     #[inline]
     fn grow_to(&mut self, len: usize) -> crate::Result<()> {
         #[cfg(feature = "std")]
@@ -107,16 +105,13 @@ impl LzDecoder {
 
     #[cold]
     fn grow_slow(&mut self, len: usize) -> crate::Result<()> {
-        const MIN_GROWTH: usize = 64 * 1024;
-        let target = len
-            .max(self.buf.len().saturating_mul(2))
-            .max(MIN_GROWTH)
-            .min(self.buf_size);
-        debug_assert!(target >= len);
+        debug_assert!(self.buf_size >= len);
+        // WebAssembly memory never shrinks, so growing in steps would keep the
+        // space of every smaller window as well.
         self.buf
-            .try_reserve_exact(target - self.buf.len())
+            .try_reserve_exact(self.buf_size - self.buf.len())
             .map_err(|_| error_out_of_memory("dictionary allocation too large"))?;
-        self.buf.resize(target, 0);
+        self.buf.resize(self.buf_size, 0);
         Ok(())
     }
 
