@@ -80,6 +80,8 @@ const LIMITED: &str = "limited";
 const SOCKETS_OPEN: u64 = 1 << 32;
 /// Marks a real cooldown 503 reply so report callers do not retry it as a runtime error.
 const COOLDOWN: &str = "x-provider-cooldown";
+/// Marks a 500 settings-error reply whose versioned report was already handled (not retryable).
+const REPORT_HANDLED: &str = "x-provider-report-handled";
 /// Storage key of the cooldown after a connection limit, which holds back every account.
 const RETRY_AFTER: &str = "retry_after";
 /// How long a connection limit counts, as a cooldown or as a lower cap.
@@ -1232,6 +1234,7 @@ impl ProviderConnections {
                 match settings.await {
                     Ok(Some(_)) => {
                         lowered = self.lower(cap_connections, limited) && open;
+                        storage.put(LIMITED, self.limited.get()).await?;
                         scope = (!lowered).then_some(LimitScope::Host);
                     }
                     Ok(None) => {
@@ -1255,7 +1258,7 @@ impl ProviderConnections {
                 )
                 .await;
             lowered = limited != 0 && matches!(reply, Ok(()) | Err(READ_ALONE | 429));
-            if !matches!(reply, Ok(()) | Err(409 | READ_ALONE | 429 | 503)) {
+            if !matches!(reply, Ok(()) | Err(204 | 409 | READ_ALONE | 429 | 503)) {
                 observability::note("provider_failure_report_lost");
             }
         }
@@ -1410,12 +1413,14 @@ impl ProviderConnections {
                 .await?
                 .filter(|(_, until)| *until > worker::Date::now().as_millis())
                 .unwrap_or_default();
-            self.saved.set(Some(saved));
-            self.leases.replace(shards::Leases::restore(saved));
-            self.limited.set(limited);
-            self.sockets_open.set(saved & SOCKETS_OPEN != 0);
-            if self.sockets_open.get() {
-                self.settle();
+            if self.saved.get().is_none() {
+                self.saved.set(Some(saved));
+                self.leases.replace(shards::Leases::restore(saved));
+                self.limited.set(limited);
+                self.sockets_open.set(saved & SOCKETS_OPEN != 0);
+                if self.sockets_open.get() {
+                    self.settle();
+                }
             }
         }
         Ok(())
@@ -1643,10 +1648,13 @@ impl ProviderConnections {
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
         // Send retryable reports to `/lease-report`, which older original objects reject
         // with 404 before applying anything. Retry once on transport or generic 5xx failure with
-        // the same identity; never retry an application cooldown 503. On 404, fall back once to
-        // `/lease` without retrying so an older handler never applies the same report twice.
+        // the same identity; never retry an application cooldown 503 or a handled settings-error 500.
+        // On 404, fall back once to `/lease` without retrying so an older handler never applies
+        // the same report twice.
         let is_app_reply = |reply: &Response| {
-            reply.status_code() < 500 || reply.headers().has(COOLDOWN).unwrap_or(false)
+            reply.status_code() < 500
+                || reply.headers().has(COOLDOWN).unwrap_or(false)
+                || reply.headers().has(REPORT_HANDLED).unwrap_or(false)
         };
         let send = |route| provider_object(&self.env, server, route, &body, 0);
         let fallback_legacy = || async {
@@ -1684,6 +1692,9 @@ impl ProviderConnections {
                 // Only for the answer to this batch, because the next lease tells.
                 self.limited
                     .set((0, worker::Date::now().as_millis() + shards::LEASE_MS));
+            }
+            if reply.headers().has(REPORT_HANDLED).unwrap_or(false) {
+                return Err(204);
             }
             return Err(reply.status_code());
         }
@@ -1777,7 +1788,9 @@ impl ProviderConnections {
                         }
                     }
                 }
-                return Err(err);
+                let mut response = Response::error(err.to_string(), 500)?;
+                response.headers_mut().set(REPORT_HANDLED, "1")?;
+                return Ok(response);
             }
             Err(err) => (
                 config::ArticleSettings::remembered(request.snapshot.as_deref()),
@@ -1845,7 +1858,8 @@ impl ProviderConnections {
             None
         };
         let claim_report = if !duplicate { request.report } else { None };
-        let lowered = active && limited != 0 && {
+        let cap_checked = active && limited != 0;
+        let lowered = cap_checked && {
             // The lease may be for more connections than the object has.
             let mut leases = self.leases.borrow_mut();
             leases.grant(request.shard, 0, request.holding, request.cap, 0);
@@ -1853,9 +1867,10 @@ impl ProviderConnections {
             self.lower(request.cap, limited)
         };
         let recorded = async {
-            if lowered {
+            if cap_checked {
                 storage.put(LIMITED, self.limited.get()).await?;
-            } else {
+            }
+            if !lowered {
                 keys.record(&storage, &live.policy, failure, scope).await?;
             }
             if let (Some(id), Some(key)) = (claim_report, reported_key.as_deref()) {
@@ -1865,7 +1880,7 @@ impl ProviderConnections {
         }
         .await;
         if let Err(write_err) = recorded {
-            if !lowered {
+            if !cap_checked {
                 if let Some(prev) = prev_report {
                     reported_slot.set(prev);
                 }
