@@ -2394,6 +2394,43 @@ impl Pipeline {
                 }
                 !left_out
             });
+            // Resolve temporary signature-derived names before checksum lists run, reserving
+            // every present and PAR2-skipped name so fallback names cannot collide with them.
+            let mut reserved: BTreeSet<_> = files
+                .values()
+                .chain(&retained)
+                .map(|file| file.name.to_ascii_lowercase())
+                .chain(
+                    skipped
+                        .iter()
+                        .filter_map(|item| item.name().map(str::to_ascii_lowercase)),
+                )
+                .collect();
+            let mut renamed = BTreeMap::new();
+            let mut resolved = BTreeMap::new();
+            for (key, mut file) in files {
+                if let Some(preferred) = file.name.strip_prefix('\0') {
+                    let name = fallback_name(&file.scope, preferred, &mut reserved);
+                    file.name = name.clone();
+                    if key.starts_with('\0') {
+                        renamed.insert(key, name.clone());
+                        resolved.insert(name, file);
+                        continue;
+                    }
+                }
+                resolved.insert(key, file);
+            }
+            files = resolved;
+            for file in &mut retained {
+                if let Some(preferred) = file.name.strip_prefix('\0') {
+                    file.name = fallback_name(&file.scope, preferred, &mut reserved);
+                }
+            }
+            for (name, _) in &mut lenders {
+                if let Some(new) = renamed.get(name) {
+                    *name = new.clone();
+                }
+            }
             // A list can prove a download that PAR2 takes for a damaged copy of another file.
             let mut lists = checks::Lists::new()
                 .read(context, &files, &retained, &[], &origins, &described)
@@ -2485,20 +2522,6 @@ impl Pipeline {
             // What lent its blocks is published as it came, but not unpacked: an archive with damage
             // would fail.
             retained.extend(stand_in::copies(&lent, proven, &origins, &mut files));
-            let mut reserved: BTreeSet<_> = files
-                .values()
-                .chain(&retained)
-                .map(|file| file.name.to_ascii_lowercase())
-                .collect();
-            for file in files.values_mut().chain(&mut retained) {
-                if let Some(preferred) = file.name.strip_prefix('\0') {
-                    file.name = fallback_name(&file.scope, preferred, &mut reserved);
-                }
-            }
-            let files: BTreeMap<_, _> = files
-                .into_values()
-                .map(|file| (file.name.clone(), file))
-                .collect();
             // Without PAR2, only unpacking checks the archives, also those that a list proves.
             let (verified, unchecked): (Vec<_>, Vec<_>) = files
                 .into_values()
