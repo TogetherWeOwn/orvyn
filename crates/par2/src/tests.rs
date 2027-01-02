@@ -2147,11 +2147,42 @@ fn accounts_for_volume(intact: Vec<u8>, volume: Vec<u8>, gaps: &[(u64, u64)], cr
 
 fn accounts_for_named(
     intact: Vec<u8>,
-    mut volume: Vec<u8>,
+    volume: Vec<u8>,
     gaps: &[(u64, u64)],
     crc32: Option<u32>,
     exponent: Option<u32>,
 ) -> bool {
+    accounts_for_counted(intact, volume, gaps, crc32, exponent).0
+}
+
+fn accounts_for_counted(
+    intact: Vec<u8>,
+    mut volume: Vec<u8>,
+    gaps: &[(u64, u64)],
+    crc32: Option<u32>,
+    exponent: Option<u32>,
+) -> (bool, usize) {
+    struct CountingExecutor<'a, S> {
+        inner: InlineExecutor<'a, S>,
+        bytes: std::cell::Cell<usize>,
+    }
+
+    impl<S: RangeStore + nzb_storage::MultipartStore> StripeExecutor for CountingExecutor<'_, S> {
+        async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>> {
+            let out = self.inner.execute(job, cancel).await?;
+            self.bytes.set(self.bytes.get() + out.len());
+            Ok(out)
+        }
+
+        async fn copy_part(
+            &self,
+            job: PartJob,
+            cancel: &CancellationToken,
+        ) -> Result<(String, Option<u32>)> {
+            self.inner.copy_part(job, cancel).await
+        }
+    }
+
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
     let (first, _) = two_files();
@@ -2160,6 +2191,7 @@ fn accounts_for_named(
     }
     let whole = crc32fast::hash(&intact);
     let mut result = false;
+    let mut computed_bytes = 0;
     futures_executor::block_on(run_job(
         &storage,
         &storage,
@@ -2183,6 +2215,10 @@ fn accounts_for_named(
                 .await
                 .unwrap();
             let plan = verified.repair_plan().unwrap();
+            let executor = CountingExecutor {
+                inner: InlineExecutor(&storage),
+                bytes: std::cell::Cell::new(0),
+            };
             // The intact volume is in the list too: one volume does not decide for another.
             let damaged = |volume, gaps: &[(u64, u64)]| Damaged {
                 volume,
@@ -2192,7 +2228,7 @@ fn accounts_for_named(
             };
             let proven = plan
                 .accounts_for(
-                    &InlineExecutor(&storage),
+                    &executor,
                     &storage,
                     &[damaged(1, gaps), damaged(0, &[])],
                     &cancel,
@@ -2201,11 +2237,52 @@ fn accounts_for_named(
                 .unwrap();
             assert!(proven[1]);
             result = proven[0];
+            computed_bytes = executor.bytes.get();
             Ok(())
         },
     ))
     .unwrap();
-    result
+    (result, computed_bytes)
+}
+
+#[test]
+fn accounts_for_tries_volume_name_exponent_before_other_starts() {
+    let (first, second) = two_files();
+    let parity = two_file_parity(400, &first, &second);
+    let size = parity.len() as u64;
+    let slice = size - 2 * 468;
+    // Strip the slice header (including its exponent) from a one-slice volume so only the name hints it.
+    let single = parity[..slice as usize + 468].to_vec();
+    let whole = crc32fast::hash(&single);
+    let gap = (slice, slice + 80);
+
+    let (ok_hint, hint_bytes) =
+        accounts_for_counted(parity.clone(), single.clone(), &[gap], Some(whole), Some(0));
+    assert!(ok_hint);
+    assert_eq!(
+        hint_bytes, 400,
+        "right name exponent must compute only one 400-byte slice"
+    );
+
+    let (ok_wrong, wrong_bytes) = accounts_for_counted(
+        parity.clone(),
+        single.clone(),
+        &[gap],
+        Some(whole),
+        Some(99),
+    );
+    assert!(ok_wrong);
+    assert!(
+        wrong_bytes > 400,
+        "wrong name exponent must fall back to other starts"
+    );
+
+    let (ok_none, none_bytes) = accounts_for_counted(parity, single, &[gap], Some(whole), None);
+    assert!(ok_none);
+    assert!(
+        none_bytes > 400,
+        "missing name exponent must fall back to other starts"
+    );
 }
 
 fn two_files() -> (Vec<u8>, Vec<u8>) {

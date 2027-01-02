@@ -36,6 +36,10 @@ impl Skipped {
             checksum: block_size.and_then(|size| file.checksum(size)),
         }
     }
+
+    pub(super) fn name(&self) -> Option<&str> {
+        std::str::from_utf8(&self.file.name).ok()
+    }
 }
 
 /// Only a checksum of the whole file proves that a download is a described file. Two files can have the

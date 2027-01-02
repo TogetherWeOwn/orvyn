@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
+import { readArticleCount } from "./article-batch-response.mjs";
 import { migrate } from "./migrations.mjs";
 
 const root = new URL("../", import.meta.url);
@@ -122,7 +123,7 @@ export async function assertStoppedLogin(wrangler) {
         });
         const reply = Buffer.from(await response.arrayBuffer());
         return [response.status, response.status === 200
-          && JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE())).articles.filter(Boolean).length];
+          && readArticleCount(response, reply)];
       };
       const logins = (from = 0) => events.slice(from).filter((event) => event !== "closed");
       // An answer and the logins it took. The object can answer 429 until old connections closed.

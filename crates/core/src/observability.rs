@@ -96,12 +96,46 @@ pub struct Par2RecoveryDispatch {
     pub selected_volumes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArticleRejection {
+    Checksum,
+    Size,
+    Framing,
+    Name,
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
-#[derive(Serialize)]
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default, Serialize)]
 pub struct ArticleBatchOutcome {
     pub missing: usize,
     pub provider_errors: usize,
     pub rejected_yenc: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rejected_checksum: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rejected_size: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rejected_framing: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rejected_name: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl ArticleBatchOutcome {
+    pub fn record_rejection(&mut self, reason: ArticleRejection) {
+        self.rejected_yenc += 1;
+        match reason {
+            ArticleRejection::Checksum => self.rejected_checksum += 1,
+            ArticleRejection::Size => self.rejected_size += 1,
+            ArticleRejection::Framing => self.rejected_framing += 1,
+            ArticleRejection::Name => self.rejected_name += 1,
+        }
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -221,6 +255,7 @@ mod tests {
                 missing,
                 rejected_yenc,
                 provider_errors,
+                ..ArticleBatchOutcome::default()
             };
             assert_eq!(
                 level(class, Some(&outcome)),
@@ -232,6 +267,39 @@ mod tests {
         assert_eq!(level(error_class(429), None), Some("error"));
         assert_eq!(level(error_class(500), None), Some("error"));
         assert_eq!(level(error_class(200), None), Some("log"));
+    }
+
+    #[test]
+    fn article_batch_records_numeric_rejection_reasons_compatibly() {
+        let mut outcome = ArticleBatchOutcome::default();
+        outcome.record_rejection(ArticleRejection::Checksum);
+        outcome.record_rejection(ArticleRejection::Size);
+        outcome.record_rejection(ArticleRejection::Framing);
+        outcome.record_rejection(ArticleRejection::Name);
+        outcome.record_rejection(ArticleRejection::Checksum);
+        assert_eq!(
+            serde_json::to_value(&outcome).unwrap(),
+            json!({
+                "missing": 0,
+                "provider_errors": 0,
+                "rejected_yenc": 5,
+                "rejected_checksum": 2,
+                "rejected_size": 1,
+                "rejected_framing": 1,
+                "rejected_name": 1,
+            })
+        );
+        let mut single = ArticleBatchOutcome::default();
+        single.record_rejection(ArticleRejection::Framing);
+        assert_eq!(
+            serde_json::to_value(&single).unwrap(),
+            json!({
+                "missing": 0,
+                "provider_errors": 0,
+                "rejected_yenc": 1,
+                "rejected_framing": 1,
+            })
+        );
     }
 
     #[test]
