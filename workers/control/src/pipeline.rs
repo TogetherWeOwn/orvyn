@@ -1999,17 +1999,47 @@ impl Pipeline {
                         if !proven.contains(&id) {
                             continue;
                         }
-                        let files =
-                            RecoverySet::described(&context.store, id, &staged, &context.cancel)
-                                .await
-                                .map_err(|err| error(err.to_string()))?;
-                        skipped.extend(files.iter().map(|file| Skipped::new(file, None)));
-                        continue;
+                        match RecoverySet::described(&context.store, id, &staged, &context.cancel)
+                            .await
+                        {
+                            Ok(files) => {
+                                skipped.extend(files.iter().map(|file| Skipped::new(file, None)));
+                                continue;
+                            }
+                            Err(
+                                err @ (nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_)),
+                            ) => {
+                                return failed::unrepairable(err, policy.retain_failed_output)
+                                    .map(|repair_failure| Verified::Unrepairable {
+                                        repair_failure,
+                                    });
+                            }
+                            Err(err) => return Err(error(err.to_string())),
+                        }
                     }
                     Err(nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_))
                         if matches!(wanted, Group::Further(_)) =>
                     {
-                        continue;
+                        let Group::Further(id) = *wanted else {
+                            unreachable!();
+                        };
+                        match RecoverySet::described(&context.store, id, &staged, &context.cancel)
+                            .await
+                        {
+                            Ok(files) => {
+                                skipped.extend(files.iter().map(|file| Skipped::new(file, None)));
+                                continue;
+                            }
+                            Err(
+                                err @ (nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_)),
+                            ) => {
+                                return failed::unrepairable(err, policy.retain_failed_output)
+                                    .map(|repair_failure| Verified::Unrepairable {
+                                        repair_failure,
+                                    });
+                            }
+                            Err(err) => return Err(error(err.to_string())),
+                        }
                     }
                     Err(err @ nzb_par2::Error::Invalid("conflicting file descriptions")) => {
                         return failed::unrepairable(err, policy.retain_failed_output)

@@ -130,16 +130,27 @@ impl Arrivals {
                 continue;
             }
             let verified = self.verified.get(&(file.length, file.md5));
-            let source = found
+            let Some(source) = found
                 .first()
                 .or_else(|| files.get(verified?.as_ref()?))
-                .cloned();
-            let name = std::str::from_utf8(&file.name)
-                .ok()
-                .filter(|name| safe_name(name));
-            let (Some(source), Some(name)) = (source, name) else {
+                .cloned()
+            else {
                 return Ok(None);
             };
+            let Some(name) = std::str::from_utf8(&file.name)
+                .ok()
+                .filter(|name| safe_name(name))
+            else {
+                continue;
+            };
+            // Output filenames and archive volumes are case-insensitively unique, so an unused
+            // set cannot publish a copy that collides with a file that is already present.
+            if files
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
             covered.insert(name.to_owned());
             let copy = Artifact {
                 name: name.to_owned(),

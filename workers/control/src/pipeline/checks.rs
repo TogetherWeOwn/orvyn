@@ -269,31 +269,69 @@ impl Pipeline {
                             .filter_map(|lender| lender.volume.as_ref()),
                     )
                     .collect::<Vec<_>>();
+                let all_checked = |described: &[nzb_par2::File]| {
+                    !described.is_empty()
+                        && described.iter().all(|file| {
+                            checked.contains(&(
+                                directory,
+                                file.name.clone(),
+                                file.length,
+                                file.md5,
+                            ))
+                        })
+                };
                 let set =
                     match RecoverySet::read_set(&context.store, *id, &volumes, &context.cancel)
                         .await
                     {
                         Ok(set) => set,
                         Err(nzb_par2::Error::MissingIndex(_)) => {
-                            let files = RecoverySet::described(
+                            match RecoverySet::described(
                                 &context.store,
                                 *id,
                                 &volumes,
                                 &context.cancel,
                             )
                             .await
-                            .map_err(|err| error(err.to_string()))?;
-                            // Without a Main packet, a volume is of no use for the check.
-                            if further
-                                && !unled.contains(&(directory.clone(), *id))
-                                && files.iter().all(known)
                             {
-                                continue;
+                                // Without a Main packet, a volume is of no use for the check.
+                                Ok(files)
+                                    if further
+                                        && (all_checked(&files)
+                                            || !unled.contains(&(directory.clone(), *id))
+                                                && files.iter().all(known)) =>
+                                {
+                                    continue;
+                                }
+                                Ok(_)
+                                | Err(
+                                    nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_),
+                                ) => return damaged(),
+                                Err(err) => return Err(error(err.to_string())),
                             }
-                            return damaged();
                         }
                         Err(nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_)) if further => {
-                            continue;
+                            match RecoverySet::described(
+                                &context.store,
+                                *id,
+                                &volumes,
+                                &context.cancel,
+                            )
+                            .await
+                            {
+                                Ok(files)
+                                    if all_checked(&files)
+                                        || !unled.contains(&(directory.clone(), *id))
+                                            && files.iter().all(known) =>
+                                {
+                                    continue;
+                                }
+                                Ok(_)
+                                | Err(
+                                    nzb_par2::Error::Invalid(_) | nzb_par2::Error::Limit(_),
+                                ) => return damaged(),
+                                Err(err) => return Err(error(err.to_string())),
+                            }
                         }
                         Err(err) => return Err(error(err.to_string())),
                     };

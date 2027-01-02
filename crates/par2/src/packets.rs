@@ -264,11 +264,19 @@ fn after(
         .take_while(move |pair| pair.0 == packet)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Full,
+    FindMain,
+    Described,
+}
+
 #[derive(Default)]
 struct Index {
     id: Option<Digest>,
     main: Option<Main>,
     files: BTreeMap<Digest, File>,
+    described: Vec<File>,
     checksums: BTreeMap<Digest, Vec<SliceChecksum>>,
     slice_count: usize,
     creator: Option<Vec<u8>>,
@@ -316,7 +324,10 @@ impl<'a> RecoverySet<'a> {
         let mut unread = None;
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::new(store, volume);
-            match index.read_volume(&mut reader, number, cancel, true).await {
+            match index
+                .read_volume(&mut reader, number, cancel, ReadMode::FindMain)
+                .await
+            {
                 Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
                     unread = Some(error);
                 }
@@ -335,7 +346,9 @@ impl<'a> RecoverySet<'a> {
                 let mut reader = first_reader
                     .take()
                     .unwrap_or_else(|| Window::new(store, volume));
-                let result = index.read_volume(&mut reader, number, cancel, false).await;
+                let result = index
+                    .read_volume(&mut reader, number, cancel, ReadMode::Full)
+                    .await;
                 match result {
                     Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
                         index.layouts.push(Vec::new());
@@ -365,7 +378,10 @@ impl<'a> RecoverySet<'a> {
         for volume in volumes {
             let mut index = Index::default();
             let mut reader = Window::new(store, volume);
-            match index.read_volume(&mut reader, 0, cancel, true).await {
+            match index
+                .read_volume(&mut reader, 0, cancel, ReadMode::FindMain)
+                .await
+            {
                 Ok(()) if index.main.is_some() => return Ok(index.id),
                 Err(error @ Error::Storage(StorageError::Cancelled)) => return Err(error),
                 Err(error) if !matches!(result, Err(Error::Storage(_))) => result = Err(error),
@@ -375,7 +391,8 @@ impl<'a> RecoverySet<'a> {
         result
     }
 
-    /// The files that the intact packets of a set describe, also when the set has no Main packet.
+    /// The files that the intact file description packets of a set describe, also when the set has
+    /// no Main packet or is refused for another reason.
     pub async fn described(
         store: &impl RangeStore,
         id: Digest,
@@ -389,10 +406,10 @@ impl<'a> RecoverySet<'a> {
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::new(store, volume);
             index
-                .read_volume(&mut reader, number, cancel, false)
+                .read_volume(&mut reader, number, cancel, ReadMode::Described)
                 .await?;
         }
-        Ok(index.files.into_values().collect())
+        Ok(index.described)
     }
 
     pub fn id(&self) -> Digest {
@@ -459,7 +476,7 @@ impl Index {
         reader: &mut Window<'_, impl RangeStore>,
         volume: usize,
         cancel: &CancellationToken,
-        find_main: bool,
+        mode: ReadMode,
     ) -> Result<()> {
         let size = reader.artifact.bytes();
         let mut parts: Vec<Part> = Vec::new();
@@ -484,7 +501,9 @@ impl Index {
                 continue;
             }
             let packet_type: &[u8; 16] = &array_at(&header, 48);
-            if find_main && packet_type != MAIN {
+            if mode == ReadMode::FindMain && packet_type != MAIN
+                || mode == ReadMode::Described && packet_type != FILE_DESC
+            {
                 continue;
             }
             let start = candidate + HEADER as u64;
@@ -562,11 +581,17 @@ impl Index {
             match packet_type {
                 MAIN => {
                     self.add_main(set_id, &body)?;
-                    if find_main {
+                    if mode == ReadMode::FindMain {
                         return Ok(());
                     }
                 }
-                FILE_DESC => self.add_file(&body)?,
+                FILE_DESC => {
+                    if mode == ReadMode::Described {
+                        self.add_described(&body)?;
+                    } else {
+                        self.add_file(&body)?;
+                    }
+                }
                 IFSC => self.add_checksums(&body)?,
                 CREATOR => {
                     self.creator
@@ -616,7 +641,7 @@ impl Index {
         Ok(())
     }
 
-    fn add_file(&mut self, body: &[u8]) -> Result<()> {
+    fn parse_file(body: &[u8]) -> Result<File> {
         if body.len() <= 56 {
             return Err(Error::Invalid("file description length"));
         }
@@ -628,15 +653,19 @@ impl Index {
         if Md5::digest(&body[32..56 + name.len()])[..] != id {
             return Err(Error::Invalid("file description ID"));
         }
-        let file = File {
+        Ok(File {
             id,
             name: String::from_utf8_lossy(name).into_owned().into_bytes(),
             length: u64_at(body, 48),
             md5: array_at(body, 16),
             first_16k_md5: array_at(body, 32),
             slices: Vec::new(),
-        };
-        if let Some(old) = self.files.get(&id) {
+        })
+    }
+
+    fn add_file(&mut self, body: &[u8]) -> Result<()> {
+        let file = Self::parse_file(body)?;
+        if let Some(old) = self.files.get(&file.id) {
             if old != &file {
                 return Err(Error::Invalid("conflicting file descriptions"));
             }
@@ -645,7 +674,19 @@ impl Index {
         if self.files.len() == MAX_FILES {
             return Err(Error::Limit("file descriptions"));
         }
-        self.files.insert(id, file);
+        self.files.insert(file.id, file);
+        Ok(())
+    }
+
+    fn add_described(&mut self, body: &[u8]) -> Result<()> {
+        let file = Self::parse_file(body)?;
+        if self.described.contains(&file) {
+            return Ok(());
+        }
+        if self.described.len() == MAX_FILES {
+            return Err(Error::Limit("file descriptions"));
+        }
+        self.described.push(file);
         Ok(())
     }
 

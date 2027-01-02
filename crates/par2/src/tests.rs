@@ -371,6 +371,88 @@ fn one_volume_can_hold_two_sets_and_a_set_without_a_main_packet() {
     .unwrap();
 }
 
+#[test]
+fn described_reads_refused_sets_and_rejects_malformed_file_descriptions() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "refused-described",
+        &cancel,
+        async |job| {
+            let extra = b"extra file bytes";
+            let extra_md5: [u8; 16] = <md5::Md5 as md5::Digest>::digest(extra).into();
+            let extra_len = (extra.len() as u64).to_le_bytes();
+            let extra_name = b"extra.bin\0\0\0";
+            let file_id: [u8; 16] = <md5::Md5 as md5::Digest>::digest(
+                [extra_md5.as_slice(), &extra_len, b"extra.bin"].concat(),
+            )
+            .into();
+            let mut desc_a = Vec::new();
+            desc_a.extend_from_slice(&file_id);
+            desc_a.extend_from_slice(&extra_md5);
+            desc_a.extend_from_slice(&extra_md5);
+            desc_a.extend_from_slice(&extra_len);
+            desc_a.extend_from_slice(extra_name);
+            let mut desc_b = desc_a.clone();
+            desc_b[16] ^= 1;
+
+            let main_body = [4096u64.to_le_bytes().as_slice(), &1u32.to_le_bytes(), &file_id].concat();
+            let set_id: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&main_body).into();
+            let mut conflicting = Vec::new();
+            append_packet(&mut conflicting, &set_id, b"PAR 2.0\0Main\0\0\0\0", &main_body);
+            append_packet(&mut conflicting, &set_id, b"PAR 2.0\0FileDesc", &desc_a);
+            append_packet(&mut conflicting, &set_id, b"PAR 2.0\0FileDesc", &desc_b);
+            let conflicting = job.stage("conflicting", stream::iter([Ok(conflicting)])).await?;
+            assert!(matches!(
+                RecoverySet::read_set(&storage, set_id, &[&conflicting], &cancel).await,
+                Err(Error::Invalid("conflicting file descriptions"))
+            ));
+            let described = RecoverySet::described(&storage, set_id, &[&conflicting], &cancel)
+                .await
+                .unwrap();
+            assert_eq!(described.len(), 2);
+            assert!(described.iter().all(|file| file.name == b"extra.bin"));
+
+            // A set whose Main packet exceeds the block-size limit still exposes its valid FileDesc.
+            let huge_main = [
+                (1024u64 * 1024 * 1024).to_le_bytes().as_slice(),
+                &1u32.to_le_bytes(),
+                &file_id,
+            ]
+            .concat();
+            let huge_id: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&huge_main).into();
+            let mut over_limit = Vec::new();
+            append_packet(&mut over_limit, &huge_id, b"PAR 2.0\0Main\0\0\0\0", &huge_main);
+            append_packet(&mut over_limit, &huge_id, b"PAR 2.0\0FileDesc", &desc_a);
+            let over_limit = job.stage("over-limit", stream::iter([Ok(over_limit)])).await?;
+            assert!(matches!(
+                RecoverySet::read_set(&storage, huge_id, &[&over_limit], &cancel).await,
+                Err(Error::Limit("block size"))
+            ));
+            let described = RecoverySet::described(&storage, huge_id, &[&over_limit], &cancel)
+                .await
+                .unwrap();
+            assert_eq!(described.len(), 1);
+            assert_eq!(described[0].name, b"extra.bin");
+
+            // A malformed FileDesc fails closed so callers do not ignore an unreadable description.
+            let mut bad_desc = desc_a;
+            bad_desc[0] ^= 1;
+            let mut bad_vol = Vec::new();
+            append_packet(&mut bad_vol, &set_id, b"PAR 2.0\0FileDesc", &bad_desc);
+            let bad_vol = job.stage("bad-desc", stream::iter([Ok(bad_vol)])).await?;
+            assert!(matches!(
+                RecoverySet::described(&storage, set_id, &[&bad_vol], &cancel).await,
+                Err(Error::Invalid("file description ID"))
+            ));
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
 /// A recovery slice of a one-block set is a copy of the file. Nothing that is cut from its volume, and
 /// no damage to one byte of it, may make the PAR2 packets in that file a set of the download.
 #[test]
