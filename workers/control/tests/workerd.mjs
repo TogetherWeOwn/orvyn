@@ -2502,9 +2502,13 @@ async function assertDispatchWindow(db) {
   const setTag = (tag) => db.prepare("UPDATE queue_control SET dispatch_tag = ? WHERE id = 1").bind(tag).run();
   for (const id of ["window-other", "window-tagged"]) parts.set(`<${id}>`, [`${id}.txt`, empty]);
   assert.equal(await db.prepare("SELECT dispatch_tag FROM queue_control WHERE id = 1").first("dispatch_tag"), null);
+  assert.equal((await api("/api/jobs")).dispatch_tag, null);
+  assert.equal((await api("/api?mode=status")).status.dispatch_tag, null);
   await api("/api?mode=pause");
   try {
     await setTag("proof-0123abcd");
+    assert.equal((await api("/api/jobs")).dispatch_tag, "proof-0123abcd");
+    assert.equal((await api("/api?mode=status")).status.dispatch_tag, "proof-0123abcd");
     await save("/media/fixture-window");
     const foreign = await add("proof-0123abcdef-other", ["window-other"], 2, "", { pp: "0" });
     const tagged = await add("proof-0123abcd-tagged", ["window-tagged"], 2, "", { pp: "0" });
@@ -2517,6 +2521,8 @@ async function assertDispatchWindow(db) {
 
     await save("/media/after-window");
     await setTag(null);
+    assert.equal((await api("/api/jobs")).dispatch_tag, null);
+    assert.equal((await api("/api?mode=status")).status.dispatch_tag, null);
     await api("/api?mode=resume");
     const released = await finished(foreign);
     assert.equal(released.status, "Completed", released.fail_message);

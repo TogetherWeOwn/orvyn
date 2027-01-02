@@ -1065,6 +1065,7 @@ function render(jobs, query = jobsPath()) {
   const schedule = { pause: "Schedule paused", throttle: "Schedule limiting speed", resume: "Schedule restored baseline" };
   byId("live-bandwidth").textContent = [bandwidth.paused ? t("Downloads paused by schedule") : cap,
     bandwidth.paused ? "" : t(schedule[bandwidth.schedule]),
+    jobs.dispatch_tag ? t("Dispatch held by {tag}", { tag: jobs.dispatch_tag }) : "",
     jobs.pause_until ? t("Manual pause until {time}", { time: date.format(jobs.pause_until * 1000) }) : "", measured].filter(Boolean).join(" · ");
   byId("access-status").textContent = t(jobs.access === "verified" ? "Verified" : "Local development bypass");
 }
