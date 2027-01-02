@@ -1,3 +1,4 @@
+import "./ran.mjs";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
@@ -10,6 +11,8 @@ import { migrate } from "./migrations.mjs";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
+import { promisedBytesSmoke } from "./promised-bytes.mjs";
+import { groups, manual, parts as groupParts } from "./groups.mjs";
 import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
@@ -22,7 +25,7 @@ if (process.argv[3] === "paused") {
 }
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "dispatch-window", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
+if (!["all", ...groups, ...Object.keys(groupParts), ...manual].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -130,6 +133,8 @@ const film = Buffer.from(Array.from({ length: 20000 }, (_, i) => (i * 31 + 7) % 
 const corruptCopy = Buffer.from(film);
 corruptCopy[18000] ^= 0xff;
 parts.set("<corrupt-copy>", ["5c0e8a2f9d4b4f71a3e6b2d8", corruptCopy]);
+// The film itself. It was damaged on the way, in an article without a checksum.
+parts.set("<spoiled-film>", ["5c0e8a2f9d4b4f71a3e6b2d8", corruptCopy, 0, film.length, crc32(film), false]);
 parts.set("<swap-par2>", ["swap.par2", await read(root, "tests/fixtures/swap.par2")]);
 parts.set("<swap-recovery>", ["swap.vol0+2.par2", await read(root, "tests/fixtures/swap.vol0+2.par2")]);
 parts.set("<early-first>", earlyZips[0]);
@@ -226,17 +231,19 @@ for (const [position, part] of rawParts.entries()) {
   rawOffset = end;
 }
 /** One article of a file as it is on the server. `whole` is the checksum of the whole file. */
-function yencFrame(name, file, offset, part, number, whole) {
+function yencFrame(name, file, offset, part, number, whole, checked = true) {
   const hex = (checksum) => checksum.toString(16).padStart(8, "0");
   const body = [...part].flatMap((byte) => {
     const coded = (byte + 42) % 256;
     return [0, 10, 13, 61].includes(coded) ? [61, (coded + 64) % 256] : [coded];
   });
+  // No range fits a part without bytes, so an empty file is posted without parts.
+  if (!file.length) return Buffer.from(`=ybegin line=128 size=0 name=${name}\r\n=yend size=0 crc32=00000000\r\n`);
   return Buffer.concat([
     Buffer.from(`=ybegin part=${number} line=128 size=${file.length} name=${name}\r\n`
       + `=ypart begin=${offset + 1} end=${offset + part.length}\r\n`),
     Buffer.from(body),
-    Buffer.from(`\r\n=yend size=${part.length} part=${number} pcrc32=${hex(crc32(part))}${whole === undefined ? "" : ` crc32=${hex(whole)}`}\r\n`),
+    Buffer.from(`\r\n=yend size=${part.length} part=${number}${checked ? ` pcrc32=${hex(crc32(part))}` : ""}${whole === undefined ? "" : ` crc32=${hex(whole)}`}\r\n`),
   ]);
 }
 const rawYencFaults = new Map([
@@ -344,6 +351,8 @@ parts.set("<password-title>", parts.get("<zip>"));
 parts.set("<password-continue>", parts.get("<zip>"));
 parts.set("<alpha-good>", ["alpha.bin", Buffer.from("12345678abcdefghZ")]);
 parts.set("<beta-good>", ["beta.bin", Buffer.from("ABCDEFGHijk")]);
+// The first article of beta.bin.
+parts.set("<beta-head>", ["beta.bin", Buffer.from("ABC"), 0, 11]);
 parts.set("<recovery-cancel>", parts.get("<recovery>"));
 parts.set("<processing-cancel>", ["processing.txt", empty]);
 parts.set("<post-extract-parity>", ["nested-parity.zip", storedZip([
@@ -388,12 +397,16 @@ const subjects = new Map([
   ["missing-alpha", "alpha.bin"],
   ["early-pack-alias", "other.zip"],
 ]);
+const postedAt = new Map();
 
 function index(ids, password = "") {
-  return `<nzb><head>${password}</head>${ids.map((id) => {
-    const part = parts.get(`<${id}>`);
-    const name = subjects.get(id) ?? part?.[0] ?? "beta.bin";
-    return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments><segment bytes="${part?.[1].length ?? 11}" number="1">${id}</segment></segments></file>`;
+  return `<nzb><head>${password}</head>${ids.map((file) => {
+    const articles = [file].flat();
+    const name = subjects.get(articles[0]) ?? parts.get(`<${articles[0]}>`)?.[0] ?? "beta.bin";
+    const segments = articles.map((id, position) => (
+      `<segment bytes="${parts.get(`<${id}>`)?.[1].length ?? 11}" number="${position + 1}">${id}</segment>`
+    )).join("");
+    return `<file poster="fixture" date="${postedAt.get(articles[0]) ?? 1}" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments}</segments></file>`;
   }).join("")}</nzb>`;
 }
 
@@ -422,12 +435,14 @@ const sfvSmall = Buffer.alloc(20 * 1024 + 17, 0x63);
 const sfvReads = new Map();
 const sfvManifestReads = new Map();
 const extractedScopeReads = new Map();
+const stagedChangeReads = new Map();
+let slowRetention = false;
 let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
 let releaseRarVolume;
-const earlyArchive = Promise.withResolvers();
-const nextArchive = Promise.withResolvers();
+// Articles that the provider holds back until a test lets them go.
+const held = new Map();
 const earlyReads = [];
 const stagedHeads = [];
 const checkpointReads = [];
@@ -509,7 +524,7 @@ function segment(id) {
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
   }
-  const largeSegment = /^<(large|abort-fixture|legacy|stripped|relabel|relabeldone|double-rollback|dbl0)-(\d+)>$/.exec(id);
+  const largeSegment = /^<(large|abort-fixture|receipt-ok|receipt-changed|legacy|stripped|relabel|relabeldone|double-rollback|dbl0)-(\d+)>$/.exec(id);
   if (!largeSegment) return parts.get(id);
   const bytes = multipartSize(largeSegment[1]);
   const offset = Number(largeSegment[2]) * segmentBytes;
@@ -520,7 +535,11 @@ async function articles(request) {
   if (new URL(request.url).pathname === "/provider") {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
-  const { ids, server, stat } = await request.json();
+  const { ids, server, stat, posted_at } = await request.json();
+  if (slowRetention && server === 1) {
+    await setTimeout(4_500);
+    if (Date.now() / 1000 - posted_at > 30 * 86_400) return new Response(null, { status: 204 });
+  }
   if (ids.includes("<missing-preflight>")) preflightReferences.add(request.headers.get("x-request-id"));
   if (server === 1 && ids.includes("<policy-cooldown-0>")) {
     rejectedCooldownBatches += 1;
@@ -593,7 +612,7 @@ async function articles(request) {
   for (const id of ids) calls.push([id, server]);
   for (const id of ids) {
     const refused = await articleGates.get(id)?.();
-    if (refused) return refused;
+    if (refused instanceof Response) return refused;
   }
   if (ids.some((id) => id.startsWith("<sample-"))) {
     const fault = sampleFailure.fault?.(ids, server);
@@ -607,9 +626,9 @@ async function articles(request) {
     pauseManifests.set(pauseBoundary, (await bucket.list()).objects.map(({ key }) => key));
   }
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
-  if (ids.includes("<early-second>")) {
-    earlyArchive.resolve();
-    await nextArchive.promise;
+  for (const id of ids) {
+    held.get(id)?.reached.resolve();
+    await held.get(id)?.released.promise;
   }
   if (ids.includes("<rar-last>") && server === 1) {
     await new Promise((resolve) => { releaseRarVolume = resolve; });
@@ -648,7 +667,7 @@ async function articles(request) {
   const header = Buffer.from(JSON.stringify({
     articles: segments.map((part) => part ? {
       name: part[0], offset: part[2] ?? 0, size: part[3] ?? part[1].length, bytes: part[1].length,
-      file_crc32: part[4],
+      file_crc32: part[4], checked: part[5] ?? true,
     } : null),
     wire_bytes: wireBytes,
     wire_ms: 1,
@@ -851,16 +870,16 @@ async function outbound(request) {
     signatureReads.set(job, attempts);
     return new Response(null, { status: 204 });
   }
+  if (url.hostname === "early-par2-reads.example.net") {
+    earlyReads.push(await request.json());
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "staged-heads.example.net") {
     stagedHeads.push(await request.text());
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "checkpoint-reads.example.net") {
     checkpointReads.push(await request.json());
-    return new Response(null, { status: 204 });
-  }
-  if (url.hostname === "early-par2-reads.example.net") {
-    earlyReads.push(await request.json());
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "sfv-proof.example.net") {
@@ -879,6 +898,13 @@ async function outbound(request) {
     const attempts = extractedScopeReads.get(id) ?? [];
     attempts.push(await request.json());
     extractedScopeReads.set(id, attempts);
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "staged-change-proof.example.net") {
+    const id = url.pathname.slice(1);
+    const attempts = stagedChangeReads.get(id) ?? [];
+    attempts.push(await request.json());
+    stagedChangeReads.set(id, attempts);
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "singles-proof.example.net") {
@@ -903,7 +929,7 @@ async function outbound(request) {
     const id = await request.text();
     calls.push([id, 0]);
     const refused = await articleGates.get(id)?.();
-    if (refused) return refused;
+    if (refused instanceof Response) return refused;
     const [name, data] = parts.get(id);
     return new Response(Buffer.concat([
       Buffer.from(`222 body\r\n=ybegin line=${data.length} size=${data.length} name=${name}\r\n`),
@@ -1222,6 +1248,8 @@ import { publishClaimFixture } from "./tests/publish-claim-fixture.mjs";
 import { sampleResumeFixture, sampleResumeName } from "./tests/sample-resume-fixture.mjs";
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
+import { stagedChangeFixture } from "./tests/staged-change-fixture.mjs";
+import { earlierVersionFixture } from "./tests/earlier-version-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 import { heldCounterWrites } from "./tests/counter-writes-fixture.mjs";
 const stageJournal = (db) => {
@@ -1493,18 +1521,18 @@ export class LaneProviders extends DurableObject {
 export { DictionaryShard, CountingDownloadLane as DownloadLane };
 export { ArchiveIntake } from "./entry.mjs";
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
-const scaled = (delay) => {
+const scaled = (delay, divisor) => {
   const [, count, unit] = /^(\\d+) (millisecond|second|minute|hour|day)s?$/.exec(delay) ?? [];
   if (!unit) throw new Error(\`Invalid Workflow retry delay \${delay}\`);
-  return \`\${Math.ceil(count * units[unit] / ${pollDivisor})} milliseconds\`;
+  return \`\${Math.ceil(count * units[unit] / divisor)} milliseconds\`;
 };
-const fast = (step, run) => new Proxy(step, {
+const fast = (step, run, divisor = ${pollDivisor}) => new Proxy(step, {
   get(target, property) {
     const value = Reflect.get(target, property);
     if (property !== "do") return typeof value === "function" ? value.bind(target) : value;
     return (name, options, callback) => typeof options === "function"
       ? target.do(name, options)
-      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay) } },
+      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay, divisor) } },
           (context) => run(name, callback, context));
   },
 });
@@ -1515,7 +1543,7 @@ export class DownloadPipeline extends Pipeline {
     const jobName = await DB.prepare("SELECT name FROM jobs WHERE id = ?").bind(event.payload).first("name");
     if (${shard === "lane-stats"}) {
       return new PipelineRunner().run(event.payload, heldCounterWrites(this.env),
-        fast(step, (name, callback, context) => callback(context)));
+        fast(step, (name, callback, context) => callback(context)), event.instanceId);
     }
     const journalMode = /^Publication journal (paired|journal|write|inline|cancel)(?: |$)/.exec(jobName)?.[1];
     if (journalMode) {
@@ -1523,7 +1551,7 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://publication-journal-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const claimMode = /^Publish claim (paired|retry|category|rename|cancel|failed|s3|plain)(?: |$)/.exec(jobName)?.[1];
     if (claimMode) {
@@ -1531,16 +1559,16 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://publish-claim-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (sampleResumeName.test(jobName)) {
       const fixture = sampleResumeFixture(this.env, event.payload, jobName);
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const catalogMode = /^Archive catalogs (legacy|static|dynamic|precedence|retry|cancel)(?: |$)/.exec(jobName)?.[1];
     if (catalogMode) {
       const fixture = archiveCatalogFixture(this.env, event.payload, catalogMode);
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const sfvMode = /^SFV manifests (match|conflict|badcase|retry) /.exec(jobName)?.[1];
     if (sfvMode) {
@@ -1548,20 +1576,32 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://sfv-manifest-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (jobName.startsWith("Extracted scopes ")) {
       const fixture = extractedScopesFixture(this.env, (proof) =>
         fetch("https://extracted-scope-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
+    }
+    if (jobName.startsWith("Staged change ")) {
+      const fixture = stagedChangeFixture(this.env, event.payload, jobName.split(" ").slice(2), (proof) =>
+        fetch("https://staged-change-proof.example.net/" + event.payload, {
+          method: "POST", body: JSON.stringify(proof),
+        }));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
+    }
+    if (jobName.startsWith("Earlier version ")) {
+      const { steps, outcome } = earlierVersionFixture(this.env, event, jobName.split(" ")[2]);
+      return await outcome(await new PipelineRunner().run(event.payload, this.env, fast(step, steps), event.instanceId));
     }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
     let singles;
     let failNestedRead = jobName === "NZB wrapper";
-    let interruptMultipart = ["Multipart", "legacy", "stripped"].includes(jobName);
+    const resumed = jobName.startsWith("PAR2 resumed ");
+    let interruptMultipart = resumed || ["Multipart", "legacy", "stripped"].includes(jobName);
     const rollbackParts = jobName === "double-rollback" ? [3, 2]
       : jobName === "dbl0" ? [2, 0]
       : ["relabel", "relabeldone"].includes(jobName) ? [2] : [];
@@ -1601,6 +1641,18 @@ export class DownloadPipeline extends Pipeline {
               } };
             } };
           }
+          if (resumed && interruptMultipart && sql.startsWith("INSERT INTO job_file_progress")) {
+            return { bind: (...args) => {
+              const statement = target.prepare(sql).bind(...args);
+              if (JSON.parse(args[8]).receipt.done) return statement;
+              interruptMultipart = false;
+              return { run: async () => {
+                await statement.run();
+                console.log("fixture interrupted ref: 'j-" + event.payload + "'");
+                throw new Error("fixture lost the first multipart checkpoint response");
+              } };
+            } };
+          }
           if (interruptMultipart && sql.startsWith("INSERT INTO job_file_progress")) {
             interruptMultipart = false;
             return { bind: (...args) => ({ run: async () => {
@@ -1625,10 +1677,10 @@ export class DownloadPipeline extends Pipeline {
         return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
       },
     });
-    let activeReads;
     let signatureProof;
     let checkpointStep;
     let failSignatureRead = jobName === ${JSON.stringify(signatureRetry)};
+    let activeReads;
     const trace = async (stepName, callback) => {
       const reads = [];
       activeReads = reads;
@@ -1757,11 +1809,42 @@ export class DownloadPipeline extends Pipeline {
     const staging = new Proxy(stagingBucket, {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
+        if (property === "resumeMultipartUpload" && jobName.startsWith("receipt-")) return (key, id) => {
+          const upload = bucket.resumeMultipartUpload(key, id);
+          return {
+            uploadPart: upload.uploadPart.bind(upload),
+            abort: upload.abort.bind(upload),
+            async complete(parts) {
+              await upload.complete(parts);
+              if (jobName === "receipt-changed") {
+                const bytes = new Uint8Array(await (await bucket.get(key)).arrayBuffer());
+                bytes[bytes.length - 1] ^= 1;
+                await bucket.put(key, bytes);
+              }
+              // Replay after the first completion response was lost.
+              return upload.complete(parts);
+            },
+          };
+        };
         if (property === "put" && signatureProof) return (...args) => {
           signatureProof.puts += 1;
           return bucket.put(...args);
         };
         if (property === "get") return (key, options) => {
+          if (jobName.endsWith("replace shared") && options?.range?.length === 64 && options.range.offset === 0) return (async () => {
+            const before = await bucket.get(key);
+            if (before?.size === ${parts.get("<recovery>")[1].length}) {
+              const data = new Uint8Array(await before.arrayBuffer());
+              if (data.subarray(0, 64).every(byte => byte === 0)) {
+                data[0] = 1;
+                const after = await bucket.put(key, data);
+                await fetch("https://staged-change-proof.example.net/" + event.payload, {
+                  method: "POST", body: JSON.stringify({ changed: before.etag !== after.etag }),
+                });
+              }
+            }
+            return bucket.get(key, options);
+          })();
           if (signatureProof) signatureProof.gets += 1;
           if (signatureProof && options?.range?.offset === 0 && options.range.length === 12) {
             const proof = signatureProof;
@@ -1810,13 +1893,16 @@ export class DownloadPipeline extends Pipeline {
     const env = new Proxy(this.env, {
       get(target, property) {
         if (property === "STAGING") return downloadStaging;
+        // A download lane runs in an object of its own, where nothing interrupts it.
+        if (resumed && property === "LANES") return undefined;
         if (property === "DB") {
           return ["NZB wrapper", ${JSON.stringify(singlesPublish)}].includes(jobName) ? db : stageJournal(db);
         }
         return Reflect.get(target, property);
       },
     });
-    return new PipelineRunner().run(event.payload, env, fast(step, run));
+    // Many of the PAR2 cases fail on purpose. They make every retry, but do not wait long for it.
+    return new PipelineRunner().run(event.payload, env, fast(step, run, jobName.startsWith("PAR2 ") ? 100 : undefined), event.instanceId);
   }
 }
 `;
@@ -1838,6 +1924,10 @@ const controlModules = [
     contents: await read(root, "tests/counter-writes-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/nntp-socket-fixture.mjs", root)),
     contents: await read(root, "tests/nntp-socket-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/staged-change-fixture.mjs", root)),
+    contents: await read(root, "tests/staged-change-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/earlier-version-fixture.mjs", root)),
+    contents: await read(root, "tests/earlier-version-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -2104,7 +2194,7 @@ async function assertRawBatch(bucket, batchSize) {
   const fromBatch = ([id]) => id.startsWith(`<download-raw-${batchSize}-`);
   assert.deepEqual(statCalls.filter(fromBatch), expectedCalls);
   assert.deepEqual(calls.filter(fromBatch), expectedCalls);
-  const published = await bucket.get(`tv/${name}-${raw}/${rawName}`);
+  const published = await bucket.get(`tv/${name}-${raw}-1/${rawName}`);
   const digest = (data) => createHash("sha256").update(data).digest("hex");
   const sha256 = digest(Buffer.from(await published.arrayBuffer()));
   assert.equal(sha256, digest(Buffer.concat(rawParts)));
@@ -2125,7 +2215,7 @@ async function assertRawDecode(bucket, settings) {
     const failed = await finished(id);
     assert.equal(failed.status, "Failed");
     if (!rawYencFaults.has(fault)) assert.match(failed.fail_message, /provider errors prevented confirming/);
-    assert.deepEqual((await bucket.list({ prefix: `tv/Raw body ${fault}-${id}/` })).objects, []);
+    assert.deepEqual((await bucket.list({ prefix: `tv/Raw body ${fault}-${id}` })).objects, []);
     faults[fault] = failed.fail_message;
   }
   for (const fault of rawYencFaults.keys()) {
@@ -2460,7 +2550,7 @@ async function checkProviderTiers(bucket, settings) {
     assert.equal(result.status, "Completed", result.fail_message);
     const actualCalls = calls.filter(([id]) => id.startsWith(`<${prefix}-`));
     assert.deepEqual(actualCalls.sort(), expectedCalls.sort());
-    const output = await bucket.get(`tv/${name}-${job}/${prefix}.bin`);
+    const output = await bucket.get(`tv/${name}-${job}-1/${prefix}.bin`);
     const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
     assert.equal(hash(Buffer.from(await output.arrayBuffer())), hash(body));
     await arr("history", { name: "delete", value: job, del_files: 1 });
@@ -2556,7 +2646,7 @@ async function clientSmoke(bucket) {
     assert.equal(job.status, "Completed", job.fail_message);
     assert.deepEqual(await queue(), []);
     assert.equal(job.category, "tv");
-    const folder = `${directory}/${name}-${id}`;
+    const folder = `${directory}/${name}-${id}-1`;
     const [file, expected] = parts.get(`<${article}>`);
     assert.equal(job.path, `${config.misc.complete_dir}/${folder}`);
     assert.equal(job.storage, `${job.path}/${file}`);
@@ -2596,7 +2686,7 @@ async function clientSmoke(bucket) {
     assert.equal(raw.nzo_ids.length, 1);
     const pair = await until(() => history(path, raw.nzo_ids[0]));
     assert.equal(pair.status, "Completed", pair.fail_message);
-    assert.equal(pair.storage, `${config.misc.complete_dir}/${directory}/Pair-${article}-${pair.nzo_id}`);
+    assert.equal(pair.storage, `${config.misc.complete_dir}/${directory}/Pair-${article}-${pair.nzo_id}-1`);
     assert.equal(pair.path, pair.storage);
     const prefix = pair.storage.slice(config.misc.complete_dir.length + 1) + "/";
     assert.deepEqual((await bucket.list({ prefix })).objects.map(o => o.key.slice(prefix.length)).sort(),
@@ -4498,7 +4588,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     headers: { "X-API-Key": key },
   });
   assert.equal(duplicate.status, 409);
-  const job = await add("Reconstruction", ["alpha", "missing", "par2", "recovery", "zip"], 1,
+  // Nobody posted beta.bin, so PAR2 makes it.
+  const job = await add("Reconstruction", ["alpha", "par2", "recovery", "zip"], 1,
     '<meta type="password">fixture-pass</meta>');
   const clientQueue = (await arr("queue", { start: 0, limit: 0, category: "tv" })).queue;
   assert.deepEqual(clientQueue.slots.map((slot) => slot.nzo_id), [job, low]);
@@ -4594,14 +4685,14 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const history = (await arr("history", { start: 0, limit: 20, category: "tv" })).history.slots;
   assert.deepEqual(history.find((slot) => slot.nzo_id === job), result);
   assert.equal(result.status, "Completed", result.fail_message);
-  assert.equal(result.storage, `/media/incoming/tv/Reconstruction-${job}`);
+  assert.equal(result.storage, `/media/incoming/tv/Reconstruction-${job}-1`);
   assert.equal(result.category, "tv");
   assert.equal(result.nzb_name, "Reconstruction.nzb");
   assert.equal(result.fail_message, "");
   assert.equal(result.script_line, "");
   assert.equal(result.action_line, "Completed");
   assert.ok(result.stage_log[0].actions.length > 0);
-  const prefix = `tv/Reconstruction-${job}/`;
+  const prefix = `tv/Reconstruction-${job}-1/`;
   assert.equal(await (await bucket.get(`${prefix}alpha.bin`)).text(), "12345678abcdefghZ");
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await bucket.list({ prefix: `${prefix}encrypted/` })).objects.length, 1);
@@ -4630,7 +4721,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(processingResult.fail_message, "Post-processing cancelled");
   assert.equal(processingResult.storage, "");
   assert.ok(await bucket.head(`_indexes/${processingCancel}.nzb`));
-  assert.equal((await bucket.list({ prefix: `tv/Cancel post-processing-${processingCancel}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Cancel post-processing-${processingCancel}` })).objects.length, 0);
   await arr("history", { name: "delete", value: processingCancel });
   await until(async () => (await bucket.head(`_indexes/${processingCancel}.nzb`)) === null);
   await until(async () => (await staging.list()).objects.length === 0);
@@ -4661,12 +4752,12 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const external = await api("/api?mode=addurl&name=https%3A%2F%2Findex.example.net%2Fplain.nzb");
   assert.equal((await finished(external.nzo_ids[0])).status, "Completed");
-  assert.deepEqual(final.get(`/fixture-bucket/default/plain-${external.nzo_ids[0]}/plain.txt`), empty);
+  assert.deepEqual(final.get(`/fixture-bucket/default/plain-${external.nzo_ids[0]}-1/plain.txt`), empty);
   assert.equal(await (await bucket.get(`_indexes/${external.nzo_ids[0]}.nzb`)).text(), index(["plain"]));
   assert.deepEqual((await staging.list()).objects, []);
 
   const externalId = external.nzo_ids[0];
-  const externalRoot = `default/plain-${externalId}`;
+  const externalRoot = `default/plain-${externalId}-1`;
   const extraKeys = Array.from({ length: 25 }, (_, i) => `${externalRoot}/${i.toString().padStart(2, "0")}.txt`);
   const originalPaths = [...extraKeys, `${externalRoot}/plain.txt`].map((path) => `/fixture-bucket/${path}`);
   const [failPath, absentPath] = originalPaths;
@@ -4766,9 +4857,9 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   }
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
+  const repairOnly = await add("Repair only", ["alpha", ["beta-head", "missing"], "par2", "recovery"], 0, "", { pp: "1" });
   assert.equal((await finished(repairOnly)).status, "Completed");
-  const repairRoot = `tv/Repair only-${repairOnly}`;
+  const repairRoot = `tv/Repair only-${repairOnly}-1`;
   assert.equal(await (await bucket.get(`${repairRoot}/beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await api(`/api/jobs?history_nzo_ids=${repairOnly}`)).history[0].can_remove_output, 1);
   await bucket.put(`${repairRoot}/unmanaged.txt`, "neighbor");
@@ -4785,7 +4876,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const copyJob = await add("Corrupt copy", ["corrupt-copy", "swap-par2", "swap-recovery"], 0, "", { pp: "1" });
   const copyResult = await finished(copyJob);
   assert.equal(copyResult.status, "Completed", copyResult.fail_message);
-  const copyRoot = `tv/Corrupt copy-${copyJob}`;
+  const copyRoot = `tv/Corrupt copy-${copyJob}-1`;
   assert.deepEqual(Buffer.from(await (await bucket.get(`${copyRoot}/film.bin`)).arrayBuffer()), film);
   assert.deepEqual((await bucket.list({ prefix: `${copyRoot}/` })).objects.map(({ key }) => key),
     [`${copyRoot}/5c0e8a2f9d4b4f71a3e6b2d8`, `${copyRoot}/film.bin`]);
@@ -4797,7 +4888,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     { pp: "1" });
   const sharedResult = await finished(sharedJob);
   assert.equal(sharedResult.status, "Completed", sharedResult.fail_message);
-  const sharedRoot = `tv/Shared PAR2 bytes-${sharedJob}`;
+  const sharedRoot = `tv/Shared PAR2 bytes-${sharedJob}-1`;
   assert.deepEqual((await bucket.list({ prefix: `${sharedRoot}/` })).objects.map(({ key }) => key).sort(),
     [`${sharedRoot}/a.bin`, `${sharedRoot}/b.bin`, `${sharedRoot}/c6.bin`]);
   for (const name of ["a.bin", "b.bin", "c6.bin"]) {
@@ -4806,7 +4897,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const aliasJob = await add("Aliased PAR2 candidates", queueAliasIds, 0, "", { pp: "1" });
   const aliasResult = await finished(aliasJob);
   assert.equal(aliasResult.status, "Completed", aliasResult.fail_message);
-  const aliasRoot = `tv/Aliased PAR2 candidates-${aliasJob}`;
+  const aliasRoot = `tv/Aliased PAR2 candidates-${aliasJob}-1`;
   for (const [name, body] of [["a2.bin", aliasX], ["b2.bin", aliasX], ["c2.bin", aliasY], ["obfuscated.bin", aliasY]]) {
     assert.deepEqual(Buffer.from(await (await bucket.get(`${aliasRoot}/${name}`)).arrayBuffer()), body, name);
   }
@@ -4881,7 +4972,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(articleFailures, 2);
   assert.deepEqual(calls.filter(([id]) => id === "<retry-first>").map(([, server]) => server), [1]);
   assert.deepEqual(calls.filter(([id]) => id === "<retry-second>").map(([, server]) => server), [1, 1, 0]);
-  assert.equal(await (await bucket.get(`default/Retry articles-${retriedPart}/retry-parts.bin`)).text(), "abcdef");
+  assert.equal(await (await bucket.get(`default/Retry articles-${retriedPart}-1/retry-parts.bin`)).text(), "abcdef");
 
   settings.output.download_all_parity = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
@@ -5035,8 +5126,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     password: "fixture-pass", cat: "tv", priority: "-100", pp: "2",
   })).nzo_ids[0];
   assert.equal((await finished(secured)).status, "Completed");
-  assert.equal((await bucket.list({ prefix: `tv/Remote secured archive-${secured}/encrypted/` })).objects.length, 1);
-  assert.ok(await bucket.head(`tv/Remote secured archive-${secured}/encrypted.zip`));
+  assert.equal((await bucket.list({ prefix: `tv/Remote secured archive-${secured}-1/encrypted/` })).objects.length, 1);
+  assert.ok(await bucket.head(`tv/Remote secured archive-${secured}-1/encrypted.zip`));
   const multipart = await api("/api?mode=addfile&name=Multipart.nzb", { method: "POST", body: largeIndex() });
   const multipartId = multipart.nzo_ids[0];
   const finishedMultipart = await finished(multipartId);
@@ -5045,13 +5136,14 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual(calls.map(([id]) => id).filter((id) => firstPart.includes(id)).sort(), firstPart.sort(),
     "a retry must skip every article in the first part, including the split article");
   assert.equal(simulatedFailures, 2, "the fixture must exhaust the in-step retries");
-  const keyName = `default/Multipart-${multipartId}/large.bin`;
+  const keyName = `default/Multipart-${multipartId}-1/large.bin`;
   assert.equal((await bucket.head(keyName)).size, largeBytes);
   const end = await bucket.get(keyName, { range: { offset: largeBytes - 7, length: 7 } });
   assert.equal(await end.text(), "aaaaaaa");
   assert.deepEqual((await staging.list()).objects, []);
   for (const [name, status, reads] of [
     ["legacy", "Completed", 2], ["stripped", "Failed", 1],
+    ["receipt-ok", "Completed", 1], ["receipt-changed", "Failed", 1],
     ["relabel", "Completed", 2], ["relabeldone", "Completed", 1],
     ["double-rollback", "Completed", 3], ["dbl0", "Completed", 3],
   ]) {
@@ -5059,9 +5151,13 @@ async function queueSmoke(db, bucket, staging, runSweep) {
       method: "POST", body: largeIndex(name),
     });
     const result = await finished(id);
-    assert.equal(result.status, status, result.fail_message);
+    assert.equal(result.status, status, `${name}: ${result.fail_message}`);
+    if (name === "receipt-changed") {
+      assert.equal(result.fail_message, "staged object changed after it was written");
+      assert.deepEqual((await bucket.list({ prefix: `default/${name}-${id}-` })).objects, []);
+    }
     assert.equal(calls.filter(([article]) => article === `<${name}-0>`).length, reads);
-    const object = await bucket.head(`default/${name}-${id}/large.bin`);
+    const object = await bucket.head(`default/${name}-${id}-1/large.bin`);
     assert.equal(object?.size, status === "Completed" ? multipartSize(name) : undefined);
   }
   await installStagingAbortFaults(db);
@@ -5070,7 +5166,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   });
   const abortResult = await finished(abortJob);
   assert.equal(abortResult.status, "Completed", abortResult.fail_message);
-  assert.equal((await bucket.head(`default/${stagingAbortFixture}-${abortJob}/large.bin`)).size, largeBytes);
+  assert.equal((await bucket.head(`default/${stagingAbortFixture}-${abortJob}-1/large.bin`)).size, largeBytes);
   const jobRef = `j-${createHash("sha256").update(abortJob).update("\0job").digest("hex").slice(0, 20)}`;
   await until(() => observations.some((line) => line.includes(`job_ref: '${jobRef}'`) && line.includes("staging_multipart_abort_failed")));
   const jobEvents = observations.filter((line) => line.includes(`job_ref: '${jobRef}'`));
@@ -5112,13 +5208,13 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     await until(() => releaseRarVolume);
     const marker = await until(() => staging.get(`_staging/${direct}-direct0/unpacked/large/marker.txt`));
     assert.equal(await marker.text(), "first entry ready\n");
-    assert.equal((await bucket.list({ prefix: `tv/Direct RAR-${direct}/` })).objects.length, 0);
+    assert.equal((await bucket.list({ prefix: `tv/Direct RAR-${direct}` })).objects.length, 0);
   } finally {
     releaseRarVolume?.();
   }
   const directResult = await finished(direct);
   assert.equal(directResult.status, "Completed", directResult.fail_message);
-  await assertPayload(bucket, `tv/Direct RAR-${direct}/large/payload.bin`);
+  await assertPayload(bucket, `tv/Direct RAR-${direct}-1/large/payload.bin`);
   const directAudit = await api(`/api/audit/${direct}`);
   assert.ok(directAudit.some((event) => event.phase === "Direct Unpack"));
   assert.ok(directAudit.every((event) => event.phase !== "Extracting archives"));
@@ -5126,7 +5222,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const repaired = await add("Repaired RAR", ["rar-repair-first", "rar-damaged", "rar-parity", "rar-recovery"], 0);
   const repairedResult = await finished(repaired);
   assert.equal(repairedResult.status, "Completed", repairedResult.fail_message);
-  await assertPayload(bucket, `tv/Repaired RAR-${repaired}/large/payload.bin`);
+  await assertPayload(bucket, `tv/Repaired RAR-${repaired}-1/large/payload.bin`);
   const repairedAudit = await api(`/api/audit/${repaired}`);
   assert.ok(repairedAudit.some((event) => event.phase === "Direct Unpack"));
   assert.ok(repairedAudit.some((event) => event.phase === "Extracting archives"));
@@ -5135,7 +5231,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const mixed = await add("Paged RAR literals", ["rar-literals"], 0);
   const mixedResult = await finished(mixed);
   assert.equal(mixedResult.status, "Completed", mixedResult.fail_message);
-  const mixedObject = await bucket.get(`tv/Paged RAR literals-${mixed}/mixed/mixed.bin`);
+  const mixedObject = await bucket.get(`tv/Paged RAR literals-${mixed}-1/mixed/mixed.bin`);
   assert.equal(mixedObject.size, 75_497_472);
   const mixedDigest = createHash("sha256");
   for await (const chunk of mixedObject.body) mixedDigest.update(chunk);
@@ -5149,7 +5245,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const resumed = await add("Resumed RAR", ["rar-resume"], 0);
   const resumedResult = await finished(resumed);
   assert.equal(resumedResult.status, "Completed", resumedResult.fail_message);
-  const resumedObject = await bucket.get(`tv/Resumed RAR-${resumed}/resume/payload.bin`);
+  const resumedObject = await bucket.get(`tv/Resumed RAR-${resumed}-1/resume/payload.bin`);
   assert.equal(resumedObject.size, 272 * 1024 ** 2);
   const resumedDigest = createHash("sha256");
   for await (const chunk of resumedObject.body) resumedDigest.update(chunk);
@@ -5162,7 +5258,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const seven = await add("Large dictionary", ["dictionary-7z"], 0);
   const sevenResult = await finished(seven);
   assert.equal(sevenResult.status, "Completed", sevenResult.fail_message);
-  await assertPayload(bucket, `tv/Large dictionary-${seven}/history/payload.bin`);
+  await assertPayload(bucket, `tv/Large dictionary-${seven}-1/history/payload.bin`);
 
   console.log("Direct Unpack, repaired volumes and large dictionaries passed");
   const allDay = { days: [0, 1, 2, 3, 4, 5, 6], start_hour: 0, end_hour: 24 };
@@ -5211,7 +5307,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const liveStatus = (await api("/api?mode=status")).status;
   assert.ok(Number(liveStatus.kbpersec) > 0);
   assert.equal(Number(liveStatus.speedlimit_abs), 128);
-  assert.equal((await finished(throttle)).storage, `/media/incoming/tv/Scheduled-${throttle}`);
+  assert.equal((await finished(throttle)).storage, `/media/incoming/tv/Scheduled-${throttle}-1`);
   assert.ok(throttleTimes[1] - throttleTimes[0] >= 2_800, "pace article waves at the scheduled cap");
   assert.ok((await api(`/api/audit/${throttle}`)).every((event) => event.phase !== "Verifying and repairing"));
   settings.bandwidth_schedules = [];
@@ -5337,7 +5433,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     .find((job) => job.name === "sized"));
   assert.equal(sized.status, "Completed", sized.fail_message);
   assert.equal(sized.bytes, parts.get("<feed-sized>")[1].length);
-  assert.equal(feed.path, `/media/incoming/media/films/feed-${feed.nzo_id}`);
+  assert.equal(feed.path, `/media/incoming/media/films/feed-${feed.nzo_id}-1`);
   assert.equal(feed.storage, `${feed.path}/feed.txt`);
   assert.equal(feed.size, `${feed.bytes} B`);
   assert.equal(feed.script, "None");
@@ -5354,7 +5450,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(feedEvent.event, "download.completed");
   assert.equal(feedEvent.name, "feed");
   assert.equal(feedEvent.category, "movies");
-  assert.equal(feedEvent.output_prefix, `media/films/feed-${feed.nzo_id}`);
+  assert.equal(feedEvent.output_prefix, `media/films/feed-${feed.nzo_id}-1`);
   assert.equal(feedEvent.output, feed.path);
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);
@@ -5699,7 +5795,7 @@ async function archiveCatalogSmoke(db, bucket, staging, settings) {
     });
     const name = `Archive catalogs ${mode} ${sample}`;
     const id = await add(name, members.map(({ article }) => article), 0, "", { pp: "3" });
-    const root = `tv/${name}-${id}/`;
+    const root = `tv/${name}-${id}-1/`;
     if (mode === "cancel") {
       try {
         await until(() => catalogCancel.waiting === 2);
@@ -5801,7 +5897,7 @@ async function signatureSmoke(bucket, settings) {
     const id = await add(name, [article], 0, "", { pp: "3" });
     const result = await finished(id);
     assert.equal(result.status, "Completed", result.fail_message);
-    const prefix = `tv/${name}-${id}/`;
+    const prefix = `tv/${name}-${id}-1/`;
     const objects = (await bucket.list({ prefix })).objects;
     const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
       key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
@@ -5871,7 +5967,7 @@ async function sfvManifestSmoke(bucket, staging, settings) {
     });
     const id = await add(name, ids.reverse(), 0, "", { pp: "1" });
     const result = await finished(id);
-    const prefix = `tv/${name}-${id}/`;
+    const prefix = `tv/${name}-${id}-1/`;
     const objects = (await bucket.list({ prefix })).objects;
     const attempts = sfvManifestReads.get(id);
     if (mode === "conflict" || mode === "badcase") {
@@ -5912,19 +6008,17 @@ async function sfvManifestSmoke(bucket, staging, settings) {
   if (standalone) console.log(JSON.stringify({ delayMs: manifestDelayMs, timings, published, verdicts }));
 }
 
-async function parityNameSmoke(bucket, staging, settings) {
-  const saved = settings.output;
-  settings.output = { ...saved, download_all_parity: true, direct_unpack: false, quick_verify: true };
-  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  await save();
+// Adds a job that must complete, and compares the files that it publishes. Its ID goes into `jobs`.
+function publisher(bucket, staging, jobs = []) {
   const digest = (body) => createHash("sha256").update(body).digest("hex");
-  let lastJob;
-  const published = async (name, articles, expected, pp = "1") => {
-    const id = await addIndex(name, Array.isArray(articles) ? index(articles) : articles, 0, { pp });
-    lastJob = id;
+  return async (name, articles, expected, fields = {}, notice) => {
+    const nzb = Array.isArray(articles) ? index(articles) : articles;
+    const id = await addIndex(name, nzb, 0, { pp: "1", ...fields });
+    jobs.push(id);
     const result = await finished(id);
-    assert.equal(result.status, "Completed", result.fail_message);
-    const prefix = `tv/${name}-${id}/`;
+    assert.equal(result.status, "Completed", `${name}: ${result.fail_message}`);
+    if (notice) assert.ok(result.stage_log.some((stage) => stage.actions.includes("notice") && stage.name === notice), name);
+    const prefix = `tv/${name}-${id}-1/`;
     const { objects } = await bucket.list({ prefix });
     const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
       key.slice(prefix.length).replace(id, "job"), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
@@ -5933,6 +6027,23 @@ async function parityNameSmoke(bucket, staging, settings) {
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
     return actual;
   };
+}
+
+// A PAR2 file that cannot be read, and an archive with a password in an article without a checksum.
+const unreadablePar2 = ["swap.par2", Buffer.alloc(504)];
+function uncheckedEncrypted() {
+  const [name, body] = parts.get("<zip>");
+  parts.set("<parity-blank-index>", unreadablePar2);
+  parts.set("<parity-unchecked-encrypted>", [name, body, 0, body.length, undefined, false]);
+}
+
+async function parityNameSmoke(bucket, staging, settings) {
+  const saved = settings.output;
+  settings.output = { ...saved, download_all_parity: true, direct_unpack: false, quick_verify: true };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const jobs = [];
+  const published = publisher(bucket, staging, jobs);
 
   const files = Array.from({ length: shard === "parity-names" ? 128 : 8 }, (_, position) => {
     const body = Buffer.alloc(20_000, 0x61);
@@ -5947,7 +6058,7 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-names-index>", ["names.par2", par2Index(files)]);
   const headsBefore = stagedHeads.length;
   const wide = await published("PAR2 digest names", [...articles, "parity-names-index"], files);
-  const singlePutHeads = stagedHeads.slice(headsBefore).filter((key) => key.startsWith(`_staging/${lastJob}-d`));
+  const singlePutHeads = stagedHeads.slice(headsBefore).filter((key) => key.startsWith(`_staging/${jobs.at(-1)}-d`));
   assert.deepEqual(singlePutHeads, [], `${articles.length + 1} single-part downloads need no HEAD`);
   console.log(`Committed ${articles.length + 1} single-part downloads with 0 staged-object HEADs`);
 
@@ -5963,7 +6074,159 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-repaired-index>", ["copy.par2", copyIndex]);
   const repaired = await published("PAR2 repaired name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-repaired-index"],
     [["film.bin", film], copy, parts.get("<corrupt-copy>")]);
-  await damagedStartSmoke(bucket, published);
+  const headless = Buffer.from(parts.get("<swap-recovery>")[1]).fill(0, 0, 64);
+  parts.set("<parity-headless-recovery>", ["swap.vol0+2.par2", headless]);
+  const rejoined = await published("PAR2 volume without a set ID", ["spoiled-film", "swap-par2", "parity-headless-recovery"],
+    [["film.bin", film], parts.get("<parity-headless-recovery>")]);
+  settings.output.download_all_parity = false;
+  await save();
+  // Every article of these has a checksum, so they arrived as they were posted. A file that is not made
+  // of PAR2 packets is published too, whatever its name.
+  const blank = unreadablePar2;
+  uncheckedEncrypted();
+  const separate = await published("PAR2 damaged index beside another set",
+    ["spoiled-film", "parity-blank-index", "swap-recovery", "shared-a-par2", "shared-a"],
+    [["film.bin", film], ["a.bin", sharedBytes], blank]);
+  parts.set("<parity-damaged-film>", ["film.bin", corruptCopy]);
+  parts.set("<parity-shared-name>", ["swap.par2", parts.get("<shared-a-par2>")[1]]);
+  const shared = await published("PAR2 damaged index with another set's name",
+    ["spoiled-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"],
+    [["film.bin", film], ["a.bin", sharedBytes], blank]);
+  const halves = (article, [name, body]) => [body.subarray(0, 256), body.subarray(256)].map((half, position) => {
+    parts.set(`<${article}-${position}>`, [name, half, position * 256, body.length]);
+    return `${article}-${position}`;
+  });
+  const filmVolume = halves("parity-film-volume", parts.get("<swap-recovery>"));
+  const sharedVolume = halves("parity-shared-volume", ["swap.vol2+2.par2", parts.get("<shared-a-par2>")[1]]);
+  const note = ["note.txt", Buffer.from("a file that no PAR2 set describes")];
+  parts.set("<parity-note>", note);
+  parts.set("<parity-film>", ["film.bin", film]);
+  for (const [volume, ...more] of [[filmVolume], ["parity-headless-recovery", parts.get("<parity-headless-recovery>")]]) {
+    await published("PAR2 shared name without an index",
+      ["parity-damaged-film", sharedVolume, volume, "parity-shared-name", "shared-a"],
+      [["film.bin", film], ["a.bin", sharedBytes], ["d0", corruptCopy], ...more]);
+  }
+  await published("PAR2 set beside another file", ["parity-film", "swap-par2", filmVolume, "parity-note"],
+    [["film.bin", film], note]);
+  const recentVolume = halves("parity-recent-volume", ["swap.vol2+2.par2", parts.get("<swap-recovery>")[1]]);
+  const day = 86_400;
+  const boundary = Math.floor(Date.now() / 1000) - 30 * day;
+  postedAt.set(recentVolume[0], boundary + 3_600).set(filmVolume[0], boundary - 3_600);
+  const { reject_duplicates } = settings;
+  const { policy } = settings.servers[1];
+  settings.reject_duplicates = false;
+  settings.servers[1].policy = { ...policy, retention_days: 30 };
+  await save();
+  for (const volumes of [[filmVolume, recentVolume], [recentVolume, filmVolume]]) {
+    const start = calls.length;
+    await published("PAR2 volumes on both sides of a retention limit", ["parity-film", "swap-par2", ...volumes, "parity-note"],
+      [["film.bin", film], note]);
+    const reads = calls.slice(start).filter(([id]) => volumes.flat().includes(id.slice(1, -1))).toSorted();
+    assert.deepEqual(reads, [...filmVolume.map((id) => [`<${id}>`, 0]), ...recentVolume.map((id) => [`<${id}>`, 1])],
+      "each volume is read once, from the first provider that still has posts of its age");
+  }
+  postedAt.set(filmVolume[0], Math.floor(Date.now() / 1000) - 30 * day + 3);
+  const slowStart = calls.length;
+  slowRetention = true;
+  await published("PAR2 volume that passes a retention limit during a request", ["parity-film", "swap-par2", filmVolume, recentVolume, "parity-note"], [["film.bin", film], note]);
+  slowRetention = false;
+  assert.ok(calls.slice(slowStart).some(([id, provider]) => id === `<${recentVolume[0]}>` && provider === 1),
+    "a newer volume keeps its provider when an older one passes the limit");
+  settings.reject_duplicates = reject_duplicates;
+  settings.servers[1].policy = policy;
+  postedAt.clear();
+  await save();
+  parts.set("<parity-note-sfv>", ["note.sfv", Buffer.from(`note.txt ${crc32(note[1]).toString(16).padStart(8, "0")}\n`)]);
+  subjects.set("parity-lost", "lost.par2").set("parity-lost-volume", "swap.vol2+2.par2");
+  parts.set("<parity-unrelated-sfv>", ["other.sfv", Buffer.from("absent.bin 12345678\n")]);
+  // Posted with these bytes, as the checksums of its articles show. PAR2 data can describe another version.
+  const altered = ["a.bin", Buffer.from(sharedBytes).fill(0, 0, 16)];
+  parts.set("<parity-altered-other>", altered);
+  // The same files in an article without a checksum, so they can be damaged.
+  const unchecked = ([name, body]) => [name, body, 0, body.length, undefined, false];
+  parts.set("<parity-damaged-other>", unchecked(altered));
+  parts.set("<parity-unchecked-film>", unchecked(parts.get("<parity-damaged-film>")));
+  parts.set("<parity-unchecked-note>", unchecked(note));
+  parts.set("<parity-unchecked-sfv>", unchecked(parts.get("<parity-unrelated-sfv>")));
+  // PAR2 repairs the film from it. This copy differs where an article matched its checksum, so it is kept.
+  parts.set("<parity-mixed-film-0>", ["film.bin", corruptCopy.subarray(0, 256), 0, film.length, undefined, false]);
+  parts.set("<parity-mixed-film-1>", ["film.bin", corruptCopy.subarray(256), 256, film.length]);
+  parts.set("<parity-silent-volume>", ["swap.vol2+2.par2", Buffer.alloc(parts.get("<shared-a-par2>")[1].length)]);
+  for (const [name, articles] of [
+    ["PAR2 lost volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"]],
+    ["PAR2 unreadable volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-damaged-other"]],
+    ["PAR2 lost volume beside another file", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-unchecked-note"]],
+    ["PAR2 unreadable beside a list of unrelated files", ["parity-blank-index", "parity-unchecked-sfv", "shared-a-par2", "shared-a"]],
+    ["PAR2 without a readable index", ["parity-unchecked-film", "parity-blank-index"]],
+    // The unreadable file may describe the download that is not the film.
+    ["PAR2 without a readable index beside a repaired film",
+      [["parity-mixed-film-0", "parity-mixed-film-1"], "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"]],
+    ["PAR2 never arrived", ["parity-unchecked-film", "parity-lost"]],
+    ["PAR2 of one set unreadable", ["parity-unchecked-film", "parity-blank-index", "shared-a-par2", "shared-a"]],
+  ]) {
+    const id = await add(name, articles, 0, "", { pp: "1" });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed", name);
+    assert.match(result.fail_message, /without usable recovery data/, name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, [], name);
+  }
+  const missingVolume = ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume"];
+  const notice = "swap.vol2+2.par2 could not be checked.";
+  await published("PAR2 lost volume and no other file", missingVolume, [["film.bin", film]], {}, notice);
+  await published("PAR2 lost volume beside a file with an SFV", [...missingVolume, "parity-note", "parity-note-sfv"],
+    [["film.bin", film], note, parts.get("<parity-note-sfv>")], {}, notice);
+  // The checksums of its articles prove a file that no readable set covers.
+  const posted = ["film.bin", corruptCopy];
+  const [silent, unreadable] = [parts.get("<parity-silent-volume>"), "swap.par2 could not be checked."];
+  for (const [name, articles, expected, message] of [
+    ["PAR2 lost volume beside a checked file", [...missingVolume, "parity-note"], [["film.bin", film], note], notice],
+    ["PAR2 lost volume beside another version of a file", [...missingVolume, "parity-altered-other"], [["film.bin", film], altered], notice],
+    ["PAR2 unreadable volume beside another version of a file",
+      ["spoiled-film", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-altered-other"], [["film.bin", film], altered, silent], notice],
+    ["PAR2 unreadable beside a checked list", ["parity-blank-index", "parity-unrelated-sfv", "shared-a-par2", "shared-a"],
+      [["a.bin", sharedBytes], parts.get("<parity-unrelated-sfv>"), blank], unreadable],
+    ["PAR2 never arrived for a checked file", ["parity-damaged-film", "parity-lost"], [posted], "lost.par2 could not be checked."],
+    ["PAR2 without a readable index for a checked file", ["parity-damaged-film", "parity-blank-index"], [posted, blank], unreadable],
+    ["PAR2 without a readable index beside a repaired film and its checked copy",
+      ["parity-damaged-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"],
+      [["film.bin", film], ["a.bin", sharedBytes], ["d0", corruptCopy], blank], unreadable],
+    ["PAR2 of one set unreadable for a checked file", ["parity-damaged-film", "parity-blank-index", "shared-a-par2", "shared-a"],
+      [posted, ["a.bin", sharedBytes], blank], unreadable],
+  ]) await published(name, articles, expected, {}, message);
+  settings.output.download_all_parity = true;
+  await save();
+  parts.set("<parity-film-sfv>", ["film.sfv", Buffer.from(`film.bin ${crc32(film).toString(16).padStart(8, "0")}\n`)]);
+  const zip = ["film.zip", storedZip([["film.bin", film]])];
+  parts.set("<parity-film-zip>", zip);
+  await published("SFV beside an unreadable PAR2", ["parity-film", "parity-film-sfv", "parity-blank-index"],
+    [["film.bin", film], parts.get("<parity-film-sfv>"), blank]);
+  await published("SFV beside one unreadable PAR2 set",
+    ["parity-film", "parity-film-sfv", "parity-blank-index", "shared-a-par2", "shared-a"],
+    [["film.bin", film], parts.get("<parity-film-sfv>"), ["a.bin", sharedBytes], blank]);
+  await published("ZIP beside an unreadable PAR2", ["parity-film-zip", "parity-blank-index"], [zip, blank]);
+  const { passwords } = settings;
+  const encrypted = parts.get("<zip>");
+  parts.set("<parity-encrypted>", encrypted);
+  settings.passwords = [];
+  settings.reject_duplicates = false;
+  settings.output.password_action = "keep_archive";
+  await save();
+  await published("Encrypted ZIP without PAR2 or its password", ["parity-encrypted"], [encrypted]);
+  await published("Encrypted ZIP with its password beside an unreadable PAR2", ["parity-encrypted", "parity-blank-index"],
+    [encrypted, blank], { password: "fixture-pass" });
+  for (const [level, action] of [["1", "keep_archive"], ["1", "fail"], ["2", "keep_archive"], ["3", "keep_archive"]]) {
+    settings.output.password_action = action;
+    await save();
+    const name = `Encrypted ZIP beside an unreadable PAR2 ${level} ${action}`;
+    // The checksums of its articles prove the archive, so it is kept like one without PAR2.
+    await published(`${name} checked`, ["parity-encrypted", "parity-blank-index"], [encrypted, blank], { pp: level }, unreadable);
+    const id = await add(name, ["parity-unchecked-encrypted", "parity-blank-index"], 0, "", { pp: level });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed", name);
+    assert.match(result.fail_message, /password/, name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, [], name);
+  }
+  Object.assign(settings, { passwords, reject_duplicates });
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
     parts.set(`<${id}>`, parts.get(`<${article}>`));
@@ -5974,25 +6237,544 @@ async function parityNameSmoke(bucket, staging, settings) {
 
   settings.output = saved;
   await save();
-  if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, aliases }));
+  if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, rejoined, separate, shared, aliases }));
+}
+
+// Runs the cases of `smoke` with recovery volumes fetched when they are `needed`, or `all` of them at once.
+async function parityModeSmoke(smoke, mode, bucket, staging, settings, more = {}) {
+  const { output, reject_duplicates } = settings;
+  Object.assign(settings, {
+    output: { ...output, download_all_parity: mode === "all", direct_unpack: false, quick_verify: true, password_action: "keep_archive" },
+  }, more);
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  await smoke(bucket, publisher(bucket, staging), mode);
+  Object.assign(settings, { output, reject_duplicates });
+  await save();
+}
+
+// A PAR2 file whose Main packets are all damaged.
+const withoutMain = (body) => {
+  const copy = Buffer.from(body);
+  for (let at = 0; (at = copy.indexOf("PAR 2.0\0Main", at, "latin1")) >= 0;) copy.fill(0, at, at + 16);
+  return copy;
+};
+
+// The first packet of a type in a PAR2 file.
+const firstPacket = (body, type) => {
+  const at = body.indexOf(`PAR 2.0\0${type}`, 0, "latin1") - 48;
+  return body.subarray(at, at + Number(body.readBigUInt64LE(at + 8)));
+};
+
+// Every kind of damage to the recovery volume of a one-block set. Its slice is a copy of `file`, which
+// holds PAR2 packets. `volume` starts with the slice.
+function damagedCopies(file, volume) {
+  const slice = Number(volume.readBigUInt64LE(8));
+  const packets = [];
+  for (let at = 0; (at = file.indexOf("PAR2\0PKT", at, "latin1")) >= 0; at += Number(file.readBigUInt64LE(at + 8))) packets.push(at);
+  const last = packets.at(-1);
+  const cuts = {
+    "in the header": 32, "after the header": 64, "before the copy": 68,
+    ...Object.fromEntries(packets.map((at, number) => [`before copied packet ${number}`, 68 + at])),
+    "after the last copied packet": 68 + last + Number(file.readBigUInt64LE(last + 8)),
+    "before the last byte of the copy": 68 + file.length - 1, "after the copy": 68 + file.length,
+    "one byte into the padding": 68 + file.length + 1, "in the padding": slice - 14, "before the last byte of the slice": slice - 1,
+    "after the slice": slice, "in the next header": slice + 32,
+    "after the next packet": slice + Number(volume.readBigUInt64LE(slice + 8)), "before the last byte": volume.length - 1,
+  };
+  const flips = { magic: 0, length: 8, checksum: 16, "set ID": 32, type: 48, exponent: 64, "first copied byte": 68,
+    "copied packet": 68 + packets[0] + 70, padding: 4150, "next packet": slice + 20 };
+  // The copied Main packet is whole from here on, but the volume does not end where a packet ends.
+  const shows = 68 + last + Number(file.readBigUInt64LE(last + 8));
+  const whole = [cuts["after the slice"], cuts["after the next packet"]];
+  return [["intact", volume, {}],
+    ...Object.entries(cuts).map(([place, end]) => [`cut ${place}`, volume.subarray(0, end),
+      { framed: whole.includes(end), shows: end >= shows && !whole.includes(end) }]),
+    ...Object.entries(flips).map(([place, at]) => {
+      const copy = Buffer.from(volume);
+      copy[at] ^= 1;
+      return [`flipped ${place}`, copy, { headless: ["magic", "length"].includes(place) }];
+    })];
+}
+
+// PAR2 files whose first set describes only `first`. The other sets are read for files that are missing.
+// Each row has the PAR2 file and the files beside it.
+function furtherSets(first, extra) {
+  const own = par2Index([first]);
+  const stale = (name) => [name, Buffer.from("what another version of the file held")];
+  const join = (...bodies) => Buffer.concat(bodies);
+  const recovery = (files) => par2Index(files, 4096, true);
+  const many = Array.from({ length: 30 }, (_, number) => par2Index([extra], 4 * (number + 1)));
+  return {
+    "overlap": [join(own, par2Index([first, extra])), [first, extra]],
+    "overlap, larger set first": [join(par2Index([first, extra]), own), [first, extra]],
+    "overlap, file missing": [join(own, recovery([first, extra])), [first]],
+    "other content of the first file": [join(own, par2Index([stale(first[0]), extra])), [first, extra]],
+    "other content of the second file": [join(own, par2Index([stale(extra[0])])), [first, extra]],
+    "file description only": [join(own, firstPacket(par2Index([extra]), "FileDesc")), [first, extra]],
+    "thirty sets": [join(own, ...many), [first, extra]],
+    "name with a folder": [join(own, par2Index([[`sub/${extra[0]}`, extra[1]]])), [first, [`sub/${extra[0]}`, extra[1]]]],
+    "PAR2 name": [join(own, par2Index([["old.par2", extra[1]]])), [first, extra]],
+  };
+}
+
+// The first header of a volume can name another set. Its other packets show what it describes.
+async function misplacedVolumeSmoke(bucket, published, mode) {
+  const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
+  const zip = ["movie.zip", storedZip([["inside.txt", Buffer.from("stored in the archive")]])];
+  const own = parts.get("<shared-a-par2>")[1];
+  const files = { "misplaced-a": ["a.bin", sharedBytes], "misplaced-a-par2": ["a.par2", own], "misplaced-zip": zip };
+  for (const [id, file] of Object.entries(files)) parts.set(`<${id}>`, file);
+  const headers = {
+    intact: (body) => body,
+    zeroed: (body) => Buffer.from(body).fill(0, 0, 64),
+    "other set": (body) => { const copy = Buffer.from(body); own.copy(copy, 32, 32, 48); return copy; },
+  };
+  const verdicts = {};
+  const check = async (label, articles, expected, fields = {}) => {
+    try {
+      if (Array.isArray(expected)) {
+        await published(`Misplaced PAR2 ${mode} ${label}`, articles, expected, fields);
+      } else {
+        const name = `Misplaced PAR2 ${mode} ${label}`;
+        const id = await add(name, articles, 0, "", { pp: "1" });
+        const result = await finished(id);
+        assert.equal(result.status, "Failed", name);
+        if (expected !== "fails") assert.match(result.fail_message, expected ?? /without usable recovery data/);
+        assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, []);
+      }
+      verdicts[label] = "ok";
+    } catch (error) {
+      verdicts[label] = error.message;
+    }
+  };
+  for (const [header, damage] of Object.entries(headers)) {
+    for (const [beside, archive] of [["", []], [" beside a ZIP", [zip]]]) {
+      const described = [...archive, extra];
+      const index = par2Index(described);
+      const name = archive.length ? "movie" : "extra";
+      const volume = damage(Buffer.concat([index, par2Index(described, 4096, true)]));
+      const kept = header === "intact" ? [] : [volume];
+      parts.set("<misplaced-volume>", [`${name}.par2`, volume]);
+      parts.set("<misplaced-index>", [`${name}.par2`, index]);
+      parts.set("<misplaced-recovery>", [`${name}.vol0+1.par2`, volume]);
+      const posted = ["misplaced-a", ...archive.map(() => "misplaced-zip")];
+      const whole = [["a.bin", sharedBytes], ...described];
+      const stray = kept.map((body) => [`${name}.par2`, body]);
+      await check(`${header}${beside}`, [...posted, "misplaced-a-par2", "misplaced-volume"], [...whole, ...stray]);
+      await check(`${header}${beside}, volume first`, ["misplaced-volume", ...posted, "misplaced-a-par2"], [...whole, ...stray]);
+      await check(`${header}${beside}, own index`, [...posted, "misplaced-a-par2", "misplaced-index", "misplaced-recovery"],
+        [...whole, ...kept.map((body) => [`${name}.vol0+1.par2`, body])]);
+      if (archive.length) {
+        await check(`${header}${beside}, unpacked`, [...posted, "misplaced-a-par2", "misplaced-volume"],
+          [["a.bin", sharedBytes], ["movie/inside.txt", Buffer.from("stored in the archive")], extra, ...stray], { pp: "3" });
+      }
+    }
+  }
+  const both = ["both.par2", Buffer.concat([own, par2Index([extra]), par2Index([extra], 4096, true)])];
+  parts.set("<misplaced-both>", both);
+  await check("two sets in one file", ["misplaced-a", "misplaced-both"], [["a.bin", sharedBytes], extra, both]);
+  const disagree = ["disagree.par2", Buffer.concat([own, par2Index([["a.bin", extra[1]]])])];
+  parts.set("<misplaced-disagree>", disagree);
+  await check("two sets that name different files the same", ["misplaced-a", "misplaced-disagree"], [["a.bin", sharedBytes], disagree]);
+  // A recovery slice can be in a volume that describes only files of another set.
+  const mixed = [firstPacket(par2Index([extra], 4096, true), "RecvSlic"), firstPacket(own, "FileDesc")];
+  parts.set("<mixed-index>", ["extra.par2", par2Index([extra])]);
+  for (const [order, packets] of [["first", mixed], ["last", mixed.toReversed()]]) {
+    const combined = ["combined.par2", Buffer.concat(packets)];
+    parts.set("<mixed-volume>", combined);
+    await check(`slice ${order} in a volume of another set`, ["misplaced-a", "mixed-index", "mixed-volume", "misplaced-a-par2"],
+      [["a.bin", sharedBytes], extra, combined]);
+  }
+  for (const [label, [body, posted]] of Object.entries(furtherSets(["a.bin", sharedBytes], extra))) {
+    if (label === "name with a folder") continue;
+    const volume = ["further.par2", body];
+    const articles = [...posted, volume].map((file, number) => {
+      parts.set(`<further-${number}>`, file);
+      return `further-${number}`;
+    });
+    const whole = [...posted, ...(label.endsWith("file missing") ? [extra] : []), volume];
+    await check(`further set, ${label}`, articles, whole);
+  }
+  const inner = ["inner.txt", Buffer.from("a file inside the container")];
+  // The base uses only the set of the first volume here. The other index may not fail the job.
+  for (const [label, index] of [["old", par2Index([["a.bin", inner[1]]])], ["current", own]]) {
+    const both = par2Index([["a.bin", sharedBytes], extra]);
+    const volume = ["movie.par2", Buffer.concat([both, both])];
+    index.copy(volume[1], 32, 32, 48);
+    const posted = [volume, ["a.bin", sharedBytes], extra, ["a.par2", index]];
+    posted.forEach((file, number) => parts.set(`<misnamed-${number}>`, file));
+    await check(`wrong set ID first, all files present, ${label} index`, posted.map((_, number) => `misnamed-${number}`),
+      label === "old" ? posted : posted.slice(0, 3));
+  }
+  // Two files can have the same length and the same first 16 KiB. One of them does not show that the other arrived.
+  const plain = Buffer.alloc(20_000, 7);
+  const twin = (at) => { const copy = Buffer.from(plain); copy[at] = 8; return ["y.bin", copy]; };
+  for (const [place, at] of [["start", 0], ["16K", 16_384], ["end", plain.length - 1]]) {
+    const [x, y] = [["x.bin", plain], twin(at)];
+    const index = par2Index([x], 32_768);
+    const renamed = ["renamed.bin", y[1]];
+    for (const header of ["own", "other"]) {
+      const volume = (recovery) => {
+        const body = Buffer.concat([par2Index([y], 32_768), ...(recovery ? [par2Index([y], 32_768, true)] : [])]);
+        if (header === "other") index.copy(body, 32, 32, 48);
+        return ["y.par2", body];
+      };
+      const led = volume(true);
+      const kept = header === "other" ? [led] : [];
+      const lookalikes = {
+        "missing": [[x, ["x.par2", index], led], [x, y, ...kept]],
+        "missing, volume first": [[led, x, ["x.par2", index]], [x, y, ...kept]],
+        "missing, no recovery": [[x, ["x.par2", index], volume(false)], "fails"],
+        "missing, no Main packet": [[x, ["x.par2", index], ["y.par2", withoutMain(volume(false)[1])]], "fails"],
+        "present": [[x, y, ["x.par2", index], led], [x, y, ...kept]],
+        "renamed": [[x, renamed, ["x.par2", index], led], [x, header === "own" ? y : renamed, ...kept]],
+        "renamed, volume first": [[led, x, renamed, ["x.par2", index]], [x, y, ...kept]],
+      };
+      for (const [label, [posted, expected]] of Object.entries(lookalikes)) {
+        posted.forEach((file, number) => parts.set(`<twin-${number}>`, file));
+        await check(`twin ${label}, ${place}, ${header}`, posted.map((_, number) => `twin-${number}`), expected);
+      }
+    }
+  }
+  // Two described files can have the same content. One download does not show that both arrived.
+  {
+    const same = Buffer.from("matching data");
+    const [x, left, right, odd] = [["x.bin", Buffer.from("other data")], ...["left.bin", "right.bin", "odd.bin"].map((name) => [name, same])];
+    const index = ["x.par2", par2Index([x])];
+    for (const header of ["own", "other"]) {
+      const volume = (name, described, recovery = true) => {
+        const body = Buffer.concat([par2Index(described), ...(recovery ? [par2Index(described, 4096, true)] : [])]);
+        if (header === "other") index[1].copy(body, 32, 32, 48);
+        return [name, body];
+      };
+      const pair = volume("pair.par2", [left, right]);
+      const kept = header === "other" ? [pair] : [];
+      const rows = {
+        "one missing": [[x, left, index, pair], [x, left, right, ...kept]],
+        "one missing, volume first": [[pair, x, left, index], [x, left, right, ...kept]],
+        "both present": [[x, left, right, index, pair], [x, left, right, ...kept]],
+      };
+      if (header === "other") {
+        const [bare, first, second] = [volume("pair.par2", [left, right], false), volume("left.par2", [left]), volume("right.par2", [right])];
+        const nameless = ["pair.par2", withoutMain(bare[1])];
+        const known = ["left.par2", par2Index([left])];
+        Object.assign(rows, {
+          "one missing, no recovery": [[x, left, index, bare], [x, left, right, bare]],
+          "one missing, no Main packet": [[x, left, index, nameless], [x, left, right, nameless]],
+          "both present, no Main packet": [[x, left, right, index, nameless], [x, left, right, nameless]],
+          "one renamed, one missing": [[x, odd, index, pair], [x, odd, right, pair]],
+          "one set each, right missing": [[x, left, index, first, second], [x, left, right, first, second]],
+          "one set each, left missing": [[x, right, index, first, second], [x, left, right, first, second]],
+          "other set is used": [[x, left, index, known, second], [x, left, right, second]],
+          // One recovery block cannot rebuild two files.
+          "both missing": [[x, index, pair], "fails"],
+          "both missing, no recovery": [[x, index, bare], "fails"],
+        });
+      }
+      for (const [label, [posted, expected]] of Object.entries(rows)) {
+        posted.forEach((file, number) => parts.set(`<same-${number}>`, file));
+        await check(`same ${label}, ${header}`, posted.map((_, number) => `same-${number}`), expected);
+      }
+    }
+  }
+  // A name that only a further set gives is published as a copy. The checksum lists count for it too.
+  {
+    const same = Buffer.from("matching data");
+    const other = Buffer.from("other data");
+    const [x, left, right, odd] = [["x.bin", other], ["left.bin", same], ["right.bin", same], ["odd.bin", same]];
+    const own = par2Index([x]);
+    const further = (...files) => Buffer.concat([par2Index(files), par2Index(files, 4096, true)]);
+    const misled = (body) => { const copy = Buffer.from(body); own.copy(copy, 32, 32, 48); return copy; };
+    const pair = further(left, right);
+    const index = ["x.par2", own];
+    const causes = {
+      "header of another set": [index, ["pair.par2", misled(pair)]],
+      "no Main packet": [index, ["pair.par2", withoutMain(misled(par2Index([left, right])))]],
+      "after another index": [["x.par2", Buffer.concat([own, pair])]],
+    };
+    const kinds = {
+      sfv: (name, body) => `${name} ${crc32(body).toString(16).padStart(8, "0")}\n`,
+      md5: (name, body) => `${createHash("md5").update(body).digest("hex")}  ${name}\n`,
+    };
+    for (const [kind, line] of Object.entries(kinds)) {
+      const mismatch = new RegExp(`${kind.toUpperCase()} checksum mismatch`);
+      const list = (...lines) => [`release.${kind}`, Buffer.from(lines.map(([name, body]) => line(name, body)).join(""))];
+      const [wrong, correct] = [[right[0], other], right];
+      const rows = [];
+      for (const [cause, volumes] of Object.entries(causes)) {
+        const kept = volumes.filter(([name]) => name === "pair.par2" || volumes.length === 1);
+        for (const [label, said] of [["wrong", [wrong]], ["correct", [correct]], ["correct for left, wrong for right", [left, wrong]]]) {
+          const listed = list(...said);
+          rows.push([`${cause}, ${label}`, [x, left, ...volumes, listed], said.includes(wrong) ? mismatch : [x, left, right, ...kept, listed]]);
+        }
+      }
+      const volumes = causes["header of another set"];
+      const kept = volumes[1];
+      const add = (label, posted, expected) => rows.push([label, posted, expected]);
+      add("wrong for left", [x, left, ...volumes, list([left[0], other], correct)], mismatch);
+      add("correct for left only", [x, left, ...volumes, list(left)], [x, left, right, kept, list(left)]);
+      add("two lines for right", [x, left, ...volumes, list(correct, wrong)], /Pipeline step failed/);
+      add("right posted, wrong", [x, left, right, ...volumes, list(wrong)], mismatch);
+      add("scrambled source, wrong", [x, odd, ...volumes, list([odd[0], same], wrong)], mismatch);
+      add("scrambled source, correct", [x, odd, ...volumes, list([odd[0], same], correct)], [x, odd, right, kept, list([odd[0], same], correct)]);
+      // Another file was posted as right.bin, and PAR2 gives it its own name. The copy is right.bin now.
+      const film = ["film.bin", Buffer.from("another file")];
+      const both = par2Index([x, film]);
+      const renamed = Buffer.from(pair);
+      both.copy(renamed, 32, 32, 48);
+      const swapped = [x, left, [right[0], film[1]], ["x.par2", both], ["pair.par2", renamed]];
+      add("other file posted as right, wrong", [...swapped, list([right[0], film[1]])], mismatch);
+      add("other file posted as right, correct", [...swapped, list(correct)], [x, left, right, film, ["pair.par2", renamed], list(correct)]);
+      // A copy can be a list. It counts like a list that was posted.
+      for (const [label, said] of [["wrong", [x[0], same]], ["correct", x]]) {
+        const text = Buffer.from(line(...said));
+        const [source, copied] = [["left.txt", text], [`right.${kind}`, text]];
+        const volume = ["pair.par2", misled(further(source, copied))];
+        add(`copied list, ${label}`, [x, source, index, volume], label === "wrong" ? mismatch : [x, source, copied, volume]);
+      }
+      for (const [label, posted, expected] of rows) {
+        posted.forEach((file, number) => parts.set(`<listed-${number}>`, file));
+        await check(`${kind} list, ${label}`, posted.map((_, number) => `listed-${number}`), expected);
+      }
+    }
+  }
+  // With one block, the recovery slice is a copy of the file, so it holds the PAR2 packets in that file.
+  for (const [holds, recovery] of [["an index", false], ["an index and recovery", true]]) {
+    const members = [inner, ["inner.par2", par2Index([inner], 64, recovery)]];
+    for (const [name, unpacked] of [["disc.bin", false], ["disc.zip", true]]) {
+      const disc = [name, storedZip(members)];
+      parts.set("<one-block>", disc);
+      parts.set("<one-block-index>", ["disc.par2", par2Index([disc])]);
+      parts.set("<one-block-recovery>", ["disc.vol0+1.par2", par2Index([disc], 4096, true)]);
+      await check(`one block that holds ${holds}${unpacked ? ", unpacked" : ""}`, ["one-block", "one-block-index", "one-block-recovery"],
+        unpacked ? members.map(([path, body]) => [`disc/${path}`, body]) : [disc], unpacked ? { pp: "3" } : {});
+      if (recovery || unpacked) continue;
+      for (const [damage, body, { framed, shows, headless }] of damagedCopies(disc[1], parts.get("<one-block-recovery>")[1])) {
+        const volume = ["disc.vol0+1.par2", body];
+        parts.set("<one-block-damaged>", volume);
+        for (const [order, articles] of Object.entries({
+          "index first": ["one-block", "one-block-index", "one-block-damaged"],
+          "volume first": ["one-block-damaged", "one-block", "one-block-index"],
+        })) {
+          // Only the order can place a volume that shows no end or has a damaged header.
+          const fails = (headless || shows) && mode === "all" && order === "volume first";
+          await check(`copy ${damage}, ${order}`, articles, fails ? "fails" : damage === "intact" || framed ? [disc] : [disc, volume]);
+        }
+      }
+    }
+  }
+  // Nothing can rebuild what it describes, but it names the missing file.
+  const named = (described) => ["named.par2", withoutMain(headers["other set"](par2Index(described)))];
+  parts.set("<misplaced-named>", named([extra]));
+  await check("no Main packet, file missing", ["misplaced-a", "misplaced-a-par2", "misplaced-named"], null);
+  const film = ["renamed.zip", zip[1]];
+  parts.set("<misplaced-renamed>", film);
+  parts.set("<misplaced-present>", named([zip]));
+  await check("no Main packet, file present", ["misplaced-a", "misplaced-a-par2", "misplaced-renamed", "misplaced-present"],
+    [["a.bin", sharedBytes], film, parts.get("<misplaced-present>")]);
+  if (shard !== "all") console.log(JSON.stringify({ misplaced: mode, verdicts }, null, 2));
+  assert.deepEqual(Object.entries(verdicts).filter(([, verdict]) => verdict !== "ok"), []);
+}
+
+async function stagedChangeSmoke(bucket, staging, settings) {
+  const { output, reject_duplicates } = settings;
+  settings.output = { ...output, download_all_parity: true, direct_unpack: false, quick_verify: true };
+  settings.reject_duplicates = false;
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const others = ["first", "second"].map((label) => [`${label}.txt`, Buffer.from(`${label} other file`)]);
+  others.forEach((file, index) => parts.set(`<staged-other-${index}>`, file));
+  const verdicts = {};
+  for (const [object, when, extra] of [
+    ["download", "unchanged", 0], ["download", "changed", 0], ["download", "restored", 0], ["download", "interrupted", 0],
+    ["repaired", "unchanged", 0], ["repaired", "changed", 0], ["repaired", "interrupted", 0],
+    ["download", "unchanged", 2], ["download", "changed", 2], ["download", "interrupted", 2],
+    ["repaired", "unchanged", 2], ["repaired", "changed", 2],
+  ]) {
+    // Up to three files are published by the step that prepares them.
+    const name = `Staged change ${object} ${when} ${extra}`;
+    const id = await add(name, ["spoiled-film", "swap-par2", "swap-recovery", "shared-a", "shared-a-par2",
+      ...others.slice(0, extra).map((_, index) => `staged-other-${index}`)], 0, "", { pp: "1" });
+    const result = await finished(id);
+    const prefix = `tv/${name}-${id}-1/`;
+    const { objects } = await bucket.list({ prefix });
+    const attempts = stagedChangeReads.get(id);
+    const step = extra ? "publish standalone files" : "prepare and publish standalone files";
+    assert.ok(attempts.every((attempt) => attempt.name === step), name);
+    if (when === "changed" || when === "interrupted") {
+      assert.equal(result.status, "Failed", name);
+      assert.deepEqual(objects, [], name);
+    } else {
+      assert.equal(result.status, "Completed", result.fail_message);
+      assert.equal(attempts.length, when === "restored" ? 2 : 1, name);
+      const published = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+        key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
+      ])));
+      assert.deepEqual(published, Object.fromEntries([["film.bin", film], ["a.bin", sharedBytes], ...others.slice(0, extra)]
+        .map(([path, body]) => [path, body.toString("base64")])), name);
+    }
+    for (const { reads } of attempts) assert.deepEqual(reads, ["get"], `${name}: one request for a staged file`);
+    assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
+    verdicts[name] = { status: result.status, attempts: attempts.length };
+    stagedChangeReads.delete(id);
+  }
+  Object.assign(settings, { output, reject_duplicates });
+  await save();
+  if (shard === "parity-names") console.log(JSON.stringify(verdicts));
+}
+
+async function earlierVersionSmoke(db, bucket, staging, settings) {
+  const { output, reject_duplicates, passwords } = settings;
+  settings.output = { ...output, download_all_parity: true, direct_unpack: false, quick_verify: true };
+  settings.reject_duplicates = false;
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const damaged = ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"];
+  const encrypted = parts.get("<parity-encrypted>");
+  const verdicts = {};
+  for (const name of ["first", "second", "par2"]) {
+    for (const copy of ["earlier", "cleaned", "cleared"]) parts.set(`<${copy}-${name}>`, parts.get(`<early-${name}>`));
+  }
+  const lookAlike = Buffer.from(film);
+  lookAlike[5_000] ^= 0xff;
+  parts.set("<earlier-look-alike>", ["other.bin", lookAlike]);
+  settings.passwords = [];
+  for (const [mode, articles, attempt, expected, pp = "1"] of [
+    ["good", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["published", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["recorded", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["returned", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["late", ["parity-film", "swap-par2"], 2, [["film.bin", film]]],
+    ["denied", ["parity-film", "swap-par2"], 2, [["film.bin", film]]],
+    ["beside", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["replaced", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["extra", ["parity-film", "swap-par2"], 0, [["film.bin", film]]],
+    ["early", ["earlier-par2", "earlier-first", "earlier-second"], 0, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
+    ["cleaned", ["parity-film", "swap-par2"], 0, [["film.bin", film]]],
+    ["cleaned", ["cleaned-par2", "cleaned-first", "cleaned-second"], 0, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
+    ["cleared", ["cleared-par2", "cleared-first", "cleared-second"], 0, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
+    ["refused", damaged, 1, []],
+    ["digest", ["parity-film", "swap-par2", "swap-recovery"], 0, [["film.bin", film]]],
+    // This version publishes the look-alike as well, but only when it knows that every article had a checksum.
+    ["digest", ["earlier-look-alike", "swap-par2", "swap-recovery"], 0, []],
+    ["planned", ["parity-film", "swap-par2"], 0, []],
+    ["kept", ["parity-encrypted"], 1, [encrypted], "3"],
+    // The earlier version did not record whether the blank file arrived whole, so the check already refuses.
+    ["kept", ["parity-encrypted", "parity-blank-index"], 0, [], "2"],
+    ["kept", ["parity-encrypted", "parity-blank-index"], 0, [], "3"],
+  ]) {
+    const early = mode === "early";
+    Object.assign(settings.output, { direct_unpack: early || mode === "cleaned", password_action: early ? "fail" : "keep_archive" });
+    await save();
+    const name = `Earlier version ${mode} ${pp} ${expected.length}`;
+    const id = await add(name, articles, 0, "", { pp });
+    if (mode === "beside") {
+      assert.equal((await finished(id)).status, "Failed", name);
+      await arr("retry", { value: id }, { method: "POST" });
+    }
+    const result = await finished(id);
+    const prefix = `tv/${name}-${id}`;
+    const left = async () => (await bucket.list({ prefix })).objects.map(({ key }) => key);
+    const folder = `${result.path.replace("/media/incoming/", "")}/`;
+    const published = (await left()).filter((key) => key.startsWith(folder));
+    const actual = await Promise.all(published.map(async (key) => [
+      key.slice(folder.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
+    ]));
+    assert.equal(result.status, expected.length ? "Completed" : "Failed", `${name}: ${result.fail_message}`);
+    assert.deepEqual(actual, expected.map(([path, body]) => [path, body.toString("base64")]), name);
+    if (expected.length) assert.equal(folder, `${prefix}-${attempt + 1}/`, name);
+    if (expected.length === 1) assert.equal(result.storage, `${result.path}/${expected[0][0]}`, name);
+    const landed = { early: ["first/first.txt"], extra: ["film.bin", "stale.bin"], returned: ["film.bin", "stale.bin"] };
+    const late = (landed[mode] ?? []).map((file) => `${prefix}/${file}`);
+    // Terminal cleanup removes the late writes before the job appears in history.
+    assert.deepEqual((await left()).filter((key) => !published.includes(key)), [], name);
+    assert.equal(await db.prepare("SELECT attempt FROM jobs WHERE id = ?").bind(id).first("attempt"), attempt, name);
+    assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
+    verdicts[name] = result.status;
+    if (late.length) { // deleting the job with its files also deletes post-completion late writes, and no other file
+      for (const key of late) await bucket.put(key, "landed after history");
+      const other = `${prefix} other/film.bin`;
+      await bucket.put(other, "another job");
+      await arr("history", { name: "delete", value: id, del_files: 1 });
+      await until(async () => (await left()).length === 1);
+      assert.deepEqual(await left(), [other], name);
+      assert.equal(await db.prepare("SELECT count(*) AS n FROM final_objects WHERE job_id = ?").bind(id).first("n"), 0, name);
+      await bucket.delete(other);
+    }
+    if (mode === "late") { // the earlier version's last statement ends a job, also one that waits to start again
+      await assert.rejects(db.batch([
+        db.prepare("UPDATE jobs SET state = 'queued', cleanup = 1, finished = NULL WHERE id = ?").bind(id),
+        db.prepare("UPDATE jobs SET running = 0, cleanup = 0, finished = unixepoch() WHERE id = ? AND cleanup = 1").bind(id),
+      ]), /started again/);
+    }
+    // The same result, but its version had also deleted the NZB. It had put off a failed cleanup, or not.
+    for (const running of mode === "recorded" ? [1, 0] : []) {
+      await db.prepare(`UPDATE jobs SET state = 'completed', output = ?, attempt = 0, running = ?, cleanup = 1,
+        ended_attempt = NULL, finished = NULL WHERE id = ?`).bind(result.path, running, id).run();
+      await api("/api?mode=resume");
+      const { status, fail_message } = await finished(id);
+      assert.equal(status, "Failed", `${name} ${running}`);
+      assert.match(fail_message, /Add the NZB again/);
+      assert.deepEqual(await left(), [], name);
+    }
+  }
+  parts.set("<earlier-child-1>", ["one.txt", Buffer.from("first nested file")]);
+  parts.set("<earlier-child-2>", ["two.txt", Buffer.from("second nested file")]);
+  parts.set("<earlier-nested>", ["nested.zip", storedZip([
+    ["nested one.nzb", Buffer.from(index(["earlier-child-1"]))], ["nested two.nzb", Buffer.from(index(["earlier-child-2"]))],
+  ])]);
+  settings.output.resubmit_nzb_only = true;
+  const children = async (id) => (await db.prepare("SELECT id, name, hidden, state FROM jobs WHERE nested_parent = ? ORDER BY name, hidden").bind(id).all()).results;
+  const { reject_duplicate_names } = settings;
+  for (const rejects of [false, true]) {
+    settings.reject_duplicate_names = rejects;
+    await save();
+    const id = await add(`Earlier version nested ${rejects}`, ["earlier-nested"], 0, "", { pp: "3" });
+    const result = await finished(id);
+    assert.equal(result.status, "Completed", result.fail_message);
+    const queued = await children(id);
+    assert.deepEqual(queued.map(({ name, hidden }) => [name, hidden]), [["nested one", 0], ["nested one", 1], ["nested two", 0]]);
+    for (const child of queued.filter(({ hidden }) => !hidden)) assert.equal((await finished(child.id)).status, "Completed");
+    if (rejects) {
+      const repeated = await add("Earlier version nested again", ["earlier-nested"], 0, "", { pp: "3" });
+      assert.match((await finished(repeated)).fail_message, /nested NZB.*duplicates/);
+      assert.ok((await children(repeated)).every(({ hidden, state }) => hidden && state === "deleted"));
+      assert.deepEqual((await children(id)).map(({ state }) => state), ["completed", "deleted", "completed"]);
+    } else {
+      for (const { id: child } of queued) await db.prepare("UPDATE jobs SET name = name || ' ' || id WHERE id = ?").bind(child).run();
+    }
+    verdicts[`nested ${rejects}`] = result.status;
+  }
+  Object.assign(settings, { output, reject_duplicates, reject_duplicate_names, passwords });
+  await save();
+  if (shard === "parity-names") console.log(JSON.stringify(verdicts));
 }
 
 // Files with scrambled names whose first 16 KiB are damaged or lost.
-async function damagedStartSmoke(bucket, published) {
-  let posted = 0;
-  // Posts a file in articles of the given sizes. A lost article is in the NZB, but not on the server.
-  // `whole` is the file whose checksum the poster wrote on the last article, as Nyuu does.
-  const post = (body, { sizes = [body.length], lost = -1, name, whole, raw } = {}) => {
+let posted = 0;
+async function damagedStartSmoke(bucket, published, fetched) {
+  // Posts a file in articles of the given sizes. Lost articles are in the NZB, but not on the server.
+  // `whole` is the file whose checksum the poster wrote on the last article, as Nyuu does. `sums`
+  // gives the checksum of the whole file that each article has. `bare` is the first article without a
+  // checksum of its own.
+  const post = (body, { sizes = [body.length], lost = -1, name, whole, raw, sums, bare = -1 } = {}) => {
     const id = `${raw ? "download-raw" : "damaged"}-start-${posted++}`;
     name ??= createHash("md5").update(id).digest("hex").slice(0, 24);
     let offset = 0;
     const segments = sizes.map((size, number) => {
       const part = body.subarray(offset, offset + size);
-      const checksum = whole && number === sizes.length - 1 ? crc32(whole) : undefined;
+      const checksum = sums ? sums[number] : whole && number === sizes.length - 1 ? crc32(whole) : undefined;
       if (raw) {
-        rawFrames.set(`<${id}-${number}>`, number === lost ? null : yencFrame(name, body, offset, part, number + 1, checksum));
-      } else if (number !== lost) {
-        parts.set(`<${id}-${number}>`, [name, part, offset, body.length, checksum]);
+        rawFrames.set(`<${id}-${number}>`, [lost].flat().includes(number) ? null : yencFrame(name, body, offset, part, number + 1, checksum, number !== bare));
+      } else if (![lost].flat().includes(number)) {
+        parts.set(`<${id}-${number}>`, [name, part, offset, body.length, checksum, number !== bare]);
       }
       offset += size;
       return `<segment bytes="${size}" number="${number + 1}">${id}-${number}</segment>`;
@@ -6014,6 +6796,7 @@ async function damagedStartSmoke(bucket, published) {
 
   // One block holds the whole file, so no block of the download is intact.
   const note = ["note.bin", Buffer.from(Array.from({ length: 6_000 }, (_, i) => (i * i + 5) % 253))];
+  const noteSet = par2Index([note], 8_192, true);
   // Two sets describe two versions with the same later blocks. Only the version in the set that is
   // checked last was posted. The other set may borrow its blocks, but must not take it away.
   const versions = [1, 2].map((version) => {
@@ -6024,6 +6807,7 @@ async function damagedStartSmoke(bucket, published) {
   const lone = Buffer.from(Array.from({ length: 9_000 }, (_, i) => (i * 7 + 1) % 241));
   // Files that PAR2 does not describe. Each differs from the film in the named places only.
   const other = changed(film, 5_000);
+  const sfv = ["other.sfv", Buffer.from(`other.bin ${crc32(other).toString(16).padStart(8, "0")}\n`)];
   const otherStart = changed(film, 5, 100, 4_000);
   const otherZeros = Buffer.from(film).fill(0, 4_200, 4_300);
   const inside = ["inside.txt", Buffer.from(Array.from({ length: 18_000 }, (_, i) => (i * 13 + 3) % 239))];
@@ -6035,6 +6819,11 @@ async function damagedStartSmoke(bucket, published) {
   // Another file with the size and the first 16 KiB of the film. All bytes after that differ.
   const tail = Buffer.from(film.map((byte, offset) => offset < 16_384 ? byte : byte ^ 0xff));
   const lostTail = { sizes: [16_384, 1_808, 1_808], lost: 1 };
+  // Another file with the size and the CRC-32 of the film. The bytes are the CRC-32 polynomial.
+  const twin = Buffer.from(film);
+  [0x41, 0x06, 0x71, 0xdb, 0x01].forEach((bits, position) => { twin[5_000 + position] ^= bits; });
+  assert.equal(crc32(twin), crc32(film));
+  const lostVolume = post(volume[1], { name: "swap.vol2+2.par2", lost: 0 });
   const scrambled = "0f3c5a7e9b1d2f4068a7c9e1b3d5f702";
   // PAR2 has the name in Latin-1. The article service reports the yEnc name of the same file like this.
   const latin = Buffer.from("Bl\u00fcte.bin", "latin1");
@@ -6047,15 +6836,86 @@ async function damagedStartSmoke(bucket, published) {
   const bundle = Buffer.concat([packed[1], par2Index([packed], 4_096, true)]);
   const mainAt = bundle.indexOf("PAR 2.0\0Main") - 48;
   const lostMain = { name: "bundle.7z", sizes: [mainAt, 92, bundle.length - mainAt - 92], lost: 1 };
+  // An ordinary file, and one that only begins with packets of the film's set.
+  const plain = (body, name, lost = {}) => [post(film), ...parity(), post(body, { ...lost, name })];
+  const mixed = Buffer.concat([index[1], lone]);
+  const sliceSizes = [4_500, 1_000, volume[1].length - 5_500];
+  const lostMixed = { sizes: [4_096, 1_000, mixed.length - 5_096], lost: 1 };
+  // Sets of another file that are checked before and after the set of the film.
+  const neighbours = [-1, 1].map((order) => {
+    for (let seed = 1; ; seed += 1) {
+      const file = ["film-notes.bin", Buffer.from(Array.from({ length: 6_000 }, (_, i) => (i * i + seed) % 253))];
+      const set = par2Index([file], 8_192, true);
+      if (Math.sign(Buffer.compare(set.subarray(32, 48), index[1].subarray(32, 48))) === order) return { file, set };
+    }
+  });
+  // One slice fills most articles of this volume.
+  const [largeIndex, large] = [false, true].map((recovery) => par2Index(repaired, 16_384, recovery));
+  const largeVolume = { name: "large.vol0+1.par2", sizes: [...Array(8).fill(2_000), large.length - 16_000] };
+  // One slice of 1 MiB fills all articles but the last.
+  const [hugeIndex, huge] = [false, true].map((recovery) => par2Index(repaired, 1_048_576, recovery));
+  const hugeSizes = [...Array(8).fill(131_072), huge.length - 1_048_576];
+  const smallSizes = [...Array(9).fill(1_000), volume[1].length - 9_000];
+  const zipVolume = par2Index([zip], 4_096, true);
+  const zipSizes = [...Array(4).fill(1_000), zipVolume.length - 4_000];
+  // A lost article in the packet of the block checksums. The index holds the same packet.
+  const checksumsAt = large.indexOf("PAR 2.0\0IFSC") - 48;
+  const checksumSizes = [checksumsAt + 70, 20, large.length - checksumsAt - 90];
+  // Other bytes in some articles. The packet headers, the size and the article checksums stay valid.
+  const foreign = (body, sizes, ...articles) => {
+    const copy = Buffer.from(body);
+    let offset = 0;
+    for (const [number, size] of sizes.entries()) {
+      if (articles.includes(number)) for (let at = offset; at < offset + size; at += 1) copy[at] = (at * 7 + 1) % 241;
+      offset += size;
+    }
+    return copy;
+  };
+  const interior = [1, 2, 3, 4, 5, 6, 7];
+  // The packets of the film's volume, with other packets between the slices as in the larger volumes
+  // of par2cmdline.
+  const packets = [];
+  for (let at = 0; at < volume[1].length; at += packets.at(-1).length) {
+    packets.push(volume[1].subarray(at, at + Number(volume[1].readBigUInt64LE(at + 8))));
+  }
+  const [slice, main, description, checksums, nextSlice] = packets;
+  const woven = Buffer.concat([slice, main, nextSlice, description, checksums, ...packets.slice(5)]);
+  const articles = (body, size) => Array.from({ length: Math.ceil(body.length / size) }, (_, n) => Math.min(size, body.length - n * size));
+  // The volume beside a film. `body` is what was posted, and one of its articles is lost.
+  const wovenLost = (size, lost, damaged, body = woven, sums) => [post(film, damaged ? { ...lostTail, name: "film.bin" } : {}),
+    ...parity(), post(body, { name: "suspect.vol0+2.par2", sizes: articles(woven, size), lost, sums })];
+  // The damaged film has a second, genuine volume that repairs it.
+  const beside = (set, spare, damaged, ...suspect) => [post(film, damaged ? { ...lostTail, name: "film.bin" } : {}),
+    post(set, { name: "set.par2" }), ...damaged ? [post(spare, { name: "spare.vol0+1.par2" })] : [], post(...suspect)];
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
+  // An extra copy of the film, or a file that differs from it. `marks` are the checksums, as below.
+  const copySizes = [4_096, 4_096, 4_096, 4_096, 3_616];
+  const extra = (name, body, lost, marks = "") => post(body, { name, sizes: copySizes, lost, raw: true,
+    sums: [...marks].map((mark) => ({ w: crc32(film), b: crc32(body), o: 0x12345678 })[mark]) });
+  const inGap = (lost) => foreign(film, copySizes, lost);
+  // The lost bytes of this film are zeros, so PAR2 finds nothing wrong with what arrived.
+  const zeroFilm = ["film.bin", Buffer.from(film).fill(0, 4_096, 8_192)];
+  const zeroSet = () => post(par2Index([zeroFilm]), { name: "zero.par2" });
+  const zeroGap = (name, sums) => post(zeroFilm[1], { name, sizes: copySizes, lost: 1, raw: true, sums });
+  const empty = ["empty.bin", Buffer.alloc(0)];
   // gzip ends with the checksum of its data, so these different files have one size and one CRC-32.
   const dumps = [65, 66].map((byte) => gzipSync(Buffer.alloc(20_000, byte), { level: 0 }));
   assert.deepEqual([dumps[0].length, crc32(dumps[0])], [dumps[1].length, crc32(dumps[1])]);
+  const [gzip, different] = dumps;
+  assert.equal(gzip.length, 20_023);
+  assert.equal(crc32(gzip), crc32(different));
+  const gzipJob = (body) => [
+    post(gzip, { name: "backup.gz" }),
+    post(par2Index([["backup.gz", gzip]]), { name: "backup.par2" }),
+    post(body, { name: "other.gz", sizes: [4_096, 4_096, 11_831], lost: 1, whole: body }),
+  ];
+
+  const zeroTail = ["zeros.bin", Buffer.from(film).fill(0, 16_384, 18_192)];
   const lostMiddle = { sizes: [4_096, 4_096, dumps[1].length - 8_192], lost: 1, whole: dumps[1] };
-  const large = Buffer.alloc(16 * 1024 ** 2 + 9_000, film);
-  const largeSizes = Array.from({ length: 17 }, (_, i) => Math.min(1024 ** 2, large.length - i * 1024 ** 2));
+  const duplicateBody = Buffer.alloc(16 * 1024 ** 2 + 9_000, film);
+  const duplicateSizes = Array.from({ length: 17 }, (_, i) => Math.min(1024 ** 2, duplicateBody.length - i * 1024 ** 2));
 
   // Nothing proves that an incomplete file is the whole one with its name, so no copy of it is dropped.
   const dump = (which, options) => post(dumps[which], { ...options, name: "backup.gz" });
@@ -6076,10 +6936,11 @@ async function damagedStartSmoke(bucket, published) {
     const result = await finished(id);
     assert.equal(result.status, "Failed", `${title}: a job that would lose a file must fail`);
     assert.match(result.fail_message, /^(output filenames collide|download has missing or damaged files|Insufficient PAR2 recovery)/, title);
-    assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}/` })).objects, []);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}` })).objects, []);
   }
 
-  for (const [name, files, expected, pp] of [
+  const unchecked = (name, output = repaired) => [output, "1", name + " could not be checked."];
+  for (const [name, files, expected, pp, notice] of [
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
       [...repaired, [copy, changed(film, 16_383)]]],
     ["first byte after the first 16 KiB", [post(changed(film, 16_384), { name: copy }), ...parity()],
@@ -6094,7 +6955,7 @@ async function damagedStartSmoke(bucket, published) {
     // It also keeps a name that is changed in other files.
     ["scrambled video", [post(changed(video[1], 18_000), { name: scrambled }), post(par2Index([video], 4_096, true), { name: "show.par2" })],
       [video, [scrambled, changed(video[1], 18_000)]]],
-    ["name in another case", [post(changed(film, 18_000), { name: "Film.BIN" }), ...parity()], repaired],
+    ["name in another case", [post(changed(film, 18_000), { name: "Film.BIN" }), ...parity()], [...repaired, ["d0", changed(film, 18_000)]]],
     ["name that is not UTF-8", [post(film, { name: latinName }), post(par2Index([[latin, film]]), { name: "latin.par2" })], [[latinName, film]]],
     ["scrambled name for one that is not UTF-8", [post(film, { name: scrambled }), post(par2Index([[latin, film]]), { name: "latin.par2" })],
       [[latinName, film]]],
@@ -6102,7 +6963,7 @@ async function damagedStartSmoke(bucket, published) {
       post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]]]],
     // PAR2 describes a file that is not in the NZB. This one only has a name that reads the same.
     ["other file with a name that is not UTF-8", [post(tail.subarray(0, 6_000), { name: latinName }),
-      post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]], ["job-d0", tail.subarray(0, 6_000)]]],
+      post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]], ["d0", tail.subarray(0, 6_000)]]],
     ["look-alike without a name", [post(tail, { name: "" }), ...parity()], [...repaired, ["unknown-job-d0", tail]]],
     // The name of the note and a path cannot be used, so the position in the NZB is the name.
     ["look-alikes without a usable name", [post(tail, { name: "Note.BIN" }), ...parity(), post(note[1]),
@@ -6116,22 +6977,56 @@ async function damagedStartSmoke(bucket, published) {
     ...[["damaged archive", 9_000], ["archive with a damaged end", 17_000]].map(([name, offset]) => [name,
       [post(changed(zip[1], offset), { name: scrambled }), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
       [["inside/inside.txt", inside[1]], [scrambled, changed(zip[1], offset)]], "3"]),
+    // The first article of these has no checksum, so nothing shows that it arrived undamaged.
+    ...[["start", 100], ["end", 18_000]].flatMap(([place, offset]) => [
+      [`look-alike with another ${place} and no checksum`, [post(changed(film, offset), { name: copy, bare: 0 }), ...parity()], null],
+      [`film with a damaged ${place}`, [post(changed(film, offset), { name: copy, bare: 0, whole: film }), ...parity()], repaired],
+    ]),
+    ["look-alike with one article without a checksum",
+      [post(other, { name: "other.bin", sizes: [4_096, 4_096, 11_808], bare: 1, raw: true }), ...parity()], null],
+    ["look-alike whose checksum is of another file", [post(other, { bare: 0, whole: lone }), ...parity()], null],
+    ["look-alike with a checksum of the whole file only", [post(other, { name: "other.bin", bare: 0, whole: other }), ...parity()],
+      [...repaired, ["other.bin", other]]],
+    ["look-alike with the CRC-32 of the film", [post(twin, { name: "other.bin", bare: 0, whole: twin }), ...parity()],
+      [...repaired, ["other.bin", twin]]],
+    ["look-alike in an SFV", [post(other, { name: "other.bin", bare: 0 }), ...parity(), post(sfv[1], { name: sfv[0] })],
+      [...repaired, ["other.bin", other], sfv]],
+    // Only one of the two lends its blocks to the film.
+    ["two look-alikes and one checksum", [post(changed(film, 100), { name: copy }), ...parity(),
+      post(other, { name: "other.bin", bare: 0 })], null],
+    // The lost volume can describe the look-alike. The checksums of its articles still show that it is what was posted.
+    ["look-alike beside a lost volume", [post(other, { name: "other.zip" }), ...parity(), lostVolume],
+      ...unchecked("swap.vol2+2.par2", [...repaired, ["other.zip", other]])],
+    ["look-alike with an unchecked article beside a lost volume",
+      [post(other, { name: "other.zip", sizes: [4_096, 15_904], bare: 0 }), ...parity(), lostVolume], null],
     ["RAR volumes after r99", rarSet("rar", "r98", "r99", "s00", "s01", "s02", "s03"), [rarOutput], "3"],
     // The set ends at `.r99`. These names look like volumes far behind it, but the files are no part of it.
     ...["old.x64", "old.s+1"].map((name) => [`RAR set up to r99 and ${name}`,
       [...rarSet("rar", "r94", "r95", "r96", "r97", "r98", "r99"), post(sidecar, { name })], [rarOutput, [name, sidecar]], "3"]),
+    ["different gzip with the same CRC32", gzipJob(different), null],
+    ["incomplete second post under another name", gzipJob(gzip), [["backup.gz", gzip]]],
+    ["lost article staged as matching zeros", [post(film, lostTail),
+      post(par2Index([zeroTail]), { name: "zeros.par2" })], null],
+    ...[[1, false], [0, false], [1, true]].map(([lost, all]) => [
+      `scrambled 7z missing article ${lost}, scrambled parity ${all}`,
+      [post(packed[1], { sizes: [4_096, 4_096, packed[1].length - 8_192], lost, whole: packed[1] }),
+        post(par2Index([packed], 4_096, true), all ? {} : { name: "packed.par2" })], [packed]]),
     ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
     ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
-    // Its first packet names the set, so the slices that arrived count.
-    ["scrambled volume with a lost end", [post(changed(film, 18_000), { name: copy }), parity()[0],
-      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], [...repaired, [copy, changed(film, 18_000)]]],
+    // Every article has the checksum. Without it, the job says that nothing shows what was lost.
+    ...[true, false].map((summed) => [`scrambled volume with a lost end${summed ? "" : " and no checksum"}`,
+      [post(changed(film, 18_000), { name: copy }), parity()[0], post(volume[1], { name: scrambled, sizes: [4_500, volume[1].length - 4_500], lost: 1,
+        sums: summed ? Array(2).fill(crc32(volume[1])) : undefined })],
+      ...summed ? [[...repaired, [copy, changed(film, 18_000)]]] : unchecked(scrambled, [...repaired, [copy, changed(film, 18_000)]])]),
+    ["scrambled volume with other data after its lost article", [post(film), parity()[0],
+      post(Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, volume[1].length - 5_500)]), { name: scrambled, sizes: sliceSizes, lost: 1 })], null],
     ["file listed twice", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" }), post(lone, { name: "lone.bin" })],
       [...repaired, ["lone.bin", lone]]],
     ["file listed twice without processing", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" })], repaired, "0"],
-    ["file of two parts listed twice", [1, 2].map(() => post(large, { name: "large.bin", sizes: largeSizes })), [["large.bin", large]]],
+    ["file of two parts listed twice", [1, 2].map(() => post(duplicateBody, { name: "large.bin", sizes: duplicateSizes })), [["large.bin", duplicateBody]]],
     ["archive and PAR2 listed twice", [post(zip[1], { name: zip[0] }), post(zip[1], { name: zip[0] }),
       ...[1, 2].map(() => post(par2Index([zip]), { name: "zip.par2" }))], [["inside/inside.txt", inside[1]]], "3"],
     // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
@@ -6145,6 +7040,19 @@ async function damagedStartSmoke(bucket, published) {
     ["incomplete archive that ends with PAR2 data", [post(film), ...parity(), post(bundle, { ...lostMain, whole: bundle })], null],
     ["two versions", [post(versions[1][1]), post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }),
       post(par2Index([versions[1]]), { name: "last.par2" })], versions],
+    // The first set takes the look-alike for its file, and then the last set has a file with its name.
+    ["look-alike with the name of another file", [post(changed(versions[0][1], 18_000), { name: versions[1][0] }), post(versions[1][1]),
+      post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }), post(par2Index([versions[1]]), { name: "last.par2" })],
+      [...versions, ["d0", changed(versions[0][1], 18_000)]]],
+    ["incomplete look-alike with the name of another file", [post(versions[0][1], { ...lostTail, name: versions[1][0] }), post(versions[1][1]),
+      post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }), post(par2Index([versions[1]]), { name: "last.par2" })], null],
+    // It lends its blocks to the film, whose set has the lower ID. Then the other set repairs the note in its place.
+    ["look-alike that a later set repairs", [post(other, { name: "note.bin" }), post(par2Index(repaired, 8_192, true), { name: "film.par2" }),
+      post(par2Index([note], 8_192, true), { name: "note.par2" })], [...repaired, note, ["d0", other]]],
+    // This one differs from both files in the first block only, so it can be a damaged copy of the file with its name.
+    ["damaged file with blocks of another file", [post(changed(versions[1][1], 100), { name: versions[1][0] }),
+      ...versions.map((file, position) => post(par2Index([file], 4_096, true), { name: `${position}.par2` }))],
+      [...versions, ["d0", changed(versions[1][1], 100)]]],
     ["file without PAR2", [post(film), ...parity(), post(lone, { sizes: [4_096, 4_904], lost: 0, whole: lone })], null],
     // Every byte that arrived is a byte of the film. Only the lost article was different.
     ["look-alike with a different lost start", [post(otherStart, { ...lostStart, whole: otherStart }), ...parity()], null],
@@ -6160,19 +7068,274 @@ async function damagedStartSmoke(bucket, published) {
     // These two posts differ at byte 18,000 only. That byte is lost, so the same bytes arrive.
     ["lost later article without a checksum", [post(film, lostTail), ...parity()], null],
     ["look-alike with a different lost article", [post(changed(film, 18_000), lostTail), ...parity()], null],
+    // PAR2 files are known by their packets, not by their names.
+    ["ordinary file named like PAR2", plain(lone, "x.par2"), [...repaired, ["x.par2", lone]]],
+    ["ordinary file named like a volume", plain(lone, "x.vol0+1.par2"), [...repaired, ["x.vol0+1.par2", lone]]],
+    ["incomplete file named like PAR2", plain(lone, "x.par2", { sizes: [4_096, 4_904], lost: 0 }), ...unchecked("x.par2")],
+    ["incomplete file named like PAR2 with a checksum",
+      plain(lone, "x.par2", { sizes: [4_096, 4_904], lost: 1, whole: lone }), null],
+    ["lost file named like PAR2", plain(lone, "x.par2", { lost: 0 }), ...unchecked("x.par2")],
+    ["file that begins with PAR2 packets", plain(mixed, "mixed.bin"), [...repaired, ["mixed.bin", mixed]]],
+    ["PAR2 name and packets before other data", plain(mixed, "mixed.par2"), [...repaired, ["mixed.par2", mixed]]],
+    ["incomplete file that begins with PAR2 packets", plain(mixed, "mixed.bin", { ...lostMixed, whole: mixed }), null],
+    ["incomplete PAR2 name and packets before other data", plain(mixed, "mixed.par2", lostMixed), null],
+    // The packets arrived whole. What follows them is another file, however little of it is left.
+    ...[[40, 7], [56, 7], [1_000, 7], [1_000, 100], [1_000, 179], [1_000, 180], [5_000, 3_000]].flatMap(([gap, left]) =>
+      [false, true].map((summed) => {
+        const body = Buffer.concat([index[1], lone.subarray(0, gap + left)]);
+        return [`other data after packets ${gap} ${left}${summed ? " with a checksum" : ""}`,
+          plain(body, "mixed.par2", { sizes: [index[1].length, gap, left], lost: 1, whole: summed ? body : undefined }), null];
+      })),
+    ...["mixed.par2", "mixed.bin"].map((name) => [`lost data after packets in ${name}`,
+      plain(mixed, name, { sizes: [index[1].length, lone.length], lost: 1 }), null]),
+    ["other data after packets and a damaged film", [post(film, { ...lostTail, name: "film.bin" }), ...parity(),
+      post(mixed, { name: "mixed.par2", sizes: [index[1].length, 1_000, 8_000], lost: 1 })], null],
+    ...neighbours.map(({ file, set }, order) => [`other data after packets and set ${order}`,
+      [post(file[1], { name: file[0] }), post(set, { name: "notes.par2" }), ...plain(mixed.subarray(0, 1_604), "mixed.par2",
+        { sizes: [index[1].length, 1_000, 100], lost: 1 })], null]),
+    ["other data after packets with an archive", [post(zip[1], { name: zip[0] }), post(par2Index([zip], 4_096, true), { name: "zip.par2" }),
+      ...plain(mixed.subarray(0, 1_604), "mixed.par2", { sizes: [index[1].length, 1_000, 100], lost: 1 })], null, "3"],
+    // On demand, a file with the name of a volume is downloaded after the first check.
+    ...[["whole", {}], ["damaged", lostTail]].flatMap(([state, damage]) => {
+      const files = (body, lost) => [post(film, { ...damage, name: "film.bin" }), ...parity(), post(body, { ...lost, name: "swap.vol2+1.par2" })];
+      return [[`ordinary volume name beside a ${state} film`, files(lone), [...repaired, ["swap.vol2+1.par2", lone]]],
+        [`packets and other data in a volume name beside a ${state} film`, files(mixed), [...repaired, ["swap.vol2+1.par2", mixed]]],
+        [`incomplete ordinary volume name beside a ${state} film`, files(lone, { sizes: [4_096, 4_904], lost: 1 }), null],
+        [`lost ordinary volume name beside a ${state} film`, files(lone, { lost: 0 }), ...unchecked("swap.vol2+1.par2")]];
+    }),
+    ["ordinary volume name beside an archive", [post(zip[1], { name: zip[0] }), post(par2Index([zip], 4_096, true), { name: "zip.par2" }),
+      post(lone, { name: "zip.vol1+1.par2" })], [["inside/inside.txt", inside[1]], ["zip.vol1+1.par2", lone]], "3"],
+    ["incomplete PAR2 name and packets after other data", plain(backup, "backup.par2", lostBackup), null],
+    // Another file with the name of the film.
+    ["different film", [post(tail, { name: "film.bin" }), ...parity()], [...repaired, ["d0", tail]]],
+    ["different film in another case", [post(tail, { name: "FILM.BIN" }), ...parity()], [...repaired, ["d0", tail]]],
+    ...["film.bin", "FILM.BIN"].flatMap((name) => [
+      [`incomplete different ${name}`, [post(tail, { ...lostStart, name }), ...parity()], null],
+      [`incomplete ${name} with different zeros`, [post(otherZeros, { ...lostTail, name }), ...parity()], null],
+      [`${name} with a different lost article`, [post(changed(film, 18_000), { ...lostTail, name, whole: changed(film, 18_000) }), ...parity()], null],
+      [`damaged ${name}`, [post(film, { ...lostTail, name }), ...parity()], repaired],
+    ]),
+    // The NZB must name exactly the member that the set can rebuild.
+    ...["note.bin", "NOTE.BIN"].map((name) => [`wholly lost ${name}`,
+      [post(note[1], { name, lost: 0 }), post(noteSet, { name: "note.par2" })], name === note[0] ? [note] : null,
+      "1", "note.bin was rebuilt from PAR2. No part of the original arrived."]),
+    ["file that was not posted", [post(noteSet, { name: "note.par2" })], [note]],
+    ["empty file", [post(film), ...parity(), post(empty[1], { name: empty[0] })], [...repaired, empty]],
+    ["empty file that PAR2 names", [post(film), post(empty[1], { name: empty[0] }), post(par2Index([...repaired, empty]), { name: "both.par2" })],
+      [...repaired, empty]],
+    ["lost empty file that PAR2 names", [post(film), post(empty[1], { name: empty[0], lost: 0 }),
+      post(par2Index([...repaired, empty]), { name: "both.par2" })], null],
+    // The whole film arrived too, so another download with its name is one more file.
+    ...["film.bin", "FILM.BIN"].flatMap((name, spelling) => [0, 1, 2, 3, 4].flatMap((lost) => {
+      const whole = lost % 2 ? scrambled : "holiday.bin";
+      const files = (one) => (lost + spelling) % 2 ? [one, post(film, { name: whole }), ...parity()] : [post(film, { name: whole }), one, ...parity()];
+      return [
+        [`whole film and an extra ${name} without article ${lost}`, files(extra(name, lost % 2 ? film : inGap(lost), lost)), null],
+        ...lost % 2 ? [] : [[`whole film and a proven ${name} without article ${lost}`, files(extra(name, film, lost, "wwwww")),
+          // With equal first 16 KiB, neither of the two is taken for the film, so the whole copy keeps its name.
+          spelling && lost < 4 ? repaired : [...repaired, [whole, film]]]],
+      ];
+    })),
+    ["whole film and another film.bin with a checksum", [post(film, { name: "holiday.bin" }), extra("film.bin", inGap(1), 1, "bbbbb"), ...parity()], null],
+    ["two damaged films", [extra("film.bin", film, 1), extra("FILM.BIN", film, 3), ...parity()], null],
+    ["damaged film and a proven copy", [extra("film.bin", film, 1), extra("holiday.bin", film, 3, "wwwww"), ...parity()], null],
+    ["proven film and a proven copy", [extra("film.bin", film, 1, "wwwww"), extra("holiday.bin", film, 3, "wwwww"), ...parity()], repaired],
+    // The checksum is the one of the film, but a byte that arrived is not.
+    ...["holiday.bin", "FILM.BIN"].flatMap((name) => [[0, 4, "w----"], [16_383, 1, "w----"], [17_000, 0, "-w---"], [19_999, [1, 2], "----w"]]
+      .map(([at, lost, marks]) => [`${name} with another byte ${at} and the checksum of the film`,
+        [post(film), extra(name, changed(film, at), lost, marks), ...parity()], null])),
+    ["copy of the film with two checksums", [post(film), extra("holiday.bin", film, 1, "w---o"), ...parity()], null],
+    ...[[4, "w----"], [0, "-w---"], [[1, 3], "----w"]].map(([lost, marks]) => [`copy of the film without article ${lost}`,
+      [post(film, { name: "film.bin" }), extra("holiday.bin", film, lost, marks), ...parity()], repaired]),
+    // A name in another case is another name, unless the file begins like the film.
+    ["damaged FILM.BIN without its first article", [extra("FILM.BIN", film, 0), ...parity()], null],
+    ["other FILM.BIN without its first article", [extra("FILM.BIN", changed(film, 18_000), 0), ...parity()], null],
+    ["film with zeros in its gap", [zeroGap("film.bin"), zeroSet()], [zeroFilm]],
+    ["film with zeros in its gap and another checksum", [zeroGap("film.bin", [0x12345678]), zeroSet()], null],
+    ["other name with zeros in its gap", [zeroGap("holiday.bin"), zeroSet()], null],
+    ["other name with zeros in its gap and a checksum", [zeroGap("holiday.bin", [crc32(zeroFilm[1])]), zeroSet()], [zeroFilm]],
+    ["zeros in the gap of an extra film", [zeroGap("film.bin"), post(zeroFilm[1], { name: "holiday.bin" }), zeroSet()], null],
+    ["damaged film with a checksum", [post(film, { ...lostStart, name: "film.bin", whole: film }), ...parity()], repaired],
+    ...neighbours.flatMap(({ file, set }, order) => {
+      const files = (lost) => [post(tail, { name: file[0], ...lost }), ...parity(), post(set, { name: "notes.par2" })];
+      // Once the other set has replaced the look-alike, nothing is left to repair the film with.
+      return [[`look-alike with a name of set ${order}`, files(), order ? [...repaired, file, ["d0", tail]] : null],
+        [`film and a look-alike with a name of set ${order}`, [...files(), post(film)], [...repaired, file, ["d0", tail]]],
+        [`incomplete look-alike with a name of set ${order}`, files(lostTail), null]];
+    }),
+    // All that arrived is what the set and the film give for it. The checksum of the poster shows that
+    // the lost bytes are too. Without it, the volume and a file with other lost bytes look the same.
+    ...[0, 1, 2].flatMap((lost) => [true, false].flatMap((summed) => {
+      const [suffix, sums] = summed ? [" with a checksum", Array(3).fill(crc32(volume[1]))] : ["", undefined];
+      const damaged = () => post(volume[1], { name: volume[0], sizes: sliceSizes, lost, sums });
+      return [[`volume without article ${lost}${suffix}`, [post(film, { ...lostTail, name: "film.bin" }), parity()[0], damaged()], ...summed ? [repaired] : unchecked(volume[0])],
+        [`whole film and a volume without article ${lost}${suffix}`, [post(film), parity()[0], damaged()], ...summed ? [repaired] : unchecked(volume[0])]];
+    })),
+    // The extra post has the same name as an existing volume, so it remains ambiguous.
+    ["other data after a slice", [post(film), ...parity(), post(Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, volume[1].length - 5_500)]),
+      { name: volume[0], sizes: [4_500, 1_000, volume[1].length - 5_500], lost: 2 })], null],
+    // The checksum of the whole file can be on any article, before or after the lost one. `w` is that
+    // checksum, `o` the one of another file, `p` the one of the article and `-` none.
+    ...[["www", 2, true], ["w--", 2, true], ["-w-", 2, true], ["pw-", 2, true], ["w--", 1, true], ["--w", 1, true],
+      ["www", 1, true], ["-w-", 0, true], ["--w", 0, true], ["--w", 2, false], ["wo-", 2, false], ["w-o", 1, false], ["ppp", 2, false],
+    ].flatMap(([marks, lost, known]) => {
+      const other = lost === 2 ? Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, volume[1].length - 5_500)])
+        : foreign(volume[1], sliceSizes, lost);
+      const files = (body) => [post(film), ...parity(), post(body, { name: volume[0], sizes: sliceSizes, lost, raw: true,
+        sums: [...marks].map((mark, number) => {
+          const start = [0, 4_500, 5_500][number];
+          return { w: crc32(body), o: 0x12345678, p: crc32(body.subarray(start, start + sliceSizes[number])) }[mark];
+        }) })];
+      return [[`volume without article ${lost} and checksums ${marks}`, files(volume[1]), known ? repaired : null],
+        // The pairs that nothing tells apart are above, without a checksum.
+        ...known ? [[`other data in article ${lost} and checksums ${marks}`, files(other), null]] : []];
+    }),
+    ["scrambled film with a checksum on its second article",
+      [post(film, { ...lostStart, sums: [undefined, crc32(film)], raw: true }), ...parity()], repaired],
+    ...[[film, repaired], [otherStart, null]].map(([body, expected]) => [`${expected ? "film" : "look-alike"} with a checksum on its second article`,
+      [post(body, { ...lostStart, name: "film.bin", sums: [undefined, crc32(body)], raw: true }), ...parity()], expected]),
+    ["named film with two checksums", [post(film, { ...lostStart, name: "film.bin", sums: [undefined, crc32(film), 0x12345678], raw: true }), ...parity()], null],
+    ["film with two checksums", [post(film, { ...lostStart, sums: [undefined, crc32(film), 0x12345678], raw: true }), ...parity()], null],
+    // The other data is lost too. The article after it has the checksum, or the length is not that of packets.
+    ...[["another checksum", [4_500, 1_000, 3_000, 732], true], ["another length", [4_500, 1_000, 3_736], false]].map(([place, sizes, summed]) => {
+      const body = Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, 3_000), volume[1].subarray(8_500), Buffer.alloc(summed ? 0 : 4)]);
+      return [`lost other data after a slice, ${place}`, [post(film), ...parity(),
+        post(body, { name: volume[0], sizes, lost: 2, whole: summed ? body : undefined })], null];
+    }),
+    ["other data in a slice without a header", [post(film), parity()[0], post(Buffer.concat([volume[1].subarray(0, 5_500), changed(volume[1], 6_001).subarray(5_500)]),
+      { name: volume[0], sizes: [4_500, 1_000, volume[1].length - 5_500], lost: 1 })], null],
+    // Packet boundaries and the set ID say nothing about the bytes inside a packet.
+    ...[false, true].flatMap((damaged) => [
+      ["a 1 MiB slice", hugeIndex, huge, hugeSizes, "holiday.bin", interior],
+      ["most of a slice", largeIndex, large, largeVolume.sizes, "holiday.bin", interior],
+      ["a part of a slice", largeIndex, large, largeVolume.sizes, "suspect.vol0+1.par2", [3]],
+      ["the first of two slices", index[1], volume[1], smallSizes, "suspect.vol0+2.par2", [3]],
+    ].flatMap(([place, set, genuine, sizes, name, articles]) => {
+      const [body, state] = [foreign(genuine, sizes, ...articles), damaged ? "damaged" : "whole"];
+      return [
+        [`other data in ${place} beside a ${state} film`, beside(set, genuine, damaged, body, { name, sizes }), [...repaired, [name, body]]],
+        // What arrived contradicts the packet. The gap does not excuse it.
+        ...damaged ? [] : [[`other data in ${place} and a lost article`, beside(set, genuine, damaged, body, { name, sizes, lost: 6 }), null]],
+        [`lost article in ${place} beside a ${state} film`, beside(set, genuine, damaged, genuine, { name, sizes, lost: 3, whole: genuine }), repaired],
+        ...damaged ? [] : [[`lost article in ${place} without a checksum`, beside(set, genuine, damaged, genuine, { name, sizes, lost: 3 }), ...unchecked(name)]],
+      ];
+    })),
+    ["other data in a slice and a lost article beside a damaged film", beside(largeIndex, large, true, foreign(large, largeVolume.sizes, 3),
+      { name: "suspect.vol0+1.par2", sizes: largeVolume.sizes, lost: 6 }), null],
+    ...[true, false].map((summed) => [`lost part of the block checksums${summed ? "" : " and no checksum"}`, beside(largeIndex, large, false, large,
+      { name: "suspect.vol0+1.par2", sizes: checksumSizes, lost: 1, whole: summed ? large : undefined }), ...summed ? [repaired] : unchecked("suspect.vol0+1.par2")]),
+    ["lost part of other block checksums", beside(largeIndex, large, false, changed(large, large.length - 1),
+      { name: "suspect.vol0+1.par2", sizes: checksumSizes, lost: 1 }), null],
+    ...[-1, 1].map((lost) => [`other data in a slice beside an archive${lost < 0 ? "" : " and a lost article"}`,
+      [post(zip[1], { name: zip[0] }), post(par2Index([zip], 4_096), { name: "zip.par2" }),
+        post(foreign(zipVolume, zipSizes, 2), { name: "zip.vol0+1.par2", sizes: zipSizes, lost })],
+      lost < 0 ? [["inside/inside.txt", inside[1]], ["zip.vol0+1.par2", foreign(zipVolume, zipSizes, 2)]] : null, "3"]),
+    // A lost article can hold the end of one packet, whole packets, and the start of one more.
+    ...[3_000, 5_000].flatMap((size) => articles(woven, size).flatMap((_, lost) => [false, true].map((damaged) => [
+      `interleaved volume without article ${lost} of ${size} beside a ${damaged ? "damaged" : "whole"} film`,
+      wovenLost(size, lost, damaged, woven, articles(woven, size).map(() => crc32(woven))), repaired]))),
+    // The lost article differs, or it does not. Nothing that arrived shows which.
+    ...[woven, foreign(woven, articles(woven, 3_000), 1)].map((body) => [
+      `interleaved ${body === woven ? "volume" : "other data"} without article 1 and no checksum`, wovenLost(3_000, 1, false, body), ...unchecked("suspect.vol0+2.par2")]),
+    ...[1, 3].map((lost) => [`interleaved volume without article ${lost} and another byte beside it`,
+      wovenLost(3_000, lost, false, changed(woven, lost * 3_000 - 1)), null]),
+    // The poster gave the checksum of the whole file.
+    ...[0, 1, 2].map((lost) => [`interleaved volume without article ${lost} and its checksum`,
+      wovenLost(3_000, lost, true, woven, [,,, crc32(woven)]), repaired]),
+    ["interleaved volume without article 1 and another checksum",
+      wovenLost(3_000, 1, false, changed(woven, 3_100), [,,, crc32(changed(woven, 3_100))]), null],
+    // Only the lost article holds other bytes, and the checksum of the whole file shows it.
+    ...[
+      ["a 1 MiB slice", hugeIndex, huge, hugeSizes, 6, "holiday.bin"],
+      ["most of a slice", largeIndex, large, largeVolume.sizes, 6, "suspect.vol0+1.par2"],
+      ["the first of two slices", index[1], volume[1], smallSizes, 2, "holiday.bin"],
+      ["the block checksums", largeIndex, large, checksumSizes, 1, "suspect.vol0+1.par2"],
+    ].flatMap(([place, set, genuine, sizes, lost, name]) => {
+      const body = foreign(genuine, sizes, lost);
+      return [[`other data only in the lost article of ${place}`,
+        beside(set, genuine, false, body, { name, sizes, lost, whole: body }), null],
+      [`lost article in ${place} with its checksum`,
+        beside(set, genuine, true, genuine, { name: "suspect.vol0+1.par2", sizes, lost, whole: genuine }), repaired]];
+    }),
+    // The set of this volume is the only one that describes the note.
+    ["volume of another set", [post(film), ...parity(), post(noteSet, { name: "swap.vol2+1.par2" })], [...repaired, note]],
+    ...[["first", 0], ["last", 8]].flatMap(([place, lost]) => [true, false].map((summed) => [
+      `large volume without its ${place} article${summed ? "" : " and no checksum"}`, [post(film), post(largeIndex, { name: "large.par2" }),
+        post(large, { ...largeVolume, lost, sums: summed ? Array(9).fill(crc32(large)) : undefined })], ...summed ? [repaired] : unchecked(largeVolume.name)])),
+    // The only volume of another set lost its first packet. It must not hide the set of the film.
+    ...[true, false].map((summed) => [`damaged volume of another set${summed ? "" : " and no checksum"}`,
+      [post(noteSet, { name: "note.par2", sizes: [200, noteSet.length - 200], lost: 0, whole: summed ? noteSet : undefined }), post(note[1], { name: note[0] }),
+        post(film, { ...lostTail, name: "film.bin" }), ...parity()], ...summed ? [[...repaired, note]] : unchecked("note.par2", [...repaired, note])]),
+    // The end of the index holds packets that the volume has too.
+    ...[true, false].map((summed) => [`PAR2 index without its end${summed ? "" : " and no checksum"}`, [post(film), post(index[1],
+      { name: index[0], sizes: [index[1].length - 100, 100], lost: 1, sums: summed ? [crc32(index[1])] : undefined }), parity()[1]], ...summed ? [repaired] : unchecked(index[0])]),
+    // Only the index has another copy of the last packet, so without it the lost bytes are unknown.
+    ...[true, false].map((copied) => [`volume without its end${copied ? "" : " and no index"}`, [post(film), ...copied ? [parity()[0]] : [],
+      post(volume[1], { name: volume[0], sizes: [volume[1].length - 40, 40], lost: 1, sums: [crc32(volume[1])] })], copied ? repaired : null]),
+    // A wholly missing recovery post is reported by its name.
+    ["lost PAR2 index", [post(film), post(index[1], { name: index[0], lost: 0 }), parity()[1]], ...unchecked(index[0])],
     ["lost checksum", [post(note[1], { sizes: [2_000, 4_000], lost: 1, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], null],
   ]) {
     const nzb = `<nzb><head></head>${files.join("")}</nzb>`;
     if (expected) {
-      await published(`PAR2 ${name}`, nzb, expected, pp);
+      await published(`PAR2 ${name} ${fetched}`, nzb, expected, pp && { pp }, notice);
       continue;
     }
-    const id = await addIndex(`PAR2 ${name}`, nzb, 0, { pp: "1" });
+    const id = await addIndex(`PAR2 ${name} ${fetched}`, nzb, 0, { pp: "1" });
     const result = await finished(id);
     assert.equal(result.status, "Failed", `${name}: a job that could hide a file must fail`);
-    assert.match(result.fail_message, /missing or damaged files without usable recovery data/, name);
-    assert.deepEqual((await bucket.list({ prefix: `tv/PAR2 ${name}-${id}/` })).objects, []);
+    assert.match(result.fail_message, /without usable recovery data|needs more recovery data/, name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/PAR2 ${name} ${fetched}-${id}` })).objects, []);
+  }
+  // The first article has the checksum. The download is interrupted after its first part is saved,
+  // and an article of the second part is lost.
+  const [longIndex, long] = [false, true].map((recovery) => par2Index(repaired, 18 * 1024 * 1024, recovery));
+  const longSizes = articles(long, 1_000_000);
+  // A copy of a long film, with the checksum of that film. Another byte came before or after the interruption.
+  const longFilm = ["film.bin", Buffer.from(long).map((byte, at) => byte ^ (at % 249 + 1))];
+  const longSet = par2Index([longFilm], 1024 * 1024);
+  const besideVolume = [film, longIndex, "film.vol0+1.par2"];
+  const besideFilm = [longFilm[1], longSet, "holiday.bin"];
+  for (const [title, body, last, expected, [whole, set, label], given = body] of [
+    ["volume", long, undefined, film, besideVolume],
+    ["other data", foreign(long, longSizes, 17), undefined, null, besideVolume],
+    ["volume with two checksums", long, 0x12345678, null, besideVolume],
+    ["copy", longFilm[1], undefined, longFilm[1], besideFilm],
+    ["other start", changed(longFilm[1], 100), undefined, null, besideFilm, longFilm[1]],
+    ["other end", changed(longFilm[1], long.length - 100), undefined, null, besideFilm, longFilm[1]],
+    ["copy with two checksums", longFilm[1], 0x12345678, null, besideFilm],
+  ]) {
+    const name = `PAR2 resumed ${title} ${fetched}`;
+    const first = `<damaged-start-${posted}-0>`;
+    const start = calls.length;
+    const file = post(body, { name: label, sizes: longSizes, lost: 17, sums: Object.assign([crc32(given)], { [longSizes.length - 1]: last }) });
+    const id = await addIndex(name, `<nzb><head></head>${file}${post(whole, { name: "film.bin", sizes: articles(whole, 1_000_000) })}${post(set, { name: "film.par2" })}</nzb>`, 0, { pp: "1" });
+    const result = await finished(id);
+    assert.equal(calls.slice(start).filter(([article]) => article === first).length, 1, `${name} continues from its checkpoint`);
+    await until(() => observations.some((line) => line.includes(`fixture interrupted ref: 'j-${id}'`)));
+    const { objects } = await bucket.list({ prefix: `tv/${name}-${id}` });
+    assert.equal(result.status, expected ? "Completed" : "Failed", `${name}: ${result.fail_message}`);
+    assert.deepEqual(objects.map(({ key }) => key.split("/").pop()), expected ? ["film.bin"] : []);
+    if (expected) assert.ok(expected.equals(Buffer.from(await (await bucket.get(objects[0].key)).arrayBuffer())), name);
+  }
+  // Only its bytes show that a file is a volume, so all of it is downloaded. On demand, that is after the film.
+  for (const [title, set, body, sizes] of [
+    ["one slice", largeIndex, large, largeVolume.sizes],
+    ["two slices", index[1], volume[1], smallSizes],
+  ]) {
+    const start = calls.length;
+    const id = `<damaged-start-${posted}-`;
+    const recovery = post(body, { name: "set.vol0+2.par2", sizes });
+    const source = `<damaged-start-${posted}-0>`;
+    await published(`PAR2 ${title} ${fetched}`,
+      `<nzb><head></head>${recovery}${post(film)}${post(set, { name: "set.par2" })}</nzb>`, repaired);
+    const fetches = calls.slice(start).map(([article]) => article);
+    const articles = fetches.filter((article) => article.startsWith(id)).map((article) => Number(article.slice(id.length, -1)));
+    assert.deepEqual([...new Set(articles)].sort((a, b) => a - b), sizes.map((_, number) => number), title);
+    if (fetched === "needed") {
+      assert.ok(fetches.findIndex((article) => article.startsWith(id)) > fetches.indexOf(source), title);
+    }
   }
 }
 
@@ -6197,7 +7360,7 @@ async function publicationJournalSmoke(db, bucket, staging, settings) {
     const name = `Publication journal ${mode}`;
     const ids = Object.keys(expected).map((_, index) => `publication-journal-${mode}-${index}`);
     const id = await add(name, ids, 0, "", { pp: "3" });
-    const root = `tv/${name}-${id}/`;
+    const root = `tv/${name}-${id}-1/`;
     if (mode === "cancel") {
       await until(() => publicationJournalProofs.get(id)?.some(({ waiting }) => waiting));
       await arr("cancel_pp", { value: id }, { method: "POST" });
@@ -6280,7 +7443,7 @@ async function extractedScopeSmoke(bucket, staging, settings) {
   const id = await add(name, ["extracted-scopes"], 0, "", { pp: "3" });
   const result = await finished(id);
   assert.equal(result.status, "Completed", result.fail_message);
-  const prefix = `tv/${name}-${id}/`;
+  const prefix = `tv/${name}-${id}-1/`;
   const { objects } = await bucket.list({ prefix });
   const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
     key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
@@ -6305,9 +7468,141 @@ async function extractedScopeSmoke(bucket, staging, settings) {
   if (standalone) console.log(JSON.stringify({ files: members.length, batched, paged, outputs: actual }));
 }
 
+async function extractedParitySmoke(bucket, staging, settings) {
+  const { output, reject_duplicates } = settings;
+  settings.output = { ...output, verify_extracted_parity: true };
+  settings.reject_duplicates = false;
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const digest = (body) => createHash("sha256").update(body).digest("hex");
+  const fixture = (article) => parts.get(`<${article}>`)[1];
+  const changed = (body, change) => { const copy = Buffer.from(body); change(copy); return copy; };
+  const headless = (body) => changed(body, (copy) => copy.fill(0, 0, 64));
+  const headed = (body) => changed(body, (copy) => copy.fill(0, 64));
+  const renamed = (body) => changed(body, (copy) => { copy[32] ^= 1; });
+  const [alpha, beta] = [["alpha.bin", fixture("alpha-good")], ["beta.bin", fixture("beta-good")]];
+  const damaged = ["alpha.bin", fixture("alpha")];
+  const index = ["set.par2", fixture("par2")];
+  const recovery = ["set.vol1+3.par2", fixture("recovery")];
+  const changedFile = ([name, body]) => [name, changed(body, (copy) => { copy[0] ^= 1; })];
+  const blank = ([name, body]) => [name, Buffer.alloc(body.length)];
+  const other = [["a.bin", sharedBytes], ["a.par2", fixture("shared-a-par2")]];
+  const shared = [alpha, [recovery[0], headless(recovery[1])], other[0], ["set.par2", other[1][1]]];
+  const note = ["note.txt", Buffer.from("a file that no PAR2 set describes")];
+  const inside = (directory, files) => files.map(([name, body]) => [`${directory}/${name}`, body]);
+  const inner = ["inner.txt", Buffer.from("a file inside the container")];
+  const disc = ["disc.bin", storedZip([inner, ["inner.par2", par2Index([inner], 64)]])];
+  const [small, large] = [par2Index([other[0]]), par2Index([other[0]], 8192)];
+  const extra = ["extra.bin", Buffer.from("bytes that only a PAR2 set can rebuild")];
+  const mixed = [firstPacket(par2Index([extra], 4096, true), "RecvSlic"), firstPacket(other[1][1], "FileDesc")];
+  // Every Main packet of the recovery volume is damaged. Its packet lengths lead to its end, until one of
+  // the breaks cuts that chain.
+  const mainless = changed(recovery[1], (copy) => {
+    for (let at = 0; (at = copy.indexOf("PAR 2.0\0Main", at, "latin1")) >= 0; at += 16) copy[at + 16] ^= 1;
+  });
+  const misled = (body) => changed(body, (copy) => other[1][1].copy(copy, 32, 32, 48));
+  const second = Number(recovery[1].readBigUInt64LE(8));
+  const breaks = {
+    "first length": (body) => changed(body, (copy) => { copy[8] ^= 4; }),
+    "first magic": (body) => changed(body, (copy) => { copy[0] ^= 1; }),
+    "second length": (body) => changed(body, (copy) => { copy[second + 8] ^= 4; }),
+    "second magic": (body) => changed(body, (copy) => { copy[second] ^= 1; }),
+    "last byte": (body) => body.subarray(0, -1),
+  };
+  const verdicts = {};
+  const mismatches = [];
+  // Cut so early that nothing of the copy is left. The header names a set that is checked.
+  const leadless = ["cut in the header", "cut after the header", "cut before the copy", "cut before copied packet 0"];
+  for (const [label, members, expected, keep_parity = false] of [
+    ["two shared sets", shared, [alpha, beta, other[0]]],
+    ["replace shared", shared, null],
+    ["same ID in damaged first header", [
+      other[0], ["set.par2", other[1][1]], alpha,
+      [recovery[0], changed(recovery[1], copy => other[1][1].copy(copy, 32, 32, 48))],
+    ], [alpha, beta, other[0]]],
+    ["two sets in one volume", [other[0], alpha, ["both.par2", Buffer.concat([other[1][1], recovery[1]])]], [alpha, beta, other[0]]],
+    ["one block that holds an index", [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", par2Index([disc], 4096, true)]], [disc]],
+    ...[["first", mixed], ["last", mixed.toReversed()]].map(([order, packets]) => [`slice ${order} in a volume of another set`,
+      [...other, ["combined.par2", Buffer.concat(packets)], ["extra.par2", par2Index([extra])]], [other[0], extra]]),
+    ...damagedCopies(disc[1], par2Index([disc], 4096, true)).map(([damage, body, { framed }]) => [`copy ${damage}`,
+      [disc, ["disc.par2", par2Index([disc])], ["disc.vol0+1.par2", body]],
+      damage.startsWith("cut") && !framed && !leadless.includes(damage) || ["flipped magic", "flipped length"].includes(damage) ? "fails" : [disc]]),
+    ...Object.entries(furtherSets(other[0], extra)).map(([label, [body, posted]]) => [`further set, ${label}`,
+      [...posted, ["further.par2", body]], label.endsWith("file missing") ? [...posted, extra] : posted]),
+    ["further set, overlap, first file damaged", [changedFile(other[0]), extra, ["further.par2", Buffer.concat([
+      par2Index([other[0]], 4096, true), par2Index([other[0], extra], 4096, true)])]], [other[0], extra]],
+    ["further set, overlap, first file damaged and second missing", [changedFile(other[0]), ["further.par2", Buffer.concat([
+      par2Index([other[0]], 4096, true), par2Index([other[0], extra], 4096, true)])]], [other[0], extra]],
+    ["overlapping sets in two volumes", [other[0], extra, ["a.par2", small], ["b.par2", par2Index([other[0], extra])]], [other[0], extra]],
+    ["two sets of one file in one volume", [other[0], ["a.par2", Buffer.concat([small, large])]], [other[0]]],
+    ["two sets of one file in two volumes", [other[0], ["a.par2", small], ["b.par2", large]], [other[0]]],
+    ["two sets that name different files the same", [other[0], ["a.par2", Buffer.concat([small, par2Index([["a.bin", note[1]]])])]], [other[0]]],
+    ["no Main packet beside checked files", [...other,
+      [recovery[0], withoutMain(changed(recovery[1], (copy) => other[1][1].copy(copy, 32, 32, 48)))]], null],
+    ["damaged Main packets beside checked files", [...other, [recovery[0], misled(mainless)]], null],
+    ...[["nothing", (body) => body], ...Object.entries(breaks)].map(([place, damage]) => [`damaged Main packets and ${place} damaged beside their index`,
+      [alpha, beta, index, [recovery[0], damage(mainless)]], [alpha, beta]]),
+    ["no Main packet beside its index", [alpha, index, [recovery[0], withoutMain(headless(recovery[1]))]], [alpha, beta]],
+    ["recovery volume lost its first packet", [alpha, index, [recovery[0], headless(recovery[1])]], [alpha, beta]],
+    ["recovery volume has a wrong set ID", [alpha, index, [recovery[0], renamed(recovery[1])]], [alpha, beta]],
+    ["index lost its first packet", [damaged, beta, [index[0], headless(index[1])], recovery], [alpha, beta]],
+    ["only volume lost its first packet", [alpha, [recovery[0], headless(recovery[1])]], [alpha, beta]],
+    ["unreadable volume beside checked files", [alpha, beta, index, blank(recovery)], [alpha, beta]],
+    ["unreadable volume kept", [alpha, beta, index, blank(recovery)], [alpha, beta, index, blank(recovery)], true],
+    ["unreadable volume beside another file", [alpha, beta, index, blank(recovery), note], null],
+    ["no readable volume", [damaged, beta, blank(index), blank(recovery)], null],
+    ["empty volume", [damaged, beta, [index[0], Buffer.alloc(0)]], null],
+    ["one set unreadable", [damaged, beta, blank(index), ...other], null],
+    ["only a header left, its set checked", [alpha, beta, index, [recovery[0], headed(recovery[1])]], [alpha, beta]],
+    ["only a header left, its set lost", [...other, alpha, [recovery[0], headed(recovery[1])]], null],
+    ["only a header left, its set lost, all files covered", [...other, [recovery[0], headed(recovery[1])]], null],
+    ["one directory unreadable", [...inside("bad", [damaged, beta, blank(index)]), ...inside("good", other)], null],
+    ["one directory checked", [...inside("good", [alpha, beta, index, blank(recovery)]), note],
+      [...inside("good", [alpha, beta]), note]],
+    ["no PAR2", [damaged, note], [damaged, note]],
+  ]) {
+    settings.output.keep_parity = keep_parity;
+    await save();
+    const name = `Extracted PAR2 ${label}`;
+    parts.set("<extracted-parity>", ["pack.zip", storedZip(members)]);
+    const id = await add(name, ["extracted-parity"], 0, "", { pp: "3" });
+    const result = await finished(id);
+    const prefix = `tv/${name}-${id}-1/pack/`;
+    const { objects } = await bucket.list({ prefix: `tv/${name}-${id}` });
+    const files = (list) => Object.fromEntries(list.map(([path, body]) => [path, digest(body)]).toSorted());
+    const actual = files(await Promise.all(objects.map(async ({ key }) => [
+      key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()),
+    ])));
+    verdicts[label] = { status: result.status, message: result.fail_message, files: Object.keys(actual) };
+    try {
+      const outputs = Array.isArray(expected) ? expected : [];
+      assert.equal(result.status, Array.isArray(expected) ? "Completed" : "Failed", result.fail_message);
+      if (label === "replace shared") {
+        assert.ok(stagedChangeReads.get(id)?.some(attempt => attempt.changed));
+        stagedChangeReads.delete(id);
+        assert.equal(result.fail_message, "staged object changed after it was written");
+      } else if (!expected) {
+        assert.match(result.fail_message, /extracted PAR2 data is damaged and leaves files unchecked/);
+      }
+      assert.deepEqual(actual, files(outputs));
+      assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
+    } catch (error) {
+      mismatches.push(`${label}: ${error.message}`);
+    }
+  }
+  Object.assign(settings, { output, reject_duplicates });
+  await save();
+  if (shard === "extracted-scopes") console.log(JSON.stringify(verdicts, null, 2));
+  assert.deepEqual(mismatches, []);
+}
+
 const publishClaim = (db, bucket, settings) => publishClaimSmoke({
   add, finished, until, arr, parts, storedZip, db, bucket, final, proofs: publishClaimProofs, settings,
   save: () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) }), configKey, shard,
+});
+
+const promisedBytes = (bucket, staging, settings) => promisedBytesSmoke({
+  addIndex, api, bucket, crc32, film, finished, par2Index, parts, rawFrames, settings, stagedHeads, staging, storedZip, yencFrame,
+  save: () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) }),
 });
 
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
@@ -6318,9 +7613,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   await signatureSmoke(bucket, settings);
   await sfvManifestSmoke(bucket, staging, settings);
-  await parityNameSmoke(bucket, staging, settings);
   await publicationJournalSmoke(db, bucket, staging, settings);
-  await extractedScopeSmoke(bucket, staging, settings);
   await publishClaim(db, bucket, settings);
 
   const defaults = structuredClone(settings.output);
@@ -6336,8 +7629,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(destinationResult.status, "Completed", destinationResult.fail_message);
   assert.ok(destinationResult.stage_log.some(({ name }) => name === "Publishing"));
   assert.ok(destinationResult.stage_log.every(({ name }) => name !== "Extracting archives" && name !== "Direct Unpack"));
-  assert.equal(await (await bucket.get(`tv/Archive to destination-${directDestination}/direct/message.txt`)).text(), empty.toString());
-  assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}/direct/zero.txt`)).size, 0);
+  assert.equal(await (await bucket.get(`tv/Archive to destination-${directDestination}-1/direct/message.txt`)).text(), empty.toString());
+  assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}-1/direct/zero.txt`)).size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
   assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
   assert.deepEqual(composeCalls, []);
@@ -6389,7 +7682,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const composedResult = await finished(composed);
   assert.equal(spannedFailures, 2, "the composed archive's download resumed after a failure");
   assert.equal(composedResult.status, "Completed", composedResult.fail_message);
-  const composedRoot = `tv/Composed archive-${composed}/spanned/spanned.bin`;
+  const composedRoot = `tv/Composed archive-${composed}-1/spanned/spanned.bin`;
   assert.ok(Buffer.from(await (await bucket.get(composedRoot)).arrayBuffer()).equals(spannedMember));
   assert.equal(await (await bucket.get(composedRoot.replace(/spanned\.bin$/, "after.txt"))).text(), empty.toString());
   const composedCalls = composeCalls.slice(composeStart);
@@ -6428,7 +7721,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await until(() => composeProbeErrors.some((message) => message.includes(`STAGING for ${failedDeletes[0]}`)));
   assert.ok(!composeCalls.slice(cleanupComposeStart).includes("create"));
   assert.ok(par2Requests.slice(cleanupPar2Start).includes("/publish"));
-  assert.ok(Buffer.from(await (await bucket.get(`tv/Probe cleanup failed-${cleanupFailed}/spanned/spanned.bin`)).arrayBuffer())
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Probe cleanup failed-${cleanupFailed}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   await staging.delete(failedDeletes[0]);
   composeAvailable = false;
@@ -6445,7 +7738,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
       "a refused composition leaves no probe");
   }
   assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
-  assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}/spanned/spanned.bin`)).arrayBuffer())
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   composeCopyStatus = 429;
   const throttledStart = composeCalls.length;
@@ -6460,7 +7753,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(!throttledCalls.includes("complete"));
   assert.ok(par2Requests.slice(throttledPar2).includes("/publish"));
   assert.equal(composeUploads.size, 0);
-  assert.ok(Buffer.from(await (await bucket.get(`tv/Throttled composition-${throttled}/spanned/spanned.bin`)).arrayBuffer())
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Throttled composition-${throttled}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   composeRewriteSource = true;
   const rewrittenStart = composeCalls.length;
@@ -6474,7 +7767,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(!rewrittenCalls.includes("complete"), "nothing is completed from a rewritten volume");
   assert.ok(par2Requests.slice(rewrittenPar2).includes("/publish"));
   assert.equal(composeUploads.size, 0);
-  assert.ok(Buffer.from(await (await bucket.get(`tv/Rewritten composition-${rewritten}/spanned/spanned.bin`)).arrayBuffer())
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Rewritten composition-${rewritten}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   const padding = randomBytes(6 * 1024 * 1024);
   const batchIndex = (stem, names) => {
@@ -6497,7 +7790,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(oneRefusedResult.status, "Completed", oneRefusedResult.fail_message);
   assert.equal(composeCalls.slice(oneRefusedStart).filter((call) => call === "complete").length, 3);
   assert.ok(par2Requests.slice(oneRefusedPar2).includes("/publish"));
-  const oneRefusedRoot = `tv/Partly refused composition-${oneRefused}/`;
+  const oneRefusedRoot = `tv/Partly refused composition-${oneRefused}-1/`;
   const oneRefusedKeys = (await bucket.list({ prefix: oneRefusedRoot })).objects.map(({ key }) => key).sort();
   assert.deepEqual(oneRefusedKeys.map((key) => key.split("/").pop()),
     ["first.txt", "padding.bin", "second.txt", "third.txt"]);
@@ -6528,7 +7821,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
       return 500;
     }
     if (!uploadId || !objectKey.endsWith("/pending.txt")) return null;
-    pendingJournaled.push(await db.prepare("SELECT upload_id FROM final_uploads WHERE object_key = ?")
+    pendingJournaled.push(await db.prepare("SELECT upload_id FROM folder_objects WHERE object_key = ?")
       .bind(objectKey).first("upload_id"));
     return 500;
   };
@@ -6543,7 +7836,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(pendingJournaled[0], pendingId, "the delayed upload ID reached the journal");
   await assert.rejects(bucket.resumeMultipartUpload(pendingKey, pendingId).uploadPart(1, "late"), /NoSuchUpload|does not exist/i,
     "cleanup closed the delayed upload");
-  assert.deepEqual((await bucket.list({ prefix: `tv/Batch failure with a pending upload-${batchFailed}/` })).objects, []);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Batch failure with a pending upload-${batchFailed}` })).objects, []);
   assert.equal(await db.prepare("SELECT count(*) AS total FROM final_objects WHERE job_id = ?").bind(batchFailed).first("total"), 0);
   const damagedDirect = storedZip([["message.txt", empty]]);
   damagedDirect[30 + "message.txt".length] ^= 1;
@@ -6552,39 +7845,55 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const damagedResult = await finished(damagedDestination);
   assert.equal(damagedResult.status, "Failed");
   assert.match(damagedResult.fail_message, /checksum/i);
-  assert.equal((await bucket.list({ prefix: `tv/Damaged archive to destination-${damagedDestination}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Damaged archive to destination-${damagedDestination}` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damagedDestination}-` })).objects.length, 0);
-  const earlyStart = earlyReads.length;
-  const early = await add("Early publication", ["early-truncated-par2", "early-par2", "early-first", "early-second"],
-    0, "", { pp: "3" });
-  try {
-    await Promise.race([
-      earlyArchive.promise,
-      setTimeout(20_000, undefined, { ref: false }).then(() => { throw new Error("Second archive was not requested"); }),
-    ]);
-    const first = await until(() => bucket.get(`tv/Early publication-${early}/first/first.txt`));
-    assert.equal(await first.text(), "published early");
-  } finally {
-    nextArchive.resolve();
-  }
-  const earlyResult = await finished(early);
+  // Runs a job whose second archive waits, and records every output that anyone could see until the job ends.
+  const watched = async (title, nzb) => {
+    const gate = { reached: Promise.withResolvers(), released: Promise.withResolvers() };
+    held.set("<early-second>", gate);
+    const job = await addIndex(title, nzb, 0, { pp: "3" });
+    const seen = new Set();
+    let done = false;
+    const look = async () => {
+      for (const { key } of (await bucket.list({ prefix: `tv/${title}-${job}` })).objects) seen.add(key.split("/").pop());
+      return seen.size;
+    };
+    if (nzb.includes("early-second")) {
+      try {
+        await Promise.race([
+          gate.reached.promise,
+          setTimeout(20_000, undefined, { ref: false }).then(() => { throw new Error("Second archive was not requested"); }),
+        ]);
+        await until(async () => await look() || await staging.head(`_staging/${job}-direct0/manifest.json`));
+        assert.deepEqual([...seen], [], `${title}: the first archive is unpacked, but not visible`);
+      } finally {
+        gate.released.resolve();
+        held.delete("<early-second>");
+      }
+    }
+    const watcher = (async () => { while (!done) { await look(); await setTimeout(20); } })();
+    const result = await finished(job).finally(() => { done = true; });
+    await watcher;
+    if (result.status === "Failed") {
+      assert.deepEqual([...seen], [], `${title}: output was visible before the job failed`);
+      assert.ok(!result.stage_log.some(({ name }) => name === "Publishing"), JSON.stringify(result.stage_log));
+    }
+    return [job, result];
+  };
+  const [early, earlyResult] = await watched("Early publication",
+    index(["early-truncated-par2", "early-par2", "early-first", "early-second"]));
   assert.equal(earlyResult.status, "Completed", earlyResult.fail_message);
-  assert.equal(await (await bucket.get(`tv/Early publication-${early}/second/second.txt`)).text(),
+  assert.equal(await (await bucket.get(`tv/Early publication-${early}-1/second/second.txt`)).text(),
     "published after verification");
-  assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
-    [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}-1/` })).objects.map(({ key }) => key).sort(),
+    [`tv/Early publication-${early}-1/first/first.txt`, `tv/Early publication-${early}-1/second/second.txt`,
+      // No packet of it is whole, so nothing shows that it is PAR2 data.
+      `tv/Early publication-${early}-1/truncated.par2`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
-  const indexKeys = [`_staging/${early}-d0/file`, `_staging/${early}-d1/file`];
-  const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.map(({ key }) => key).filter((key) => indexKeys.includes(key)));
-  assert.deepEqual(indexReads, [indexKeys, []], "both indexes are read once across both early-publication steps");
-  const baselineIndexGets = 6;
-  const indexGets = indexReads.flat().length;
-  assert.ok(indexGets * 2 <= baselineIndexGets);
-  console.log(`Early publication PAR2 index GETs: ${baselineIndexGets} baseline, ${indexGets} with reuse`);
   const earlyDelivery = await until(() => notifications.find(([delivery]) => delivery === `${early}-finished`));
   const earlyEvent = assertSigned(earlyDelivery, signingSecret);
   assert.equal(earlyEvent.event, "download.completed");
-  assert.equal(earlyEvent.output_prefix, `tv/Early publication-${early}`);
+  assert.equal(earlyEvent.output_prefix, `tv/Early publication-${early}-1`);
   assert.equal(earlyEvent.output, earlyResult.storage);
 
   const uncovered = await add("Early uncovered archive", ["early-partial-par2", "early-first", "early-second"],
@@ -6592,7 +7901,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const uncoveredResult = await finished(uncovered);
   assert.equal(uncoveredResult.status, "Completed", uncoveredResult.fail_message);
   for (const [prefix, body] of [["first", "published early"], ["second", "published after verification"]]) {
-    assert.equal(await (await bucket.get(`tv/Early uncovered archive-${uncovered}/${prefix}/${prefix}.txt`)).text(), body);
+    assert.equal(await (await bucket.get(`tv/Early uncovered archive-${uncovered}-1/${prefix}/${prefix}.txt`)).text(), body);
   }
   assert.equal((await staging.list({ prefix: `_staging/${uncovered}-` })).objects.length, 0);
   const damaged = await add("Early damaged archive", ["early-par2", "early-first", "early-damaged"],
@@ -6602,18 +7911,53 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
   assert.ok(!earlyReads.some(({ reads }) => reads.some(({ key }) => key === `_staging/${damaged}-d2/file`)),
     "the damaged archive is never published early");
-  assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
   const earlyAmbiguous = await add("Early ambiguous volume", ["early-pack-par2", "early-pack", "early-pack-alias"], 0, "",
     { pp: "3" });
   const earlyAmbiguousResult = await finished(earlyAmbiguous);
   assert.equal(earlyAmbiguousResult.status, "Failed");
   assert.match(earlyAmbiguousResult.fail_message, /two files claim the same archive volume/);
-  assert.ok(earlyAmbiguousResult.stage_log.some(({ name }) => name === "Publishing"), "pack.zip was published early");
-  assert.ok(earlyAmbiguousResult.stage_log.some(({ name }) => name === "Withdrawing early output"),
-    JSON.stringify(earlyAmbiguousResult.stage_log));
-  assert.equal((await bucket.list({ prefix: `tv/Early ambiguous volume-${earlyAmbiguous}/` })).objects.length, 0);
+  assert.ok(!earlyAmbiguousResult.stage_log.some(({ name }) => name === "Publishing"), JSON.stringify(earlyAmbiguousResult.stage_log));
+  assert.equal((await bucket.list({ prefix: `tv/Early ambiguous volume-${earlyAmbiguous}` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${earlyAmbiguous}-` })).objects.length, 0);
+  // The archives are whole. The last file is not PAR2 data, whatever its name.
+  const unrelated = Buffer.from(Array.from({ length: 9_000 }, (_, i) => (i * 7 + 1) % 241));
+  const earlyIndex = parts.get("<early-par2>")[1];
+  const earlyMixed = Buffer.concat([earlyIndex, unrelated.subarray(0, 1_100)]);
+  const archives = ["early-par2", "early-first", "early-second"];
+  for (const download_all_parity of [false, true]) {
+    settings.output = { ...settings.output, download_all_parity };
+    await saveSettings();
+    for (const [title, name, body, sizes, lost, ids] of [
+      ["mixed", "mixed.par2", earlyMixed, [earlyIndex.length, 1_000, 100], 1, archives],
+      ["incomplete", "x.par2", unrelated, [4_096, 4_904], 1, archives],
+      ["incomplete single", "x.par2", unrelated, [4_096, 4_904], 1, ["early-pack-par2", "early-pack"]],
+      ["ordinary", "early.vol1+1.par2", unrelated, [unrelated.length], -1, archives],
+    ]) {
+      const id = `early-${title.replace(" ", "-")}-${download_all_parity}`;
+      let offset = 0;
+      const segments = sizes.map((size, number) => {
+        if (number !== lost) parts.set(`<${id}-${number}>`, [name, body.subarray(offset, offset + size), offset, body.length]);
+        offset += size;
+        return `<segment bytes="${size}" number="${number + 1}">${id}-${number}</segment>`;
+      });
+      const file = `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file>`;
+      const label = `Early ${title} data ${download_all_parity}`;
+      const [job, result] = await watched(label, index(ids).replace("</nzb>", `${file}</nzb>`));
+      const outputs = (await bucket.list({ prefix: `tv/${label}-${job}-1/` })).objects.map(({ key }) => key.split("/").pop()).sort();
+      if (title === "ordinary") {
+        assert.equal(result.status, "Completed", result.fail_message);
+        assert.deepEqual(outputs, [name, "first.txt", "second.txt"], label);
+        assert.ok(Buffer.from(await (await bucket.get(`tv/${label}-${job}-1/${name}`)).arrayBuffer()).equals(unrelated));
+      } else {
+        assert.equal(result.status, "Failed", label);
+        assert.deepEqual(outputs, [], label);
+      }
+    }
+  }
+  settings.output = { ...settings.output, download_all_parity: false };
+  await saveSettings();
   parts.set("<case-upper>", ["Pack.zip", storedZip([["upper.txt", "upper"]])]);
   parts.set("<case-lower>", ["pack.zip", storedZip([["lower.txt", "lower"]])]);
   parts.set("<alias-first>", ["bundle.7z", Buffer.from("first volume")]);
@@ -6629,7 +7973,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const result = await finished(job);
     assert.equal(result.status, "Failed", title);
     assert.match(result.fail_message, /two files claim the same archive volume/, title);
-    assert.equal((await bucket.list({ prefix: `tv/${title}-${job}/` })).objects.length, 0, title);
+    assert.equal((await bucket.list({ prefix: `tv/${title}-${job}` })).objects.length, 0, title);
     assert.equal((await staging.list({ prefix: `_staging/${job}-` })).objects.length, 0, title);
   }
   settings.output = { ...settings.output, unpack_7z: false };
@@ -6637,14 +7981,14 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const packedVolume = await add("Same volume packed", ["alias-first", "alias-zero"], 0, "", { pp: "3" });
   const packedResult = await finished(packedVolume);
   assert.equal(packedResult.status, "Completed", packedResult.fail_message);
-  assert.deepEqual((await bucket.list({ prefix: `tv/Same volume packed-${packedVolume}/` })).objects.map(({ key }) => key).sort(),
-    [`tv/Same volume packed-${packedVolume}/bundle.7z`, `tv/Same volume packed-${packedVolume}/bundle.7z.000`]);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Same volume packed-${packedVolume}-1/` })).objects.map(({ key }) => key).sort(),
+    [`tv/Same volume packed-${packedVolume}-1/bundle.7z`, `tv/Same volume packed-${packedVolume}-1/bundle.7z.000`]);
   settings.output = { ...settings.output, unpack_7z: true };
   await saveSettings();
   const caseAlias = await add("Case alias archive", ["case-pack-par2", "case-upper-par2", "case-pack"], 0, "", { pp: "3" });
   const caseAliasResult = await finished(caseAlias);
   assert.equal(caseAliasResult.status, "Completed", caseAliasResult.fail_message);
-  const caseOutputs = (await bucket.list({ prefix: `tv/Case alias archive-${caseAlias}/` })).objects.map(({ key }) => key);
+  const caseOutputs = (await bucket.list({ prefix: `${caseAliasResult.path.replace("/media/incoming/", "")}/` })).objects.map(({ key }) => key);
   assert.ok(caseOutputs.some((key) => key.endsWith("/inside.txt")), JSON.stringify(caseOutputs));
   const earlyReceipt = await api(`/api/receipts/${early}`);
   const firstFile = earlyReceipt.first_file;
@@ -6653,7 +7997,13 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(firstFile.latency_ms, earlyReceipt.first_file_lag_ms);
   assert.ok(firstFile.latency_ms >= 0, JSON.stringify(earlyReceipt));
   assert.equal(earlyReceipt.stages.fetch.steps, 4, "each archive and index uses one fetch step");
-  assert.ok(earlyReceipt.totals.steps - earlyReceipt.stages.fetch.steps <= 5, JSON.stringify(earlyReceipt));
+  // The extra file, truncated.par2, is published after the archives.
+  assert.ok(earlyReceipt.totals.steps - earlyReceipt.stages.fetch.steps <= 11, JSON.stringify(earlyReceipt));
+  const whole = await add("Early publication without damage", ["early-par2", "early-first", "early-second"], 0, "", { pp: "3" });
+  assert.equal((await finished(whole)).status, "Completed");
+  const wholeReceipt = await api(`/api/receipts/${whole}`);
+  // Two archives take one step each to unpack to staging. After the check, their output is prepared and published.
+  assert.ok(wholeReceipt.totals.steps - wholeReceipt.stages.fetch.steps <= 8, JSON.stringify(wholeReceipt));
   const queue = await mf.getDurableObjectNamespace("QUEUE", "control");
   const coordinator = queue.get(queue.idFromName("queue"));
   const settled = await coordinator.fetch(`https://queue.internal/fixture-settled?id=${early}`);
@@ -6672,7 +8022,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const manifests = pauseManifests.get(article).filter((key) => key.endsWith("/manifest.json") && key.includes(`${stagedSets}-direct`));
     assert.deepEqual(manifests, Array.from({ length: count }, (_, n) => `_staging/${stagedSets}-direct${n}/manifest.json`));
   }
-  const prefix = `tv/Archive boundary pause-${stagedSets}/`;
+  const prefix = `tv/Archive boundary pause-${stagedSets}-1/`;
   const expected = new Map([["tail.txt", empty]]);
   for (const [stem, bytes] of directPauseMembers) {
     expected.set(`${stem}/${stem}.bin`, bytes);
@@ -6692,7 +8042,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const malformedNested = await add("Malformed NZB wrapper", ["nested-malformed"], 0);
   assert.equal((await finished(malformedNested)).status, "Completed");
   assert.equal(await db.prepare("SELECT count(*) AS count FROM jobs WHERE nested_parent = ?").bind(malformedNested).first("count"), 0);
-  const malformedOutput = (await bucket.list({ prefix: `tv/Malformed NZB wrapper-${malformedNested}/` })).objects;
+  const malformedOutput = (await bucket.list({ prefix: `tv/Malformed NZB wrapper-${malformedNested}-1/` })).objects;
   const invalid = malformedOutput.find(({ key }) => key.endsWith("/invalid.nzb"));
   assert.ok(invalid);
   assert.equal(await (await bucket.get(invalid.key)).text(), "<invalid>");
@@ -6702,11 +8052,11 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(singlesResult.status, "Completed", singlesResult.fail_message);
   const singlesReads = await until(() => singlesPublishReads.get(singlesJob));
   assert.deepEqual(singlesReads, [{ opens: Math.ceil(singlesPublishIds.length / 99) }]);
-  const singlesOutputs = (await bucket.list({ prefix: `tv/${singlesPublish}-${singlesJob}/` })).objects;
+  const singlesOutputs = (await bucket.list({ prefix: `tv/${singlesPublish}-${singlesJob}-1/` })).objects;
   assert.equal(singlesOutputs.length, singlesPublishIds.length);
   for (const id of singlesPublishIds) {
     const [name, body] = parts.get(`<${id}>`);
-    const object = await bucket.get(`tv/${singlesPublish}-${singlesJob}/${name}`);
+    const object = await bucket.get(`tv/${singlesPublish}-${singlesJob}-1/${name}`);
     assert.deepEqual(Buffer.from(await object.arrayBuffer()), body);
   }
 
@@ -6733,7 +8083,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(new Set(attempts[1].keys.map((key) => key.split("/")[1])).size, 1);
   for (const child of siblings) assert.equal((await finished(child.id)).status, "Completed");
   const [nestedChild] = siblings;
-  const childOutput = (await bucket.list({ prefix: `tv/container-${nestedChild.id}/` })).objects;
+  const childOutput = (await bucket.list({ prefix: `tv/container-${nestedChild.id}-1/` })).objects;
   assert.ok(childOutput.some(({ key }) => key.endsWith("/child.nzb")));
   const duplicateNested = await add("Duplicate child wrapper", ["nested-duplicate"], 0);
   assert.match((await finished(duplicateNested)).fail_message, /nested NZB.*duplicates/);
@@ -6741,7 +8091,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     "SELECT id FROM jobs WHERE nested_parent = ? AND state = 'deleted' AND hidden = 1 AND cleanup = 0"
   ).bind(duplicateNested).first());
   assert.equal(await staging.head(`_indexes/${rejectedChild.id}.nzb`), null);
-  assert.equal((await bucket.list({ prefix: `tv/Duplicate child wrapper-${duplicateNested}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Duplicate child wrapper-${duplicateNested}` })).objects.length, 0);
   const pausedParent = `job-${randomBytes(16).toString("base64url")}`;
   const pausedChild = `job-${randomBytes(16).toString("base64url")}`;
   const staleIntake = `job-${randomBytes(16).toString("base64url")}`;
@@ -6761,7 +8111,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   settings.output = structuredClone(defaults);
   const passthrough = await add("TAR left untouched", ["tar-passthrough"], 0);
   assert.equal((await finished(passthrough)).status, "Completed");
-  assert.deepEqual(Buffer.from(await (await bucket.get(`tv/TAR left untouched-${passthrough}/passthrough.tar`)).arrayBuffer()), unsafeTar);
+  assert.deepEqual(Buffer.from(await (await bucket.get(`tv/TAR left untouched-${passthrough}-1/passthrough.tar`)).arrayBuffer()), unsafeTar);
   const previousPasswords = settings.passwords;
   settings.passwords = [];
   settings.output = {
@@ -6773,7 +8123,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   ], 0);
   const archiveHistory = await finished(archiveJob);
   assert.equal(archiveHistory.status, "Completed", archiveHistory.fail_message);
-  const archiveRoot = `tv/Archive processing fixtures-${archiveJob}/`;
+  const archiveRoot = `tv/Archive processing fixtures-${archiveJob}-1/`;
   assert.equal(await (await bucket.get(`${archiveRoot}bundle/nested/message.txt`)).text(), empty.toString());
   assert.equal(await (await bucket.get(`${archiveRoot}joined.bin`)).text(), "begin end");
   assert.deepEqual(Buffer.from(await (await bucket.get(`${archiveRoot}clip.ts`)).arrayBuffer()), Buffer.concat([transportPacket, transportPacket]));
@@ -6782,14 +8132,14 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const checkedArchive = await add("Verify archive fixture", ["bundle-tar"], 0, "", { pp: "1" });
   const checkedHistory = await finished(checkedArchive);
   assert.equal(checkedHistory.status, "Completed", checkedHistory.fail_message);
-  assert.deepEqual((await bucket.list({ prefix: `tv/Verify archive fixture-${checkedArchive}/` })).objects.map(({ key }) => key.split("/").at(-1)), ["bundle.tar"]);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Verify archive fixture-${checkedArchive}-1/` })).objects.map(({ key }) => key.split("/").at(-1)), ["bundle.tar"]);
   const encryptedCheck = await add("Verify encrypted fixture", ["verify-encrypted"], 0, "", { pp: "1" });
   assert.equal((await finished(encryptedCheck)).status, "Completed");
-  assert.ok(await bucket.head(`tv/Verify encrypted fixture-${encryptedCheck}/encrypted.zip`));
+  assert.ok(await bucket.head(`tv/Verify encrypted fixture-${encryptedCheck}-1/encrypted.zip`));
   const splitCheck = await add("Verify partly covered split", ["split-par2", "split-first", "split-last"], 0, "", { pp: "1" });
   const splitResult = await finished(splitCheck);
   assert.equal(splitResult.status, "Completed", splitResult.fail_message);
-  assert.deepEqual((await bucket.list({ prefix: `tv/Verify partly covered split-${splitCheck}/` })).objects
+  assert.deepEqual((await bucket.list({ prefix: `tv/Verify partly covered split-${splitCheck}-1/` })).objects
     .map(({ key }) => key.split("/").at(-1)).sort(), ["split.z01", "split.zip"]);
   const opaqueCheck = await add("Verify partly covered RAR", ["opaque-rar-par2", "opaque-rar-first", "opaque-rar-last"], 0, "",
     { pp: "1" });
@@ -6803,7 +8153,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     ["bad", 0, true],
     ["legacybad", 1, true],
     ["stale", 1, false],
-    ["rewritten", 1, true],
+    // The initial 16 KiB probe rejects a replaced object before the SFV scan.
+    ["rewritten", 0, true],
     ["repaired", 1, false],
   ]) {
     const tag = `sfvproof-${mode}`;
@@ -6824,7 +8175,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const sfvJob = await addIndex(tag, nzb + "</nzb>", 0, { pp: "1" });
     const result = await finished(sfvJob);
     assert.equal(result.status, fails ? "Failed" : "Completed", `${mode}: ${result.fail_message}`);
-    if (fails) assert.equal(result.fail_message, "SFV checksum mismatch");
+    if (fails) assert.equal(result.fail_message, mode === "rewritten" ? "staged object changed after it was written" : "SFV checksum mismatch", mode);
     assert.equal(sfvReads.get(sfvJob), reads, `${mode} SFV data range GETs`);
   }
   console.log("SFV validation used 0 candidate versus 3 legacy data range GETs and preserved checksum failures");
@@ -6839,7 +8190,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const result = await finished(id);
     assert.equal(result.status, "Failed");
     assert.match(result.fail_message, failure);
-    assert.equal((await bucket.list({ prefix: `tv/${name}-${id}/` })).objects.length, 0);
+    assert.equal((await bucket.list({ prefix: `tv/${name}-${id}` })).objects.length, 0);
     assert.equal((await staging.list({ prefix: `_staging/${id}-` })).objects.length, 0);
   }
 
@@ -6863,7 +8214,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
       title: "Mystery.Show.S02E03.1080p", category: "tv", filename: "video.mkv", bytes: 32, output: settings.output,
     }),
   });
-  assert.equal(preview.path, "/media/incoming/tv/Series/Mystery_Show/Season_02-job-0000000000000000000000/Mystery_Show_S02E03.mkv");
+  assert.equal(preview.path, "/media/incoming/tv/Series/Mystery_Show/Season_02-job-0000000000000000000000-1/Mystery_Show_S02E03.mkv");
   const compatiblePreview = await api("/api?mode=eval_sort&cat=tv&value=Mystery.Show.S02E03");
   assert.equal(compatiblePreview.path, preview.path.slice(0, preview.path.lastIndexOf("/")));
   for (const [kind, title, folder, expected] of [
@@ -6876,7 +8227,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const result = await api("/api/output/preview", { method: "POST", body: JSON.stringify({
       title, category: "tv", filename: "", bytes: 0, output,
     }) });
-    assert.equal(result.path, `/media/incoming/tv/${expected}-job-0000000000000000000000`);
+    assert.equal(result.path, `/media/incoming/tv/${expected}-job-0000000000000000000000-1`);
   }
   const invalidPreview = await request("/api/output/preview", {
     method: "POST", headers: { "X-API-Key": key },
@@ -6890,7 +8241,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await api(`/api?mode=queue&name=resume&value=${sorted}`);
   const sortedJob = await finished(sorted);
   assert.equal(sortedJob.status, "Completed", sortedJob.fail_message);
-  const sortedRoot = `tv/Series/Mystery_Show/Season_02-${sorted}/`;
+  const sortedRoot = `tv/Series/Mystery_Show/Season_02-${sorted}-1/`;
   const sortedPaths = (await bucket.list({ prefix: sortedRoot })).objects.map(({ key }) => key.slice(sortedRoot.length));
   assert.deepEqual(sortedPaths.sort(), [
     "Mystery_Show_S02E03_Disc1.en.srt", "Mystery_Show_S02E03_Disc1.mkv",
@@ -6906,7 +8257,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const rejectedJob = await finished(rejected);
   assert.equal(rejectedJob.status, "Failed");
   assert.match(rejectedJob.fail_message, /unwanted file extension/);
-  assert.equal((await bucket.list({ prefix: `tv/Filtered archive-${rejected}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Filtered archive-${rejected}` })).objects.length, 0);
 
   settings.output.unwanted_action = "pause";
   await saveSettings();
@@ -6922,9 +8273,11 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await api(`/api?mode=queue&name=resume&value=${heldExtension}`);
   const resumedExtension = await finished(heldExtension);
   assert.equal(resumedExtension.status, "Completed", resumedExtension.fail_message);
-  const restored = await bucket.get(`tv/Extension hold-${heldExtension}/Extension hold.mkv`);
-  assert.deepEqual(Buffer.from(await restored.arrayBuffer()), mkv);
-  assert.equal(await bucket.head(`tv/Extension hold-${heldExtension}/pause.EXE`), null);
+  // The resumed job is a second attempt, which has its own folder.
+  const heldRoot = `tv/Extension hold-${heldExtension}`;
+  const heldKeys = (await bucket.list({ prefix: heldRoot })).objects.map(({ key }) => key);
+  assert.deepEqual(heldKeys, [`${heldRoot}-2/Extension hold.mkv`]);
+  assert.deepEqual(Buffer.from(await (await bucket.get(heldKeys[0])).arrayBuffer()), mkv);
 
   settings.passwords = [];
   settings.output = { ...defaults, password_action: "pause" };
@@ -6941,6 +8294,12 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal((await finished(passwordPause)).status, "Completed");
   assert.equal((await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(passwordPause).first()).sealed_password, null);
 
+  uncheckedEncrypted();
+  const unproven = await add("Password required beside an unreadable PAR2", ["parity-unchecked-encrypted", "parity-blank-index"], 0, "", { pp: "1" });
+  await waitHeld(unproven, "Waiting for archive password");
+  await api("/api/jobs/retry", { method: "POST", body: JSON.stringify({ id: unproven, password: "fixture-pass" }) });
+  assert.equal((await finished(unproven)).status, "Completed");
+
   const titled = await add("Secured title{{fixture-pass}}", ["password-title"], 0);
   const titledJob = await finished(titled);
   assert.equal(titledJob.status, "Completed", titledJob.fail_message);
@@ -6951,8 +8310,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await saveSettings();
   const encrypted = await add("Keep encryption", ["password-continue"], 0);
   assert.equal((await finished(encrypted)).status, "Completed");
-  assert.ok(await bucket.head(`tv/Keep encryption-${encrypted}/encrypted.zip`));
-  assert.equal((await bucket.list({ prefix: `tv/Keep encryption-${encrypted}/encrypted/` })).objects.length, 0);
+  assert.ok(await bucket.head(`tv/Keep encryption-${encrypted}-1/encrypted.zip`));
+  assert.equal((await bucket.list({ prefix: `tv/Keep encryption-${encrypted}-1/encrypted/` })).objects.length, 0);
 
   settings.output = { ...defaults };
   settings.reject_duplicates = false;
@@ -6962,7 +8321,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   let verifyStart = par2Requests.length;
   const healthy = await add("Healthy parity", ["alpha-good", "beta-good", "healthy-obfuscated-index", "recovery"], 0);
   assert.equal((await finished(healthy)).status, "Completed");
-  assert.ok(!calls.slice(callStart).some(([id]) => id === "<recovery>"), "verified data skips recovery volumes");
+  assert.equal(calls.slice(callStart).filter(([id]) => id === "<recovery>").length, 1,
+    "the only article of a volume shows that it is one");
   assert.deepEqual(par2Requests.slice(verifyStart), [], "matching download digests avoid verification reads");
   settings.output.quick_verify_ignored_extensions = ["BIN"];
   settings.output.verify_extracted_parity = true;
@@ -6974,7 +8334,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const extractedParity = await add("Repair extracted parity", ["post-extract-parity"], 0);
   const extractedResult = await finished(extractedParity);
   assert.equal(extractedResult.status, "Completed", extractedResult.fail_message);
-  const extractedRoot = `tv/Repair extracted parity-${extractedParity}/`;
+  const extractedRoot = `tv/Repair extracted parity-${extractedParity}-1/`;
   const extractedKeys = (await bucket.list({ prefix: extractedRoot })).objects.map(({ key }) => key);
   assert.equal(extractedKeys.length, 2);
   assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/ALPHA.BIN")))).text(), "12345678abcdefghZ");
@@ -6986,10 +8346,20 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const degraded = await add("Degraded parity", ["alpha-good", "missing", "par2", "unavailable-recovery", "recovery"], 0);
   const degradedJob = await finished(degraded);
   assert.equal(degradedJob.status, "Completed", degradedJob.fail_message);
+  assert.deepEqual(degradedJob.stage_log.filter((stage) => stage.actions.includes("notice")).map((stage) => stage.name), [
+    "beta.bin was rebuilt from PAR2. No part of the original arrived. set.vol10+3.par2 could not be checked.",
+  ]);
   const degradedCalls = calls.slice(callStart).map(([id]) => id);
   assert.ok(degradedCalls.indexOf("<unavailable-recovery>") > degradedCalls.indexOf("<missing>"));
   assert.ok(degradedCalls.indexOf("<recovery>") > degradedCalls.indexOf("<unavailable-recovery>"));
-  assert.equal(await (await bucket.get(`tv/Degraded parity-${degraded}/beta.bin`)).text(), "ABCDEFGHijk");
+  const degradedRoot = `tv/Degraded parity-${degraded}-1/`;
+  const degradedOutput = await bucket.list({ prefix: `tv/Degraded parity-${degraded}` });
+  assert.deepEqual(degradedOutput.objects.map(({ key }) => key).sort(), [degradedRoot + "alpha.bin", degradedRoot + "beta.bin"]);
+  assert.equal(await (await bucket.get(degradedRoot + "alpha.bin")).text(), "12345678abcdefghZ");
+  assert.equal(await (await bucket.get(degradedRoot + "beta.bin")).text(), "ABCDEFGHijk");
+  const recovered = await add("Recovered parity", ["alpha-good", ["beta-head", "missing"], "par2", "recovery"], 0);
+  assert.equal((await finished(recovered)).status, "Completed");
+  assert.equal(await (await bucket.get(`tv/Recovered parity-${recovered}-1/beta.bin`)).text(), "ABCDEFGHijk");
 
   settings.output.download_all_parity = true;
   settings.output.keep_parity = true;
@@ -6998,7 +8368,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const allParity = await add("Retained parity", ["alpha-good", "beta-good", "par2", "recovery"], 0);
   assert.equal((await finished(allParity)).status, "Completed");
   assert.ok(calls.slice(callStart).some(([id]) => id === "<recovery>"));
-  assert.ok(await bucket.head(`tv/Retained parity-${allParity}/set.vol1+3.par2`));
+  assert.ok(await bucket.head(`tv/Retained parity-${allParity}-1/set.vol1+3.par2`));
   settings.output.collision = "suffix";
   await saveSettings();
   const indexAlias = await add("Retained index alias", ["split-damaged", "split-last", "split-index-alias"], 0, "",
@@ -7006,12 +8376,12 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const indexAliasResult = await finished(indexAlias);
   assert.equal(indexAliasResult.status, "Failed", "the damaged split.z01 is not published");
   assert.match(indexAliasResult.fail_message, /checksum/i);
-  assert.equal((await bucket.list({ prefix: `tv/Retained index alias-${indexAlias}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Retained index alias-${indexAlias}` })).objects.length, 0);
   const healthyAlias = await add("Retained index beside volume", ["split-first", "split-last", "split-index-alias"], 0, "",
     { pp: "1" });
   const healthyAliasResult = await finished(healthyAlias);
   assert.equal(healthyAliasResult.status, "Completed", healthyAliasResult.fail_message);
-  const healthyBodies = await Promise.all((await bucket.list({ prefix: `tv/Retained index beside volume-${healthyAlias}/` }))
+  const healthyBodies = await Promise.all((await bucket.list({ prefix: `tv/Retained index beside volume-${healthyAlias}-1/` }))
     .objects.map(async ({ key }) => Buffer.from(await (await bucket.get(key)).arrayBuffer())));
   for (const [, body] of splitVolumes) assert.ok(healthyBodies.some((published) => published.equals(body)));
 
@@ -7037,7 +8407,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await until(() => cancellationEvents().length > 0);
   assert.equal(cancellationEvents().length, 1);
   assert.equal((await staging.list({ prefix: `_staging/${cancelledRecovery}-` })).objects.length, 0);
-  assert.equal((await bucket.list({ prefix: `tv/Cancel recovery-${cancelledRecovery}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Cancel recovery-${cancelledRecovery}` })).objects.length, 0);
 
   settings.destination = { kind: "s3", external: {
     endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",
@@ -7064,7 +8434,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const interruptedPublish = await add("Interrupt publish", ["filter-plain"], 0);
   try {
     await until(() => releaseInterruptedPublish);
-    assert.equal(await db.prepare("SELECT upload_id FROM final_uploads WHERE job_id = ?")
+    assert.equal(await db.prepare("SELECT upload_id FROM folder_objects WHERE job_id = ?")
       .bind(interruptedPublish).first("upload_id"), "fixture");
     assert.ok([...uploads.keys()].some((path) => path.includes(interruptedPublish)));
     const { PIPELINE } = await mf.getBindings("control");
@@ -7072,7 +8442,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     assert.equal((await finished(interruptedPublish)).status, "Failed");
     assert.ok(![...final.keys(), ...uploads.keys()].some((path) => path.includes(interruptedPublish)));
     assert.equal((await staging.list({ prefix: `_staging/${interruptedPublish}-` })).objects.length, 0);
-    for (const table of ["staging_uploads", "final_objects", "final_uploads"]) {
+    for (const table of ["staging_uploads", "folder_objects", "final_objects", "final_uploads"]) {
       assert.equal(await db.prepare(`SELECT count(*) AS count FROM ${table} WHERE job_id = ?`)
         .bind(interruptedPublish).first("count"), 0);
     }
@@ -8023,7 +9393,7 @@ async function laneSmoke(db, bucket) {
     const result = await finished(id);
     assert.equal(result.status, "Completed", result.fail_message);
     for (const lane of lanes) {
-      const object = await bucket.get(`tv/${name}-${id}/${name}-${lane}.bin`);
+      const object = await bucket.get(`tv/${name}-${id}-1/${name}-${lane}.bin`);
       assert.deepEqual(Buffer.from(await object.arrayBuffer()), Buffer.alloc(segments * bytes, 0x61 + lane));
     }
     return calls.filter(([article]) => article.startsWith(`<${name}-`)).length;
@@ -8089,34 +9459,65 @@ try {
   const staging = await mf.getR2Bucket("STAGING", "control");
   const control = await mf.getWorker("control");
   const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
-  let settings;
+  let queued;
+  // Each group starts from the settings of the queue if it runs after it, or else from the fixture.
+  const current = async () => queued ?? fixtureSettings();
+  const starts = async (mode) => parityModeSmoke(damagedStartSmoke, mode, bucket, staging, await current());
+  const misplaced = async (mode) =>
+    parityModeSmoke(misplacedVolumeSmoke, mode, bucket, staging, await current(), { reject_duplicates: false });
+  const run = {
+    queue: async () => { queued = await queueSmoke(db, bucket, staging, runSweep); },
+    "parity-names": async () => {
+      const settings = await current();
+      await parityNameSmoke(bucket, staging, settings);
+      await stagedChangeSmoke(bucket, staging, settings);
+      await earlierVersionSmoke(db, bucket, staging, settings);
+    },
+    "damaged-starts-needed": () => starts("needed"),
+    "damaged-starts-all": () => starts("all"),
+    "misplaced-volumes-needed": () => misplaced("needed"),
+    "misplaced-volumes-all": () => misplaced("all"),
+    "extracted-scopes": async () => {
+      await extractedScopeSmoke(bucket, staging, await current());
+      await extractedParitySmoke(bucket, staging, await current());
+    },
+    archives: () => archiveSmoke(db, bucket, staging, runSweep, queued),
+    operations: () => operationsSmoke(db, bucket, staging, runSweep, queued),
+    "promised-bytes": async () => promisedBytes(bucket, staging, await current()),
+    // These need Workers with other settings, so `all` leaves them out.
+    "step-stats": () => stepStatsSmoke(db),
+    "lane-stats": () => laneStatsSmoke(db),
+    lanes: () => laneSmoke(db, bucket),
+  };
+  const runPart = {
+    signatures: async () => signatureSmoke(bucket, await fixtureSettings()),
+    sfv: async () => sfvManifestSmoke(bucket, staging, await fixtureSettings()),
+    "publication-journal": async () => publicationJournalSmoke(db, bucket, staging, await fixtureSettings()),
+    "publish-claim": async () => publishClaim(db, bucket, await fixtureSettings()),
+    catalogs: async () => archiveCatalogSmoke(db, bucket, staging, await fixtureSettings()),
+    "dispatch-window": async () => {
+      await fixtureSettings();
+      await assertDispatchWindow(db);
+    },
+    raw: async () => {
+      await api("/api/settings", { method: "PUT", body: JSON.stringify({
+        ...inputConfig, download: { preflight: true, direct_decode: false, article_cache_mib: 32, retry_delay_ms: 10 },
+      }) });
+      await assertRawDecode(bucket, await api("/api/settings"));
+    },
+  };
+  // `paused` ends before this.
+  assert.deepEqual([...Object.keys(run), "paused"].toSorted(), groups.toSorted(), "groups.mjs lists every group");
+  assert.deepEqual(Object.keys(runPart).toSorted(), Object.keys(groupParts).toSorted(), "groups.mjs lists every part");
   if (shard === "doctor" || shard === "client") await clientSmoke(bucket);
-  if (shard === "sample-manual" || shard === "sample-app") await sampleSmoke(bucket, staging);
-  if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);
-  if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
-  if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
-  if (shard === "dispatch-window") {
-    await fixtureSettings();
-    await assertDispatchWindow(db);
-  }
-  if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
-  if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
-  if (shard === "signatures") await signatureSmoke(bucket, await fixtureSettings());
-  if (shard === "raw") {
-    await api("/api/settings", { method: "PUT", body: JSON.stringify({
-      ...inputConfig, download: { preflight: true, direct_decode: false, article_cache_mib: 32, retry_delay_ms: 10 },
-    }) });
-    await assertRawDecode(bucket, await api("/api/settings"));
-  }
-  if (shard === "catalogs") await archiveCatalogSmoke(db, bucket, staging, await fixtureSettings());
-  if (shard === "sfv") await sfvManifestSmoke(bucket, staging, await fixtureSettings());
-  if (shard === "parity-names") await parityNameSmoke(bucket, staging, await fixtureSettings());
-  if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
-  if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
-  if (shard === "step-stats") await stepStatsSmoke(db);
-  if (shard === "lane-stats") await laneStatsSmoke(db);
-  if (shard === "lanes") await laneSmoke(db, bucket);
-  if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
+  else if (shard === "sample-manual" || shard === "sample-app") await sampleSmoke(bucket, staging);
+  else if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);
+  else if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
+  else if (shard === "all") {
+    for (const group of Object.keys(run)) {
+      if (!["step-stats", "lane-stats", "lanes"].includes(group)) await run[group]();
+    }
+  } else await (run[shard] ?? runPart[shard])();
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
     `a download step reads its files' progress rows in one query: ${JSON.stringify(checkpointReads)}`);
   if (shard === "all" || shard === "queue") {

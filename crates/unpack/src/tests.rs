@@ -402,6 +402,19 @@ fn rar5_catalog_reads_only_requested_tails() {
                 .drain(..)
                 .all(|(_, offset)| offset == 0));
 
+            let original = &volumes[0];
+            let bytes = store.get(original.key()).unwrap();
+            let mut replacement = bytes.clone();
+            replacement[0] ^= 1;
+            store.put(original.key(), replacement);
+            for inputs in [vec![original], vec![original, &volumes[1]]] {
+                assert!(matches!(
+                    crate::rar5::catalog_member(&store, &inputs, &cancel, 0).await,
+                    Err(Error::Storage(StorageError::ChangedObject))
+                ));
+            }
+            store.put(original.key(), bytes);
+
             let last = SPLIT_RAR5.last().unwrap();
             let (prefix, end) = last.split_at(last.len() - 8);
             let mut delayed_end = prefix.to_vec();
@@ -2020,6 +2033,44 @@ mod output_capacity {
     #[test]
     fn tar_members_request_buffers_no_larger_than_their_size() {
         check_small_members(Format::Tar, &tar_archive());
+    }
+
+    #[test]
+    fn refuses_a_tar_volume_that_changed_after_it_was_staged() {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let destination = Destination::<_, support::Memory>::R2(&storage);
+        let extracted = futures_executor::block_on(run_job(
+            &storage,
+            &storage,
+            "changed",
+            &cancel,
+            async |job| {
+                let mut archive = tar_archive();
+                let volume = job
+                    .stage("archive", stream::iter([Ok(archive.clone())]))
+                    .await?;
+                archive[BLOCK] ^= 1;
+                storage.put(volume.key(), archive);
+                let volumes = [&volume];
+                Ok(extract(
+                    &storage,
+                    job,
+                    &volumes,
+                    &destination,
+                    "out",
+                    |_| None,
+                    &cancel,
+                )
+                .await)
+            },
+        ))
+        .unwrap();
+        assert!(matches!(
+            extracted,
+            Err(Error::Storage(StorageError::ChangedObject))
+        ));
+        assert!(storage.get("out/member-0").is_none());
     }
 
     #[test]

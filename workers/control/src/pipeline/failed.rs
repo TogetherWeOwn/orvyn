@@ -28,32 +28,30 @@ pub(super) fn unrepairable(message: impl ToString, retain: bool) -> Result<Strin
 }
 
 pub(super) fn plan_failure(err: nzb_par2::Error, retain: bool) -> Result<String> {
-    let terminal = matches!(
-        err,
-        nzb_par2::Error::InsufficientRecovery { .. }
-            | nzb_par2::Error::RepairMatrixLimit { .. }
-            | nzb_par2::Error::RepairChecksum
-    );
-    unrepairable(err, retain && terminal)
+    crate::failure::plan_failure(err, retain).map_err(|err| error(err.to_string()))
 }
 
 impl Pipeline {
-    pub(super) async fn retain_failed(
+    pub(super) async fn finish_failed(
         &self,
         workflow: &WorkflowStep,
-        files: Vec<Artifact>,
+        files: Option<Vec<Artifact>>,
         message: String,
         step: &str,
         mut outcome: Outcome,
     ) -> Result<Outcome> {
-        let retained = step_with_timeout(workflow, "retain failed repair files", "7 days", {
-            let pipeline = self.clone();
-            move || {
-                let (pipeline, files) = (pipeline.clone(), files.clone());
-                async move { pipeline.quarantine(files).await }
-            }
-        })
-        .await?;
+        let retained = if let Some(files) = files {
+            step_with_timeout(workflow, "retain failed repair files", "7 days", {
+                let pipeline = self.clone();
+                move || {
+                    let (pipeline, files) = (pipeline.clone(), files.clone());
+                    async move { pipeline.quarantine(files).await }
+                }
+            })
+            .await?
+        } else {
+            Some(false)
+        };
         if let Some(retained) = retained {
             let context = nzb_core::observability::current()
                 .expect("Workflow observation")
@@ -82,7 +80,7 @@ impl Pipeline {
             .map_err(storage_error)?;
             let final_journal = FinalJournal {
                 db: context.db,
-                job_id: context.id,
+                job: context.job,
             };
             let mut published = false;
             for (position, file) in retained {
@@ -95,6 +93,7 @@ impl Pipeline {
                 let artifact = staging
                     .artifact(&file.scope, &file.key, file.bytes)
                     .unwrap_or(Err(StorageError::ForeignArtifact))
+                    .map(|staged| staged.with_etag(file.etag()))
                     .map_err(storage_error)?;
                 artifact
                     .publish_journaled(
@@ -107,14 +106,7 @@ impl Pipeline {
                     .await
                     .map_err(storage_error)?;
                 crate::meter::output(file.bytes);
-                context
-                    .db
-                    .sql(
-                        "DELETE FROM final_uploads WHERE job_id = ? AND object_key = ?",
-                        &[context.id.into(), key.as_str().into()],
-                    )?
-                    .run()
-                    .await?;
+                context.db.set_upload(context.id, &key, None).await?;
                 published = true;
             }
             Ok(published)
