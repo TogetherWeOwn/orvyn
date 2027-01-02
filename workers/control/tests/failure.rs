@@ -83,6 +83,25 @@ fn backend_failures_keep_their_fixed_message() {
 }
 
 #[test]
+fn yenc_file_mismatches_keep_their_message() {
+    assert_eq!(
+        failure::YENC_FILENAME_MISMATCH,
+        "Articles in the same file have different yEnc filenames"
+    );
+    assert_eq!(
+        failure::YENC_SIZE_MISMATCH,
+        "Articles in the same file declare different yEnc sizes"
+    );
+    for expected in [failure::YENC_FILENAME_MISMATCH, failure::YENC_SIZE_MISMATCH] {
+        let raw = format!("storage backend download articles failed: {expected}");
+        let safe = safe_failure(&raw);
+        assert_eq!(safe, expected);
+        let reference = nzb_core::observability::Reference::job("job").step("download");
+        assert_eq!(cause(&reference.failure(&safe)), Some("yenc_mismatch"));
+    }
+}
+
+#[test]
 fn file_names_cannot_fake_a_storage_limit() {
     for raw in [
         "missing part movie-PartLimit(10000).mp4.002",
@@ -95,5 +114,26 @@ fn file_names_cannot_fake_a_storage_limit() {
     ] {
         assert!(!storage_limit(raw), "{raw}");
         assert!(!storage_limit(&safe_failure(raw)), "{raw}");
+    }
+}
+
+#[test]
+fn exhausted_recovery_completes_the_check_with_a_failure() {
+    for retain in [false, true] {
+        let message = failure::plan_failure(
+            nzb_par2::Error::InsufficientRecovery {
+                missing: 3,
+                available: 1,
+            },
+            retain,
+        )
+        .expect("exhausted recovery must not retry the workflow step");
+        assert_eq!(
+            safe_failure(&message),
+            "PAR2 repair needs more recovery data"
+        );
+        assert!(
+            failure::plan_failure(nzb_par2::Error::Worker("temporary".into()), retain).is_err()
+        );
     }
 }

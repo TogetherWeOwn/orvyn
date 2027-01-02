@@ -36,9 +36,9 @@ For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the
 
 ## Deploys
 
-The default Wrangler targets are the production services, and a maintainer deploys them from `main` ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
+The default Wrangler targets are the production services, and a maintainer deploys them from a tag of `main` ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
 
-To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Take a commit of `main`, because the next normal deploy [stops](./03_release.md#when-the-check-stops-a-deploy) when a Worker serves any other one. Then use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commands check the live Articles version again, except when there is none and `first` is `yes`.
+To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Take a commit of `main`, because the next normal deploy [stops](./03_release.md#when-the-check-stops-a-deploy) when a Worker serves any other one. Then use a clean checkout of the reviewed commit and Wrangler 4.169.0. The commands check the live Articles version again, except when there is none and `first` is `yes`. They do not check the queue: the first deploy that contains #329 needs [an empty one](#deploying-the-par2-check-for-the-first-time).
 
 Set the following values before running the commands.
 
@@ -208,6 +208,7 @@ For a failed or partial deployment, use the run summary and Cloudflare's Deploym
 - Do not take Articles below its [rollback floor](./03_release.md#lease-reports), even when the previous version supports the current schema. [Check](./03_release.md#checking-an-articles-target) each Articles version before you make it live. This holds for every rollback below as well.
 - Deploy the corresponding control and articles versions together, except when that Articles version fails the check or you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix). Then only control goes back. No check in CI covers that pair, so download a test job afterwards.
 - Across a dictionary checkpoint layout change (4 KiB rows or the version 3 column layout), an active large RAR5 extraction using the newer layout fails its next slice. Retry that job after the rollback.
+- **Fix forward past the stricter PAR2 check (#329).** No older build can run jobs safely, so do not roll back to one while any job waits or runs, and do not download a test job on it. See [Going back past the PAR2 check](#going-back-past-the-par2-check).
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
 - Before rolling back to a build that predates migration 0010, record any timed pause and let URL grabs and the jobs they created finish. If work must be recovered after rollback, use the verified pre-deploy D1 bookmark or re-submit any affected source URLs. Reset a lingering manual pause after rollback when it came from a timer.
@@ -222,6 +223,75 @@ Cloudflare does not roll a Worker back past a Durable Object migration. Control 
 1. Set `PLACEMENT_HINT` to an empty string on the serving version.
 2. Wait until `queue_control.previous_coordinator` is `NULL` and `coordinator` is `queue`, about six minutes later. The regional object clears that column itself, after deleting its alarm, so a `NULL` means it has stopped. Its logs show `queue_coordinator_retired`.
 3. Deploy the older version. Older code ignores the added columns.
+
+### Deploying the PAR2 check for the first time
+
+Merging #329 deploys nothing. Once it is merged, the next [deploy](./03_release.md#deploying) ships it, also one that you start for another change. The build before it can show a job as `Completed` with a damaged file, and it goes on starting jobs until the new one has taken over. The newer build does not check a job that is already in history. So empty the queue before that deploy:
+
+1. Look for a draft of the migration. The deploy workflow also stops by itself when the production database already ran one. A deploy that skips the workflow, such as one by hand or to a staging copy, needs this check: run `SELECT name FROM d1_migrations WHERE name LIKE '%publication_folder.sql'` on every database that the deploy reaches. If it returns a row, stop and do not deploy. That database already ran a draft of the migration, so the deploy would skip the final one, or fail on it before it uploads a Worker. Do not rename the row. Compare the schema first, or recreate the database if it is disposable.
+2. [Empty the queue](#empty-the-queue-before-a-version-change) on the older build.
+3. Start the deploy, and finish the last steps of that procedure.
+
+If you cannot stop every source of jobs, or if the count does not stay at 0, do not deploy.
+
+### Empty the queue before a version change
+
+A paused queue is not enough. It still starts a `Force` job, and a feed, the inbox, a scheduled action, an app or a nested NZB can add one or resume the queue at any time. Only a bandwidth rule that pauses all transfers holds a `Force` job too, but it also holds the job that runs. So that rule comes last:
+
+1. Write down the time. Stop the sources of jobs, and keep them stopped until step 8. Stop your apps from adding jobs. In the settings, turn off every feed, the inbox and every scheduled action. Write down what was on.
+2. Keep the jobs that wait from starting. Pause each waiting job by itself, also each `Force` job. Do not pause the queue yet, because that can fail the job that runs. Set the transfer quota to a tiny number such as `0.000001` GiB, and make sure that the quota is enabled. The quota also holds the nested NZBs that the running job still adds. It works only if the text below it says that new downloads are held. It does not say so when nothing was downloaded in this quota period. Then a nested NZB can still start, so wait for it too.
+3. Wait until no job runs.
+4. In the settings, add a bandwidth rule that pauses all days from 0:00 to 24:00. It must be the last rule in the list, because the last rule that matches wins. Then pause the queue without a time limit, and pause each job that still waits by itself.
+5. Check that this returns 0. If not, find the source that is still on, wait for the job or pause it, and check again.
+
+   ```sql
+   SELECT count(*) FROM jobs WHERE running = 1 OR cleanup = 1
+     OR state IN ('queued', 'active', 'cancelling', 'ingesting');
+   ```
+
+6. Change the version. Wait until the deploy has succeeded, and then six minutes more, because the older queue object can go on for that long.
+7. Run the query of step 5 again. Then run this with the UTC time at which you finished step 4. A job that it returns may have run on the older build.
+
+   ```sql
+   SELECT id, name, state FROM jobs
+   WHERE max(coalesce(started_at_ms, 0) / 1000, coalesce(finished, 0)) > unixepoch('YYYY-MM-DD HH:MM');
+   ```
+
+8. Remove the bandwidth rule, and set the quota back to what it was. Resume the queue and the jobs. Then turn on the feeds, the inbox, the scheduled actions and your apps.
+9. If the older build is one from before #329, [check every job](#check-a-job-that-an-older-build-finished) that finished on it after step 1, and every job that step 7 found. An older result has the same risk, so check those that you need to trust too.
+
+### Going back past the PAR2 check
+
+A build from before #329 can show a job as `Completed` with a damaged file. The best known case is a file that the post renamed and that needs PAR2 repair. The defect is in the older build itself. It damages such a job there with or without an upgrade before it, and also a job that the newer build had started. So fix a problem forward if you can.
+
+If you must go back, for example to get the dashboard or the API working, let the older build run no job at all:
+
+1. Do steps 1 to 5 of [Empty the queue](#empty-the-queue-before-a-version-change) on the newer build. Also pause clients that import single files from the history field `storage`. Even with the queue empty, the older build returns the folder for a single file published in a numbered folder. The file stays in place. If those clients must keep working, fix forward.
+2. Roll back. The rule, the quota and the pauses stay. Until the newer build is back, do not remove them, do not resume or retry a job, do not add one, and do not turn a feed, the inbox or a scheduled action on.
+3. Deploy the newer build again. Then do steps 6 to 9 of the same procedure. Before restarting those clients in step 8, check that `storage` for a single file published in a numbered folder again includes the filename.
+
+The database limits the damage if a job gets through, but it does not make the older build safe:
+
+- **It enforces** that the older build fails a job that the newer build was publishing or had started again. It never shows half of the files as `Completed`. Retry the job on the newer build. A retry on the older build of a job that was started again fails once more, and history then says that a newer version started it again.
+- **It does not enforce** that the older build leaves other jobs alone. It runs a job that waits, that you retry or resume, or that has `Force` priority, and it can damage it.
+
+What happens to a job that the older build did run depends on whether history already showed it when the newer build returned:
+
+- **Not in history yet.** The job needs no manual step. It starts again and downloads its files again. The newer build publishes in a folder whose name ends in a number, such as `-1` or `-2`, and the older build never writes to such a folder. The older build's files are removed before history says `Completed`, and nested NZBs that were not queued yet are withdrawn. A job can start again more than once while a deploy is under way. If the older build had already deleted the job's NZB, the job fails and asks you to add the NZB again.
+- **Files that land late.** A write that the older build had already begun can finish after that. It can leave a file in the older build's folder, which has the same name without the number. That folder is never the job's `path`. **Delete history and files** on a `Completed` job removes the file too, if the database still lists it. It does not find a file that lands after the deletion, one of a job that has failed, or one that the older build wrote while it cleaned up the same job. Then delete that folder yourself.
+- **In history.** The job keeps the older build's result and files, and the newer build does not check them. [Check a job that an older build finished](#check-a-job-that-an-older-build-finished) if you need to trust them.
+
+The older build can also publish a job again in its own folder and leave the newer build's copy in the numbered folder. **Delete history and files** removes both.
+
+### Check a job that an older build finished
+
+Add the job's NZB again on the newer build and compare the results. You need the original NZB file. Do this for one job at a time:
+
+1. In the settings, above **Media duplicates**, note whether **Reject matching article indexes** and **Reject matching job names** are on. The first one is on by default. While it is on, the NZB is refused with status 409, even after you delete the old job from history.
+2. Turn both off and save. Add the NZB with the same category and post-processing. Then set both back to what they were and save. Do this right away, because any duplicate is accepted while they are off. If **Media duplicates** holds or rejects the job, set that to **Allow** for the same moment.
+3. Wait until history shows the new job as `Completed` or `Failed`. The old job and its files are still there, unchanged.
+4. If the new job is `Completed`, use the files in the folder in its `path`. The newer build found nothing in the post that shows damage. It [cannot see damage](../user/faq.md#can-a-completed-file-be-damaged) in a file without any checksum. If it is `Failed`, the newer build could not prove the files, so do not trust the old ones either.
+5. Choose **Delete history and files** on the old job. This removes only files that this job wrote, also those outside the folder in its `path`. Then delete the copies that you or an app made of them, as described in [Read a job only when it is done](#read-a-job-only-when-it-is-done).
 
 ### Composed publication
 
@@ -375,6 +445,14 @@ mv -T "$work/staging/$job" "$work/ready/$job"
 The script compares every byte with the bucket and moves the job into `ready` only if all files match. If it fails, the app sees nothing. Fix the cause and run it again. Do not copy straight into `ready`: the app can import a partial file and delete the old library file for it. Keep `staging` and `ready` on the same filesystem so that the folder appears all at once. Copy from the remote, not from the mount, so that the check reads the bucket itself.
 
 The import takes the working copy, and the finished files stay in the bucket until you delete them.
+
+### Read a job only when it is done
+
+Files appear in the bucket, and on a mount of it, before their job is done. A job can still remove them, for example when it starts again after a deploy or a rollback. Until then they can be damaged, and `copy-job.sh` copies them all the same: it proves that the copy matches the bucket, not that the files are good.
+
+- Wait until history says `Completed`, or for the `download.completed` webhook. Then read only the folder in the job's `path`. Do not use a folder that you found by listing the bucket, because a job that starts again publishes in another folder, and an older build can leave damaged files in a folder that is not the job's `path`.
+- If you copied a job earlier than that, delete the copy from `staging` and `ready`, and from the library if an app imported it. Once history says `Completed`, copy the folder in `path`. Do this even if the folder has the same name.
+- If history says `Failed`, delete the copy and do not make another.
 
 ### Keep other apps' files out of Playerr
 

@@ -65,6 +65,9 @@ inherits = "release"
 opt-level = "z"
 strip = "debuginfo"
 
+[profile.articles.package.nzb-core]
+opt-level = "z"
+
 [profile.articles.package.nzb-transport]
 opt-level = 3
 

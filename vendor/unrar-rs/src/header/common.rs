@@ -112,9 +112,29 @@ impl RawHeader {
     pub fn has_data_area(&self) -> bool {
         self.flags & flags::DATA_AREA != 0
     }
+
+    /// Refuse a header whose stored CRC32 does not match its bytes.
+    pub(crate) fn verify_crc(&self) -> RarResult<()> {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&vint_encode_for_crc(
+            self.header_size,
+            self.header_size_vint_len,
+        ));
+        hasher.update(&self.body);
+        let actual = hasher.finalize();
+        if actual != self.crc32 {
+            return Err(RarError::HeaderCrcMismatch {
+                expected: self.crc32,
+                actual,
+            });
+        }
+        Ok(())
+    }
 }
 
-/// Read and parse the next raw header from the stream.
+/// Read and parse the next raw header from the stream, even when its CRC32 is
+/// wrong: repair code looks for recovery data in volumes it knows are damaged.
+/// Call [`RawHeader::verify_crc`] before decoding or deriving a key from it.
 ///
 /// Returns `None` at EOF (no more headers).
 pub fn read_raw_header<R: Read + Seek>(reader: &mut R) -> RarResult<Option<RawHeader>> {
