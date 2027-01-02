@@ -1568,7 +1568,7 @@ impl Pipeline {
             }
             saved
         };
-        let mut previous: Option<(FetchedPart, Pin<Box<MaybeDone<_>>>)> = None;
+        let mut previous = None;
         loop {
             let (feed, arriving) = download::PartFeed::new(slow, download_only);
             let start = download.cursor.offset;
@@ -1580,42 +1580,45 @@ impl Pipeline {
                 arriving,
             )));
             // R2 confirms a part some time after its last byte. The next articles are read meanwhile.
-            let mut pending = previous.take();
-            let fetched = meanwhile(
-                async {
-                    let fetch = download.part(more_parts(part), tracked, feed);
-                    let finish = async {
-                        if let Some((_, prev)) = pending.as_mut() {
-                            prev.as_mut().await;
+            let fetched = {
+                let pending = previous.take();
+                let mut finish = pin!(maybe_done(async {
+                    match pending {
+                        Some((fetched, uploading)) => {
+                            save(fetched, ended(uploading).await?, &mut receipt).await
                         }
-                        if let Some((fetched, mut prev)) = pending.take() {
-                            let uploaded = prev
-                                .as_mut()
-                                .take_output()
-                                .expect("its output is taken once")?;
-                            save(fetched, uploaded, &mut receipt).await?;
-                        }
-                        Ok::<_, worker::Error>(())
-                    };
-                    match select(pin!(fetch), pin!(finish)).await {
-                        Either::Left((fetched, finish)) => {
-                            finish.await?;
-                            fetched
-                        }
-                        Either::Right((finished, fetch)) => {
-                            finished?;
-                            fetch.await
-                        }
+                        None => Ok(()),
                     }
-                },
-                uploading.as_mut(),
-            )
-            .await;
-            if fetched.as_ref().is_none_or(Result::is_err) {
-                if let Some((_, mut prev)) = pending {
-                    prev.as_mut().await;
+                }));
+                let fetched = meanwhile(
+                    async {
+                        let fetch = download.part(more_parts(part), tracked, feed);
+                        match select(pin!(fetch), finish.as_mut()).await {
+                            Either::Left((fetched, _)) => {
+                                finish.as_mut().await;
+                                finish
+                                    .as_mut()
+                                    .take_output()
+                                    .expect("previous save output")?;
+                                fetched
+                            }
+                            Either::Right(((), fetch)) => {
+                                finish
+                                    .as_mut()
+                                    .take_output()
+                                    .expect("previous save output")?;
+                                fetch.await
+                            }
+                        }
+                    },
+                    uploading.as_mut(),
+                )
+                .await;
+                if fetched.as_ref().is_none_or(Result::is_err) {
+                    finish.as_mut().await;
                 }
-            }
+                fetched
+            };
             let (eof, crc) = match fetched {
                 Some(Ok(fetched)) => fetched,
                 // An upload that is still open has to end first. It could replace the part that a retry sends.
