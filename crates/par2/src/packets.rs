@@ -493,15 +493,9 @@ impl Index {
             let packet_type: &[u8; 16] = &array_at(&header, 48);
             let length = u64_at(&header, 8);
             let Some(end) = candidate.checked_add(length).filter(|&end| end <= size) else {
-                if mode == ReadMode::Described && same_set && packet_type == FILE_DESC {
-                    return Err(Error::Invalid("damaged file description"));
-                }
                 continue;
             };
             if length < HEADER as u64 || !length.is_multiple_of(4) {
-                if mode == ReadMode::Described && same_set && packet_type == FILE_DESC {
-                    return Err(Error::Invalid("damaged file description"));
-                }
                 continue;
             }
             if length > hash_budget {
@@ -566,9 +560,6 @@ impl Index {
             let intact = checksum.finalize()[..] == expected;
             if mode == ReadMode::Described {
                 if !intact {
-                    if same_set && packet_type == FILE_DESC {
-                        return Err(Error::Invalid("damaged file description"));
-                    }
                     continue;
                 }
                 position = end;

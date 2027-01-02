@@ -467,17 +467,18 @@ fn described_reads_refused_sets_and_rejects_malformed_file_descriptions() {
                 Err(Error::Invalid("file description ID"))
             ));
 
-            // A checksum-damaged FileDesc also fails closed instead of returning a partial list.
+            // A checksum-damaged FileDesc is skipped (random damage, not a malformed intact packet),
+            // matching promised-bytes and #433.
             let mut damaged_vol = Vec::new();
             append_packet(&mut damaged_vol, &set_id, b"PAR 2.0\0FileDesc", &desc_a);
             damaged_vol[64] ^= 1;
             let damaged_vol = job
                 .stage("damaged-desc", stream::iter([Ok(damaged_vol)]))
                 .await?;
-            assert!(matches!(
-                RecoverySet::described(&storage, set_id, &[&damaged_vol], &cancel).await,
-                Err(Error::Invalid("damaged file description"))
-            ));
+            let described = RecoverySet::described(&storage, set_id, &[&damaged_vol], &cancel)
+                .await
+                .unwrap();
+            assert!(described.is_empty());
 
             // A matching FileDesc embedded inside another intact packet's payload is skipped.
             let mut embedded = Vec::new();
