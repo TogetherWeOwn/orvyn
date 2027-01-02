@@ -13,7 +13,7 @@ fi
 # Read main last: it can move on while the Check is read.
 head=$(gh api "$api/main" | jq -er .sha)
 if [[ $head != "$GITHUB_SHA" ]]; then
-  echo "::error::main is at $head, not at $GITHUB_SHA. Start a new run from main."
+  echo "::error::main is at $head, not at $GITHUB_SHA. Tag the head of main and start again."
   exit 1
 fi
 echo "$GITHUB_SHA is the head of main and its Check passed."

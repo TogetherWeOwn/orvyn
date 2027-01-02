@@ -14,7 +14,7 @@ concurrency:
 jobs:
   deploy_production:
     name: Deploy production Workers
-    if: github.repository == 'TogetherWeOwn/orvyn' && github.ref == 'refs/heads/main'
+    if: github.repository == 'TogetherWeOwn/orvyn' && startsWith(github.ref, 'refs/tags/production-')
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-agent-4[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:

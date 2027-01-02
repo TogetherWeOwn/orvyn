@@ -51,6 +51,14 @@ struct DirectOutput {
 }
 
 impl Catalog {
+    /// Whether the file goes to the folder of this attempt. A catalog that an older version saved
+    /// names that version's own folder.
+    fn is_current(&self, context: &Phase<'_>) -> bool {
+        self.destination
+            .as_ref()
+            .is_none_or(|destination| destination.root.ends_with(&context.job.folder_suffix()))
+    }
+
     fn part_size(&self) -> usize {
         if self
             .destination
@@ -85,6 +93,8 @@ struct SliceRequest {
     deadline: u64,
     #[serde(default)]
     overlap: bool,
+    #[serde(default)]
+    attempt: Option<u32>,
     // Older Workflow steps treat every non-200 response as a failed extraction.
     #[serde(default)]
     can_hold: bool,
@@ -136,6 +146,7 @@ pub(crate) async fn cleanup_rar5_dictionary(env: &Env, job: &str, key: &str) -> 
             index: 0,
             deadline: 0,
             overlap: false,
+            attempt: None,
             can_hold: false,
         };
         request_slice(env, request, "/extract-cleanup").await?;
@@ -168,6 +179,12 @@ impl Pipeline {
             .phase("Direct Unpack", async |context| {
                 let catalog_scope = format!("{scope}-catalog");
                 let mut catalog: Option<Catalog> = context.find_checkpoint(&catalog_scope).await?;
+                if catalog
+                    .as_ref()
+                    .is_some_and(|catalog| !catalog.is_current(context))
+                {
+                    return Ok(Overlap::Abandoned);
+                }
                 if crate::scheduler::post_processing_paused(context.db).await? {
                     return Ok(if catalog.is_some() {
                         Overlap::Abandoned
@@ -285,34 +302,14 @@ impl Pipeline {
     pub(super) async fn abandon_rar5_overlap(&self, scope: &str) -> Result<()> {
         self.phase("Direct Unpack", async |context| {
             let catalog: Option<Catalog> = context.find_checkpoint(&format!("{scope}-catalog")).await?;
-            if let Some(catalog) = catalog {
-                // A failed RPC can leave a slice running. Drain it before reading the
-                // upload journal so it cannot reserve a new upload during abandonment.
+            if catalog.is_some() {
+                // A failed RPC can leave a slice running. Drain it first, so it cannot reserve a new
+                // upload during abandonment.
                 cleanup_rar5_dictionary(
                     &self.env, context.id, &format!("_staging/{scope}-rar5/manifest.json"),
                 ).await?;
-                let destination = catalog.destination.ok_or_else(|| error("missing RAR5 overlap destination"))?;
-                let key = destination.key;
-                let db = context.db;
-                let upload: Option<String> = db
-                    .sql(
-                        "SELECT upload_id FROM final_uploads WHERE job_id = ?1 AND object_key = ?2",
-                        &[context.id.into(), key.as_str().into()],
-                    )?
-                    .first(Some("upload_id"))
-                    .await?;
-                if let Some(upload) = upload {
-                    R2Store(self.env.bucket("COMPLETED")?)
-                        .abort(&key, &upload)
-                        .await
-                        .map_err(storage_error)?;
-                }
-                db.sql(
-                    "DELETE FROM final_objects WHERE job_id = ?1 AND object_key = ?2",
-                    &[context.id.into(), key.into()],
-                )?
-                .run()
-                .await?;
+                // The unfinished file goes with the folder.
+                context.db.leave_folder(context.id, context.job.folder_number).await?;
             }
             context.db.sql(
                 "DELETE FROM staging_uploads WHERE job_id = ?1 AND object_key = '_staging/' || ?1 || ?2",
@@ -411,6 +408,7 @@ impl Pipeline {
             deadline: crate::meter::deadline()
                 .ok_or_else(|| error("missing RAR5 slice deadline"))?,
             overlap,
+            attempt: self.attempt,
             can_hold: true,
         };
         let mut response = request_slice(&self.env, request, "/extract-slice").await?;
@@ -436,6 +434,9 @@ impl Pipeline {
             let Some(destination) = &catalog.destination else {
                 return Ok(None);
             };
+            if !catalog.is_current(context) {
+                return Err(error(crate::runtime::FOREIGN_STEP));
+            }
             if !context
                 .db
                 .begin_publication(context.env, context.id)
@@ -447,14 +448,26 @@ impl Pipeline {
             if !state.finished {
                 return Err(error("RAR5 extraction is incomplete"));
             }
-            context
+            let folder: Option<String> = context
                 .db
                 .sql(
-                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                    &[destination.root.as_str().into(), context.id.into()],
+                    "UPDATE jobs SET folder = ?1 WHERE id = ?2 AND folder_number = ?3 AND EXISTS (
+                     SELECT 1 FROM folder_objects WHERE job_id = ?2 AND object_key = ?4)
+                 RETURNING folder",
+                    &[
+                        destination.root.as_str().into(),
+                        context.id.into(),
+                        context.job.folder_number.into(),
+                        destination.key.as_str().into(),
+                    ],
                 )?
-                .run()
+                .first(Some("folder"))
                 .await?;
+            // The object that extracted the file can run an older version. That one records the file
+            // where an older cleanup can still find it.
+            if folder.is_none() {
+                return Err(error(crate::runtime::FOREIGN_STEP));
+            }
             let store = R2Store(context.env.bucket("COMPLETED")?);
             complete_member(
                 &store,
@@ -505,7 +518,7 @@ async fn direct_output(
         .job(context.id)
         .await?
         .ok_or_else(|| error("missing job"))?;
-    if job.output_prefix.is_some() {
+    if job.folder.is_some() || job.folder_number != context.job.folder_number {
         return Ok(None);
     }
     let root = super::publication::root_path(
@@ -513,7 +526,7 @@ async fn direct_output(
         None,
         settings.category_directory(&job.category),
         &job.name,
-        context.id,
+        &job.folder_suffix(),
     );
     let key = format!("{root}/{relative}");
     if !output::safe_path(&relative) || key.len() > 1024 || root.starts_with(super::FAILED_PREFIX) {
@@ -525,7 +538,7 @@ async fn direct_output(
             &format!(
                 "INSERT INTO staging_uploads (job_id, object_key, upload_id)
                  SELECT id, '_staging/' || id || ?1, NULL FROM jobs
-                 WHERE id = ?2 AND category = ?3 AND name = ?4 AND output_prefix IS NULL
+                 WHERE id = ?2 AND category = ?3 AND name = ?4 AND folder IS NULL AND folder_number = ?5
                      AND running = 1 AND {}
                  ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = NULL",
                 crate::hold::WANTED
@@ -535,6 +548,7 @@ async fn direct_output(
                 context.id.into(),
                 job.category.as_str().into(),
                 job.name.as_str().into(),
+                job.folder_number.into(),
             ],
         )?
         .run()
@@ -632,6 +646,7 @@ pub(crate) async fn extract_rar5_slice(
     let pipeline = Pipeline {
         env: env.clone(),
         id: request.job,
+        attempt: request.attempt,
     };
     let (done, refused) = crate::meter::deadline_scope(request.deadline, async {
         let done = pipeline
@@ -711,9 +726,13 @@ async fn run_slice(
                 bytes: catalog.member.size,
                 complete: true,
                 verbatim: false,
+                loss: None,
                 digest: None,
                 crcs: None,
+                etag: None,
                 landed_ms: None,
+                unproven: false,
+                checked: true,
             };
             finish_member(context, scope, &object, output, &catalog, &state).await?;
         }
@@ -832,6 +851,7 @@ struct SequentialInput<'a> {
 }
 
 struct PackedBody {
+    etag: String,
     key: String,
     offset: u64,
     size: u64,
@@ -845,6 +865,16 @@ impl RangeStore for SequentialInput<'_> {
         offset: u64,
         length: usize,
     ) -> nzb_storage::Result<Vec<u8>> {
+        self.read_staged(key, None, offset, length).await
+    }
+
+    async fn read_staged(
+        &self,
+        key: &str,
+        etag: Option<&str>,
+        offset: u64,
+        length: usize,
+    ) -> nzb_storage::Result<Vec<u8>> {
         let backend = |error: worker::Error| StorageError::Backend {
             operation: "stream packed RAR5 input",
             message: error.to_string(),
@@ -854,7 +884,10 @@ impl RangeStore for SequentialInput<'_> {
             .take()
             .filter(|body| body.key == key && body.offset == offset)
         {
-            Some(body) => body,
+            Some(body) => {
+                nzb_storage::check_etag(etag, &body.etag)?;
+                body
+            }
             None => {
                 let object = self
                     .store
@@ -865,6 +898,8 @@ impl RangeStore for SequentialInput<'_> {
                     .await
                     .map_err(backend)?
                     .ok_or(StorageError::MissingObject)?;
+                let actual = object.etag();
+                nzb_storage::check_etag(etag, &actual)?;
                 let size = object.size();
                 let worker::ResponseBody::Stream(stream) = object
                     .body()
@@ -872,12 +907,13 @@ impl RangeStore for SequentialInput<'_> {
                     .response_body()
                     .map_err(backend)?
                 else {
-                    return self.store.read_range(key, offset, length).await;
+                    return self.store.read_staged(key, etag, offset, length).await;
                 };
                 let Ok(reader) = ByobReader::new(&stream, 1024 * 1024) else {
-                    return self.store.read_range(key, offset, length).await;
+                    return self.store.read_staged(key, etag, offset, length).await;
                 };
                 PackedBody {
+                    etag: actual,
                     key: key.to_owned(),
                     offset,
                     size,
@@ -1090,11 +1126,11 @@ async fn finish_member(
     context: &Phase<'_>,
     scope: &str,
     object: &str,
-    output: Artifact,
+    mut output: Artifact,
     catalog: &Catalog,
     state: &Checkpoint,
 ) -> Result<()> {
-    complete_member(
+    let etag = complete_member(
         &context.store,
         object,
         catalog.member.size,
@@ -1102,6 +1138,7 @@ async fn finish_member(
         state,
     )
     .await?;
+    output.etag = Some(etag);
     context
         .journal()
         .track(object, None)
@@ -1120,7 +1157,7 @@ async fn complete_member(
     size: u64,
     part_size: usize,
     state: &Checkpoint,
-) -> Result<()> {
+) -> Result<String> {
     if state.tail != 0 || state.etags.len() as u64 != size.div_ceil(part_size as u64) {
         return Err(error("invalid RAR5 multipart checkpoint"));
     }
@@ -1137,20 +1174,20 @@ async fn complete_member(
             etag: etag.clone(),
         })
         .collect::<Vec<_>>();
-    if store
+    let completed = store
         .complete_if_open(object, upload, &parts)
         .await
-        .map_err(storage_error)?
-        .is_none()
-        && store
-            .0
-            .head(object)
-            .await?
-            .is_none_or(|object| object.size() != size)
-    {
-        return Err(error("RAR5 committed output size differs from member size"));
-    }
-    Ok(())
+        .map_err(storage_error)?;
+    let object = match completed {
+        Some(object) => Some(object),
+        None => {
+            let found = store.0.head(object).await?;
+            found.filter(|object| object.size() == size)
+        }
+    };
+    object
+        .map(|object| object.etag())
+        .ok_or_else(|| error("RAR5 committed output size differs from member size"))
 }
 
 async fn begin_destination(context: &Phase<'_>, store: &R2Store, object: &str) -> Result<String> {
@@ -1163,7 +1200,7 @@ async fn begin_destination(context: &Phase<'_>, store: &R2Store, object: &str) -
     .await?;
     let journal = FinalJournal {
         db: context.db,
-        job_id: context.id,
+        job: context.job,
     };
     store
         .begin_journaled_publication(object, &context.cancel, &journal)
