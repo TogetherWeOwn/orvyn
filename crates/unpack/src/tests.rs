@@ -2167,6 +2167,359 @@ mod output_capacity {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod zip_names {
+    use super::*;
+
+    fn check(volumes: &[Vec<u8>], expected: Option<&[&str]>) {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        futures_executor::block_on(run_job(&store, &store, "names", &cancel, async |job| {
+            let mut staged = Vec::new();
+            for (index, bytes) in volumes.iter().enumerate() {
+                staged.push(
+                    job.stage(&format!("v{index}"), stream::iter([Ok(bytes.clone())]))
+                        .await?,
+                );
+            }
+            let refs = staged.iter().collect::<Vec<_>>();
+            let decoded = decode_outputs(
+                &store,
+                &refs,
+                "",
+                |_| None,
+                &cancel,
+                None::<&()>,
+                async |path, _, mut stream| {
+                    let mut body = Vec::new();
+                    while let Some(chunk) = stream.next().await {
+                        body.extend(chunk?);
+                    }
+                    Ok((path.to_owned(), body))
+                },
+            )
+            .await;
+            let stored = stored_zip(&store, &refs, "", &cancel).await;
+            let catalog = catalog_paths(&store, &refs, &cancel).await;
+            if let Some(paths) = expected {
+                let outputs = decoded.unwrap();
+                assert_eq!(
+                    outputs
+                        .iter()
+                        .map(|(path, _)| path.as_str())
+                        .collect::<Vec<_>>(),
+                    paths
+                );
+                assert!(outputs.iter().all(|(_, body)| body == TEXT));
+                let layout = stored.unwrap().unwrap();
+                assert_eq!(
+                    layout
+                        .members
+                        .iter()
+                        .map(|m| m.path.as_str())
+                        .collect::<Vec<_>>(),
+                    paths
+                );
+                assert_eq!(catalog.unwrap(), paths);
+            } else {
+                assert!(decoded.is_err(), "{decoded:?}");
+                assert!(stored.is_err());
+                assert!(catalog.is_err(), "{catalog:?}");
+            }
+            Ok(())
+        }))
+        .unwrap();
+    }
+
+    fn central(zip: &[u8]) -> usize {
+        zip.windows(4)
+            .position(|bytes| bytes == b"PK\x01\x02")
+            .unwrap()
+    }
+
+    #[test]
+    fn refuses_renamed_truncated_and_hidden_members() {
+        let original = zip_members(&["a.txt"]);
+        check(std::slice::from_ref(&original), Some(&["a.txt"]));
+        let start = central(&original);
+        for (offset, value) in [(46, b'c'), (50, b'/'), (28, 4)] {
+            let mut zip = original.clone();
+            zip[start + offset] = value;
+            check(&[zip], None);
+        }
+
+        let mut zip = zip_members(&["a.txt", "b.txt"]);
+        let first = central(&zip);
+        zip[first + 46] = b'b';
+        check(std::slice::from_ref(&zip), None);
+        zip[30] = b'b';
+        check(&[zip], Some(&["b.txt"]));
+    }
+
+    #[test]
+    fn accepts_streamed_masked_and_different_encodings() {
+        let mut streamed = zip_members(&["a.txt"]);
+        // Move the local name into a padding extra field without moving the data.
+        streamed[26..35].copy_from_slice(&[0, 0, 5, 0, 0xff, 0xff, 1, 0, 0]);
+        check(&[streamed], Some(&["a.txt"]));
+
+        let mut masked = zip_members(&["a.txt"]);
+        masked[7] |= 0x20;
+        masked[30] = b'0';
+        check(&[masked], Some(&["a.txt"]));
+
+        let mut encoded = zip_members(&["é.txt"]);
+        encoded[7] &= !8;
+        encoded[30..32].copy_from_slice(b"ee");
+        check(&[encoded], None);
+
+        // Equivalent legacy CP437 local name against UTF-8 central name passes.
+        let mut cp437_local = zip_members(&["é.txt"]);
+        let start = central(&cp437_local);
+        cp437_local[7] &= !8;
+        cp437_local[26..28].copy_from_slice(&5u16.to_le_bytes());
+        cp437_local[30..35].copy_from_slice(b"\x82.txt");
+        cp437_local.remove(35);
+        let new_start = start - 1;
+        let end = cp437_local.len() - 22;
+        cp437_local[new_start + 42..new_start + 46].copy_from_slice(&0u32.to_le_bytes());
+        cp437_local[end + 16..end + 20].copy_from_slice(&(new_start as u32).to_le_bytes());
+        check(&[cp437_local], Some(&["é.txt"]));
+
+        let mut ascii = zip_members(&["a.txt"]);
+        ascii[7] ^= 8;
+        ascii[30] = b'b';
+        check(&[ascii], None);
+    }
+
+    #[test]
+    fn permits_separator_and_timestamp_differences() {
+        let mut zip = zip_members(&["a/b.txt"]);
+        zip[31] = b'\\';
+        zip[10] ^= 1;
+        check(&[zip], Some(&["a/b.txt"]));
+    }
+
+    fn legacy_zip(raw: &[u8], path: &str, local: bool, central_override: bool) -> Vec<u8> {
+        let mut field = 0x7075u16.to_le_bytes().to_vec();
+        field.extend((5 + path.len() as u16).to_le_bytes());
+        field.push(1);
+        field.extend(crc32fast::hash(raw).to_le_bytes());
+        field.extend(path.as_bytes());
+        let mut zip = zip_members(&[&"a".repeat(raw.len())]);
+        let start = central(&zip);
+        zip[30..30 + raw.len()].copy_from_slice(raw);
+        zip[start + 46..start + 46 + raw.len()].copy_from_slice(raw);
+        if central_override {
+            let at = start + 46 + raw.len();
+            zip[start + 30..start + 32].copy_from_slice(&(field.len() as u16).to_le_bytes());
+            zip.splice(at..at, field.iter().copied());
+        }
+        if local {
+            let at = 30 + raw.len();
+            zip[28..30].copy_from_slice(&(field.len() as u16).to_le_bytes());
+            zip.splice(at..at, field);
+        }
+        let end = zip.len() - 22;
+        let start = central(&zip);
+        zip[end + 12..end + 16].copy_from_slice(&((end - start) as u32).to_le_bytes());
+        zip[end + 16..end + 20].copy_from_slice(&(start as u32).to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn accepts_local_unicode_path_for_cp437() {
+        let zip = legacy_zip(b"caf\x82.txt", "café.txt", true, false);
+        check(&[zip], Some(&["café.txt"]));
+        // Trailing CP437 byte (0x82 overlaps Shift-JIS lead range) must pass
+        // with a one-sided Unicode Path in either header.
+        check(
+            &[legacy_zip(b"caf\x82", "café", true, false)],
+            Some(&["café"]),
+        );
+        check(
+            &[legacy_zip(b"caf\x82", "café", false, true)],
+            Some(&["café"]),
+        );
+    }
+
+    #[test]
+    fn accepts_local_unicode_path_for_shift_jis() {
+        let zip = legacy_zip(b"\x82\xa0.txt", "あ.txt", true, false);
+        check(&[zip], Some(&["あ.txt"]));
+    }
+
+    #[test]
+    fn shift_jis_trail_byte_is_not_a_path_separator() {
+        let zip = legacy_zip(b"\x83\x5c.txt", "ソ.txt", true, false);
+        check(&[zip], Some(&["ソ.txt"]));
+    }
+
+    #[test]
+    fn shift_jis_trail_byte_is_not_a_directory_marker() {
+        let zip = legacy_zip(b"\x83\x5c", "ソ", true, false);
+        check(&[zip], Some(&["ソ"]));
+    }
+
+    #[test]
+    fn rejects_conflicting_local_unicode_path() {
+        let zip = legacy_zip(b"a.txt", "b.txt", true, false);
+        check(&[zip], None);
+    }
+
+    #[test]
+    fn rejects_damaged_legacy_name_with_local_unicode_path() {
+        let mut zip = legacy_zip(b"caf\x82.txt", "café.txt", true, false);
+        let start = central(&zip);
+        zip[start + 46 + 3] ^= 1;
+        check(&[zip], None);
+    }
+
+    #[test]
+    fn rejects_conflicting_unicode_path_with_same_non_ascii_legacy_bytes() {
+        let zip = legacy_zip(b"dir/caf\x82.txt", "other/café.txt", true, false);
+        check(&[zip], None);
+    }
+
+    #[test]
+    fn accepts_local_unicode_path_when_legacy_differs_only_in_separator() {
+        let mut zip = legacy_zip(b"dir/caf\x82.txt", "dir/café.txt", true, false);
+        let start = central(&zip);
+        zip[start + 46 + 3] = b'\\';
+        check(&[zip], Some(&["dir/café.txt"]));
+    }
+
+    #[test]
+    fn rejects_mismatched_central_only_unicode_path() {
+        let mut zip = legacy_zip(b"a.txt", "b.txt", false, true);
+        let start = central(&zip);
+        zip[start + 46] = b'a';
+        check(&[zip], None);
+    }
+
+    #[test]
+    fn checks_unicode_paths_against_shift_jis_names() {
+        let raw = b"\x82\xa0.txt";
+        let path = "あ.txt";
+        check(&[legacy_zip(raw, path, false, true)], Some(&[path]));
+        let zip = legacy_zip(raw, path, true, true);
+        check(std::slice::from_ref(&zip), Some(&[path]));
+        let start = central(&zip);
+        // Per APPNOTE §4.6.9, a central Unicode Path with a stale CRC or invalid
+        // bytes falls back to the raw filename; with matching raw names and a
+        // valid local Unicode Path, it is accepted.
+        let mut stale_crc = zip.clone();
+        stale_crc[start + 52 + 5] ^= 1;
+        check(&[stale_crc], Some(&[path]));
+        // A conflicting raw central filename is still rejected.
+        let mut wrong_raw = zip.clone();
+        wrong_raw[start + 46 + 3] ^= 1;
+        check(&[wrong_raw], None);
+    }
+
+    #[test]
+    fn accepts_split_zip64_end_record_on_penultimate_volume() {
+        let base = zip_members(&["a.txt"]);
+        let cd_start = central(&base);
+        let cd_end = base.len() - 22;
+        let cd_size = (cd_end - cd_start) as u64;
+        let mut v0 = base[..cd_end].to_vec();
+        let zip64_end_offset = v0.len() as u64;
+        v0.extend(b"PK\x06\x06");
+        v0.extend(44u64.to_le_bytes());
+        v0.extend(45u16.to_le_bytes());
+        v0.extend(45u16.to_le_bytes());
+        v0.extend(0u32.to_le_bytes());
+        v0.extend(0u32.to_le_bytes());
+        v0.extend(1u64.to_le_bytes());
+        v0.extend(1u64.to_le_bytes());
+        v0.extend(cd_size.to_le_bytes());
+        v0.extend((cd_start as u64).to_le_bytes());
+        let mut v1 = Vec::new();
+        v1.extend(b"PK\x06\x07");
+        v1.extend(0u32.to_le_bytes()); // ZIP64 EOCD is on volume 0 (penultimate)
+        v1.extend(zip64_end_offset.to_le_bytes());
+        v1.extend(2u32.to_le_bytes()); // 2 disks total
+        v1.extend(b"PK\x05\x06");
+        v1.extend(1u16.to_le_bytes());
+        v1.extend(0u16.to_le_bytes());
+        v1.extend([0xff; 12]);
+        v1.extend(0u16.to_le_bytes());
+        check(&[v0, v1], Some(&["a.txt"]));
+    }
+
+    #[test]
+    fn split_header_does_not_reread_the_previous_volume() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Counted {
+            storage: support::Memory,
+            reads: Cell<usize>,
+        }
+
+        impl RangeStore for Counted {
+            async fn read_range(
+                &self,
+                key: &str,
+                offset: u64,
+                length: usize,
+            ) -> nzb_storage::Result<Vec<u8>> {
+                self.reads.set(self.reads.get() + 1);
+                self.storage.read_range(key, offset, length).await
+            }
+        }
+
+        let store = Counted::default();
+        let cancel = CancellationToken::new();
+        // The second header starts at byte 84 and its body starts at byte 119.
+        let volumes = spanned_stored_zip(&[("a.txt", TEXT), ("b.txt", TEXT)], 100);
+        futures_executor::block_on(run_job(
+            &store.storage,
+            &store.storage,
+            "reads",
+            &cancel,
+            async |job| {
+                let mut staged = Vec::new();
+                for (index, bytes) in volumes.into_iter().enumerate() {
+                    staged.push(
+                        job.stage(&format!("v{index}"), stream::iter([Ok(bytes)]))
+                            .await?,
+                    );
+                }
+                let refs = staged.iter().collect::<Vec<_>>();
+                let outputs = decode_outputs(
+                    &store,
+                    &refs,
+                    "",
+                    |_| None,
+                    &cancel,
+                    None::<&()>,
+                    async |_, _, mut stream| {
+                        while let Some(chunk) = stream.next().await {
+                            chunk?;
+                        }
+                        Ok(store.reads.get())
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(outputs[1] - outputs[0], 1);
+                Ok(())
+            },
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn checks_split_members_after_rebasing() {
+        let mut volumes = spanned_stored_zip(&[("a.txt", TEXT), ("b.txt", TEXT)], 49);
+        check(&volumes, Some(&["a.txt", "b.txt"]));
+        volumes.last_mut().unwrap()[51 + 46] = b'c';
+        check(&volumes, None);
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen_test::wasm_bindgen_test]
 async fn archives_leave_room_for_two_parts_in_javascript() {
