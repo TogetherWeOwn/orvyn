@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::stream;
-use nzb_storage::{RangeStore, StagedScopes, StorageError, MAX_RANGE_BYTES};
+use nzb_core::checksum_lists::ListKind;
+use nzb_storage::{range_limit, RangeStore, StagedScopes, StorageError};
 
-use super::{archive_volume, storage_error, Artifact, Pipeline};
+use super::{archive_volume, checks::Lists, storage_error, Artifact, Pipeline};
 use crate::error;
 
 const TS_PACKET: u64 = 188;
@@ -95,10 +96,10 @@ impl Pipeline {
                         let Some(input) = inputs.get(index) else {
                             return Ok(None);
                         };
-                        let length = (input.bytes() - offset).min(MAX_RANGE_BYTES as u64) as usize;
+                        let length = (input.bytes() - offset).min(range_limit() as u64) as usize;
                         let bytes = context
                             .store
-                            .read_range(input.key(), offset, length)
+                            .read_staged(input.key(), input.etag(), offset, length)
                             .await?;
                         if transport_stream
                             && offset == 0
@@ -121,20 +122,26 @@ impl Pipeline {
                     }
                 });
                 let key = format!("part-group-{}", joined.len());
-                let artifact = stage.stage(&key, data).await.map_err(storage_error)?;
+                let bytes = inputs.iter().map(|input| input.bytes()).sum();
+                let artifact = stage
+                    .stage_sized(&key, bytes, data)
+                    .await
+                    .map_err(storage_error)?;
                 crate::meter::processed(artifact.bytes());
-                joined.push(Artifact {
-                    scope: scope.clone(),
-                    key,
-                    name,
-                    bytes: artifact.bytes(),
-                    complete: true,
-                    verbatim: false,
-                    digest: None,
-                    crcs: None,
-                    landed_ms: None,
-                });
+                joined.push(Artifact::staged(&scope, key, name, &artifact));
             }
+            // A list can name the file that the parts are for.
+            let named: BTreeMap<_, _> = files
+                .iter()
+                .filter(|file| !joined.is_empty() && ListKind::of(&file.name).is_some())
+                .chain(&joined)
+                .map(|file| (file.name.clone(), file.clone()))
+                .collect();
+            Lists::new()
+                .read(context, &named, &[], &[], &BTreeMap::new(), &[])
+                .await?
+                .settle(context, &named, &[], &[])
+                .await?;
             joined.extend(
                 files
                     .into_iter()

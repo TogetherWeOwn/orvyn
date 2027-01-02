@@ -4,6 +4,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
+import { readArticleCount } from "./article-batch-response.mjs";
 import { migrate } from "./migrations.mjs";
 
 const root = new URL("../", import.meta.url);
@@ -78,7 +79,7 @@ export async function assertCorrectedPassword(wrangler) {
       const before = logins;
       const response = await request;
       const reply = Buffer.from(await response.arrayBuffer());
-      const read = () => JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE())).articles.filter(Boolean).length;
+      const read = () => readArticleCount(response, reply);
       const json = response.headers.get("content-type")?.includes("json") && JSON.parse(reply);
       return [response.status, json ? json.error ?? json.status : response.status === 200 && read(), logins - before];
     };

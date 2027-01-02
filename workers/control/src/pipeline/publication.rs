@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use worker::Result;
 
 use super::{
-    checks, manifest_key, saved_names, storage_error, Archive, Artifact, Hold, Phase, Pipeline,
-    MAX_INDEX, MAX_MANIFEST,
+    manifest_key, saved_names, storage_error, Archive, Artifact, Hold, Phase, Pipeline, MAX_INDEX,
+    MAX_MANIFEST,
 };
 use crate::{
     api::{self, Params},
@@ -88,19 +88,33 @@ struct DestinationManifest {
     metadata_bytes: usize,
 }
 
+const FOLDER_TAKEN: &str = "a newer attempt publishes this job";
+
+/// The folder that an older version uses for the same job. It can take over as long as it publishes
+/// every file again.
+fn older_folder(root: &str) -> &str {
+    root.rsplit_once('-').map_or(root, |(folder, _)| folder)
+}
+
 impl Phase<'_> {
     pub(super) async fn record_output(
         &self,
         destination: &config::Destination,
         root: &str,
-    ) -> Result<()> {
+    ) -> Result<String> {
         if root.starts_with(super::FAILED_PREFIX) {
             return Err(error("invalid publication path"));
         }
-        self.claim_output(destination, root, None).await?;
-        Ok(())
+        self.claim_output(destination, root, None)
+            .await?
+            .ok_or_else(|| error(FOLDER_TAKEN))
     }
 
+    /// Saves the folder of this attempt, unless it has one, and returns it. Returns `None` once the
+    /// job has moved on to its next folder, where this attempt must not write.
+    ///
+    /// The files of one job can take several steps to publish, and an older version that takes over
+    /// would put the rest in its own folder. The failed prefix in `output_prefix` makes it fail.
     async fn claim_output(
         &self,
         destination: &config::Destination,
@@ -109,28 +123,30 @@ impl Phase<'_> {
     ) -> Result<Option<String>> {
         use worker::wasm_bindgen::JsValue;
         let sealed = crate::history::seal_destination(self.env, self.id, destination)?;
-        let mut args: Vec<JsValue> = vec![sealed.into(), root.into(), self.id.into()];
+        let mut args: Vec<JsValue> = vec![
+            sealed.into(),
+            root.into(),
+            self.id.into(),
+            self.job.folder_number.into(),
+            super::FAILED_PREFIX.into(),
+        ];
         let mut guard = "";
         if let Some(job) = claimed {
-            guard = " AND category = ?4 AND name = ?5 AND output_prefix IS ?6";
+            guard = " AND category = ?6 AND name = ?7 AND folder IS ?8";
             args.push(job.category.as_str().into());
             args.push(job.name.as_str().into());
-            args.push(
-                job.output_prefix
-                    .as_deref()
-                    .map_or(JsValue::NULL, Into::into),
-            );
+            args.push(job.folder.as_deref().map_or(JsValue::NULL, Into::into));
         }
         self.db
             .sql(
                 &format!(
                     "UPDATE jobs SET publication_destination = coalesce(publication_destination, ?1),
-                         output_prefix = coalesce(output_prefix, ?2)
-                     WHERE id = ?3{guard} RETURNING output_prefix"
+                         folder = coalesce(folder, ?2), output_prefix = ?5 || id
+                     WHERE id = ?3 AND folder_number = ?4{guard} RETURNING folder"
                 ),
                 &args,
             )?
-            .first(Some("output_prefix"))
+            .first(Some("folder"))
             .await
     }
 
@@ -208,45 +224,6 @@ impl Pipeline {
         .await
     }
 
-    pub(super) async fn publish_verified(
-        &self,
-        scope: &str,
-        archive: &Archive,
-        parity: &[Artifact],
-        completed: &[String],
-        job_files: &BTreeSet<String>,
-        indexes: &checks::EarlyIndexes,
-    ) -> Result<Option<Option<String>>> {
-        self.phase("Publishing", async |context| {
-            let settings = context.settings()?;
-            if !checks::volumes_match_parity(
-                self,
-                context,
-                &settings.output,
-                archive,
-                parity,
-                job_files,
-                indexes,
-            )
-            .await?
-                || (settings.output.deobfuscate
-                    && !archive_names_are_static(context, &settings.output, archive).await?)
-                || context.resumable_rar5(archive).await?.is_some()
-            {
-                return Ok(None);
-            }
-            context
-                .journal()
-                .track(&manifest_key(scope), None)
-                .await
-                .map_err(storage_error)?;
-            self.destination_sink(context, &settings, scope, archive, completed)
-                .await
-                .map(Some)
-        })
-        .await
-    }
-
     pub(super) async fn extract_checked_to_destination(
         &self,
         scope: &str,
@@ -267,7 +244,7 @@ impl Pipeline {
                         .db
                         .job(context.id)
                         .await?
-                        .is_some_and(|job| job.output_prefix.is_some());
+                        .is_some_and(|job| job.folder.is_some() || job.output_prefix.is_some());
                     if started {
                         return Err(error("archive paths could not be read"));
                     }
@@ -323,13 +300,13 @@ impl Pipeline {
         {
             let policy = &settings.output;
             let derive = |job: &Job| {
-                job.output_prefix.clone().unwrap_or_else(|| {
+                job.folder.clone().unwrap_or_else(|| {
                     root_path(
                         policy,
                         None,
                         settings.category_directory(&job.category),
                         &job.name,
-                        context.id,
+                        &job.folder_suffix(),
                     )
                 })
             };
@@ -356,7 +333,7 @@ impl Pipeline {
                     let stored = context
                         .claim_output(&settings.destination, &root, None)
                         .await?
-                        .ok_or_else(|| error("missing job"))?;
+                        .ok_or_else(|| error(FOLDER_TAKEN))?;
                     (stored, job.bytes)
                 }
             };
@@ -364,11 +341,11 @@ impl Pipeline {
                 return Err(error("invalid publication path"));
             }
 
-            let mut used = BTreeSet::new();
+            let mut prior = BTreeSet::new();
             let mut metadata_bytes = 0;
             for scope in completed {
                 let manifest: DestinationManifest = context.read_checkpoint(scope).await?;
-                used.extend(manifest.names);
+                prior.extend(manifest.names);
                 metadata_bytes += manifest.metadata_bytes;
             }
             let prior_bytes = metadata_bytes;
@@ -390,10 +367,11 @@ impl Pipeline {
                 };
             let final_journal = FinalJournal {
                 db: context.db,
-                job_id: context.id,
+                job: context.job,
             };
             let volumes = context.open_archive(archive).await?;
             let volumes = volumes.iter().collect::<Vec<_>>();
+            let mut names = BTreeSet::new();
             let mut claim = |path: &str| {
                 let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", path));
                 let (stem, extension) = output::stem_ext(leaf);
@@ -408,16 +386,16 @@ impl Pipeline {
                     ));
                 }
                 let canonical = name.to_lowercase();
-                if !used.insert(canonical.clone()) {
+                if prior.contains(&canonical) || !names.insert(canonical) {
                     return Err(nzb_unpack::Error::Invalid("output filenames collide"));
                 }
                 metadata_bytes += "unpacked/".len() + 2 * path.len();
-                if used.len() > MAX_OUTPUTS || metadata_bytes > MAX_MANIFEST {
+                if prior.len() + names.len() > MAX_OUTPUTS || metadata_bytes > MAX_MANIFEST {
                     return Err(nzb_unpack::Error::Invalid(
                         "output exceeds the publication metadata limit",
                     ));
                 }
-                Ok((format!("{root}/{name}"), canonical))
+                Ok(format!("{root}/{name}"))
             };
             let stored = match (&destination, archive.format.as_str()) {
                 (Destination::R2(_), "zip") => nzb_unpack::stored_zip(
@@ -436,11 +414,8 @@ impl Pipeline {
                 let executor =
                     ServiceExecutor(context.env.service("PAR2")?, crate::meter::service_call);
                 let mut outputs = Vec::with_capacity(layout.members.len());
-                let mut entries = Vec::with_capacity(layout.members.len());
                 let claimed = layout.members.iter().try_for_each(|member| {
-                    let (key, canonical) = claim(&member.path)?;
-                    outputs.push((member, key));
-                    entries.push((member.path.clone(), canonical));
+                    outputs.push((member, claim(&member.path)?));
                     Ok::<_, nzb_unpack::Error>(())
                 });
                 let composer = super::compose::Composer::from_env(context.env);
@@ -481,22 +456,22 @@ impl Pipeline {
                                     super::stored::Reads::Legacy,
                                 )
                                 .await
-                                .map(|()| entries)
                             }
-                            result => result.map(|_| entries),
+                            result => result.map(drop),
                         }
                     }
-                    (Ok(()), None) => super::stored::publish(
-                        bucket,
-                        &executor,
-                        layout,
-                        &outputs,
-                        &context.cancel,
-                        &final_journal,
-                        super::stored::Reads::for_job(job_bytes, context.env, context.id)?,
-                    )
-                    .await
-                    .map(|()| entries),
+                    (Ok(()), None) => {
+                        super::stored::publish(
+                            bucket,
+                            &executor,
+                            layout,
+                            &outputs,
+                            &context.cancel,
+                            &final_journal,
+                            super::stored::Reads::for_job(job_bytes, context.env, context.id)?,
+                        )
+                        .await
+                    }
                     (Err(error), _) => Err(error),
                 }
             } else {
@@ -511,34 +486,35 @@ impl Pipeline {
                     &context.cancel,
                     Some(&*dictionaries),
                     async |path: &str, size, bytes| {
-                        let (key, canonical) = claim(path)?;
+                        let key = claim(path)?;
                         destination
                             .upload(&key, bytes, size, &context.cancel, &final_journal)
                             .await?;
                         crate::meter::output(size);
-                        Ok(canonical)
+                        Ok(())
                     },
                 )
                 .await
+                .map(drop)
             };
             if let Some(pool) = pool {
                 pool.close().await;
             }
-            let entries = result.map_err(|err| {
+            result.map_err(|err| {
                 if err.is_password_error() {
                     error("No supplied archive password worked")
                 } else {
                     error(err.to_string())
                 }
             })?;
-            if entries.is_empty() {
+            if names.is_empty() {
                 return Err(error("empty archive output manifest"));
             }
             context
                 .write_checkpoint(
                     scope,
                     &DestinationManifest {
-                        names: entries.into_iter().map(|(_, name)| name).collect(),
+                        names: names.into_iter().collect(),
                         metadata_bytes: metadata_bytes - prior_bytes,
                     },
                 )
@@ -563,11 +539,17 @@ impl Pipeline {
             let directory = settings.category_directory(&job.category);
             let sort = policy.sort(&job.name, &job.category);
             let inline = inline && matches!(&settings.destination, config::Destination::R2);
-            let root = match job.output_prefix.as_deref().filter(|_| inline) {
+            let root = match job.folder.as_deref().filter(|_| inline) {
                 Some(prefix) => prefix.to_owned(),
-                None => root_path(policy, sort.as_ref(), directory, &job.name, context.id),
+                None => root_path(
+                    policy,
+                    sort.as_ref(),
+                    directory,
+                    &job.name,
+                    &job.folder_suffix(),
+                ),
             };
-            if let Some(prefix) = job.output_prefix.as_deref().filter(|_| inline) {
+            if let Some(prefix) = job.folder.as_deref().filter(|_| inline) {
                 let saved = context
                     .find_checkpoint::<Vec<Artifact>>(&scope(context.id, 0))
                     .await?;
@@ -712,8 +694,14 @@ impl Pipeline {
             context
                 .db
                 .sql(
-                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                    &[root.as_str().into(), context.id.into()],
+                    "UPDATE jobs SET folder = ?1, output_prefix = ?2
+                     WHERE id = ?3 AND folder_number = ?4 AND folder IS NULL",
+                    &[
+                        root.as_str().into(),
+                        older_folder(&root).into(),
+                        context.id.into(),
+                        job.folder_number.into(),
+                    ],
                 )?
                 .run()
                 .await?;
@@ -735,7 +723,7 @@ async fn publish_standalone_r2(
     }
     #[derive(Deserialize)]
     struct Claim {
-        output_prefix: Option<String>,
+        folder: Option<String>,
     }
     let destination =
         crate::history::seal_destination(context.env, context.id, &settings.destination)?;
@@ -743,17 +731,22 @@ async fn publish_standalone_r2(
         &format!("WITH gate(open) AS (
              SELECT (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1
          )
-         UPDATE jobs SET (phase, output_prefix, publication_destination) = (
+         UPDATE jobs SET (phase, folder, output_prefix, publication_destination) = (
              SELECT CASE WHEN open THEN 'Publishing' ELSE phase END,
-                    CASE WHEN open THEN coalesce(output_prefix, ?2) ELSE output_prefix END,
+                    CASE WHEN open THEN coalesce(folder, ?2) ELSE folder END,
+                    CASE WHEN open AND folder IS NULL THEN ?4 ELSE output_prefix END,
                     CASE WHEN open THEN coalesce(publication_destination, ?3) ELSE publication_destination END
              FROM gate
          )
-         WHERE id = ?1 AND running = 1 AND {}
-         RETURNING CASE WHEN (SELECT open FROM gate) THEN output_prefix END AS output_prefix",
-            crate::hold::WANTED
-        ),
-        &[context.id.into(), root.into(), destination.into()],
+         WHERE id = ?1 AND running = 1 AND {} AND folder_number = ?5
+         RETURNING CASE WHEN (SELECT open FROM gate) THEN folder END AS folder", crate::hold::WANTED),
+        &[
+            context.id.into(),
+            root.into(),
+            destination.into(),
+            older_folder(root).into(),
+            context.job.folder_number.into(),
+        ],
     )?;
     let staging_journal = context.journal();
     let staged = StagedScopes::load(
@@ -777,7 +770,7 @@ async fn publish_standalone_r2(
         return Ok(Some(Publication::Cancelled));
     };
     manifest?;
-    let Some(root) = claim.and_then(|row| row.output_prefix) else {
+    let Some(root) = claim.and_then(|row| row.folder) else {
         return Ok(None);
     };
     if root.starts_with(super::FAILED_PREFIX) {
@@ -787,17 +780,11 @@ async fn publish_standalone_r2(
     let destination = R2Store(context.env.bucket("COMPLETED")?);
     let journal = FinalJournal {
         db: context.db,
-        job_id: context.id,
+        job: context.job,
     };
     let results = stream::iter(artifacts)
         .map(|file| async {
             let staged = context.open_from(&staging, file).await?;
-            if let Some(bound) = &file.crcs {
-                let object = context.store.0.head(staged.key()).await?;
-                if !object.is_some_and(|object| object.etag() == bound.etag) {
-                    return Err(error("staged file changed after its download checkpoint"));
-                }
-            }
             let key = format!("{root}/{}", file.name);
             destination
                 .publish_ranges(&context.store, &staged, &key, &context.cancel, &journal)
@@ -820,8 +807,8 @@ async fn publish_standalone_r2(
 }
 
 impl saved_names::Staged for Artifact {
-    fn identity(&self) -> (&str, &str, u64) {
-        (&self.scope, &self.key, self.bytes)
+    fn identity(&self) -> (&str, &str, u64, Option<String>) {
+        (&self.scope, &self.key, self.bytes, self.etag())
     }
 }
 
@@ -870,7 +857,7 @@ async fn resubmit_indexes(
         const { assert!(MAX_INDEX <= nzb_storage::MAX_RANGE_BYTES) };
         let bytes = context
             .store
-            .read_range(staged.key(), 0, file.bytes as usize)
+            .read_staged(staged.key(), staged.etag(), 0, file.bytes as usize)
             .await
             .map_err(storage_error)?;
         let mut digest = Sha256::new();

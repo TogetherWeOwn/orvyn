@@ -99,9 +99,9 @@ export class QueueCoordinator {
       const rows = [];
       keys.forEach((key, i) => rows.push(db.prepare("INSERT INTO staging_uploads VALUES (?, ?, ?)")
         .bind(id, key, i === 0 ? multipart.uploadId : null)));
-      finals.forEach(key => rows.push(db.prepare("INSERT INTO final_objects VALUES (?, ?)").bind(id, key)));
+      finals.forEach(key => rows.push(db.prepare("INSERT INTO final_objects (job_id, object_key) VALUES (?, ?)").bind(id, key)));
       rows.push(db.prepare("INSERT INTO staging_uploads VALUES (?, ?, NULL)").bind(neighbor, stagingNeighbors[0]));
-      rows.push(db.prepare("INSERT INTO final_objects VALUES (?, ?)").bind(neighbor, finalNeighbor));
+      rows.push(db.prepare("INSERT INTO final_objects (job_id, object_key) VALUES (?, ?)").bind(neighbor, finalNeighbor));
       await db.batch(rows);
 
       this.failDelete = failDelete;

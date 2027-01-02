@@ -648,6 +648,44 @@ class TriageTest(unittest.TestCase):
 
 
 class ReceiptTest(unittest.TestCase):
+    def test_preflight_writes_receipt_when_database_lookup_is_forbidden(self):
+        plan = deployment.load("staging")
+        client = cloud.Cloudflare({"email": "operator@example.invalid", "global_key": "test-key",
+                                   "account_id": "test-account"})
+        target = SimpleNamespace(name="staging")
+        url = f"{cloud.API}/accounts/{client.account}/d1/database"
+        forbidden = urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(prodproof, "context", return_value=({}, plan, client, target)),
+              patch.object(cloud._OPENER, "open", side_effect=forbidden) as opened,
+              redirect_stdout(io.StringIO())):
+            out = Path(tmp) / "preflight"
+            args = SimpleNamespace(target="staging", sha="a" * 40, out=str(out))
+            self.assertEqual(prodproof.cmd_preflight(args), 1)
+            receipt = json.loads((out / "receipt.json").read_text())
+
+        opened.assert_called_once()
+        request = opened.call_args.args[0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(urllib.parse.urlsplit(request.full_url).path, urllib.parse.urlsplit(url).path)
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["failure"]["step"], "preflight")
+        self.assertIn("/d1/database: HTTP 403", receipt["failure"]["reason"])
+
+    def test_preflight_keeps_exit_2_on_constructor_value_error(self):
+        plan = deployment.load("staging")
+        client = cloud.Cloudflare({"email": "operator@example.invalid", "global_key": "bad\nkey",
+                                   "account_id": "test-account"})
+        target = SimpleNamespace(name="staging")
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(prodproof, "context", return_value=({}, plan, client, target)),
+              redirect_stdout(io.StringIO()) as output):
+            out = Path(tmp) / "preflight"
+            status = prodproof.main(["preflight", "--target", "staging", "--sha", "a" * 40, "--out", str(out)])
+            self.assertFalse((out / "receipt.json").exists())
+        self.assertEqual(status, 2)
+        self.assertIn("FAIL prodproof preflight config", output.getvalue())
+
     def test_phase_durations(self):
         audit = [{"state": "completed", "phase": "Completed", "at": 130},
                  {"state": "active", "phase": "Downloading", "at": 100},
@@ -746,7 +784,7 @@ class FakeWorld:
         self.s3.objects.pop((bucket, key), None)
 
     def sql(self, database, query, *params):
-        if "SELECT output_prefix" in query:
+        if "AS output_prefix" in query:
             return [{"output_prefix": self.output_prefixes.get(params[0])}]
         if "FROM jobs WHERE id" in query:
             return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
@@ -880,7 +918,7 @@ class FakeWorld:
         self.dispatch()
         job = f"job-{len(self.jobs):022d}"
         case = name.rsplit("-", 1)[1].removesuffix(".nzb")
-        prefix = f"default/{name.removesuffix('.nzb')}-{job}/"
+        prefix = f"default/{name.removesuffix('.nzb')}-{job}-1/"
         stem = hashlib.sha256(f"prodproof v1 {case}".encode()).hexdigest()[:12]
         for path, data in fixtures._members(case, "prodproof v1").items():
             if self.corrupt:
@@ -1250,6 +1288,31 @@ class RecoveryJournalTest(unittest.TestCase):
             status = prodproof.main(["recover", str(crashed.directory.parent)])
         return status, output.getvalue()
 
+    def test_cli_recover_deletes_history_index_when_r2_grant_fails(self):
+        run, world = self.crashed_run()
+        job = run.jobs["zip"]
+        bucket, key = world.plan.completed_bucket, f"_indexes/{job}.nzb"
+        self.assertIn((bucket, key), world.s3.objects)
+        grant = MagicMock()
+        grant.__enter__.side_effect = RuntimeError("HTTP 429")
+        world.r2_grant.return_value = grant
+        lease = Mock(state={}, retire=Mock(return_value=[]))
+
+        with (patch.object(origin, "Lease", return_value=lease),
+              patch.object(world, "delete_object", wraps=world.delete_object) as delete,
+              patch.object(proof.Run, "leftovers", autospec=True) as audit):
+            status, output = self.recover("cli", run, world)
+
+        delete.assert_called_once_with(bucket, key)
+        self.assertNotIn((bucket, key), world.s3.objects)
+        grant.__enter__.assert_called_once()
+        audit.assert_not_called()
+        self.assertEqual(status, 1, output)
+        self.assertIn("cleanup=unverified", output)
+        receipt = json.loads((run.directory / "recovery.json").read_text())
+        self.assertEqual(receipt["failure"]["step"], "restore")
+        self.assertIn("R2 access: RuntimeError: HTTP 429", receipt["proof"]["cleanup_errors"])
+
     def test_large_recovery_audits_every_key_before_expiry(self):
         members = {f"{i}.bin": b"x" for i in range(4000)}
         with patch.object(fixtures, "_members", return_value=members):
@@ -1457,6 +1520,7 @@ class SafetyTest(unittest.TestCase):
         run.state = {"completed_path": "/complete"}
         job = "job-" + "a" * 22
         self.assertEqual(run.output_root(job, f"/complete/default/x-{job}"), f"default/x-{job}/")
+        self.assertEqual(run.output_root(job, f"/complete/default/x-{job}-2"), f"default/x-{job}-2/")
         self.assertIsNone(run.output_root(job, "/complete/default"))
         self.assertIsNone(run.output_root(job, f"/elsewhere/default/x-{job}"))
 
@@ -1625,9 +1689,9 @@ class RoundTwoTest(RunTest):
         world.jobs[job] = {"name": f"{run.tag}-zip.nzb", "state": "deleted", "finished": 1, "running": 0,
                            "cleanup": 0, "hidden": 1, "history_removed": 0, "output": None,
                            "remove_output_after": None, "snapshot_cleared": 1}
-        world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}/x.bin")] = b"x"
+        world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}-2/x.bin")] = b"x"
         found = run.leftovers(world.s3, "zip", job, None)
-        self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}/"])
+        self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}"])
 
 
 class RoundThreeTest(RunTest):

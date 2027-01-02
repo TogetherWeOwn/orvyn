@@ -496,7 +496,7 @@ pub fn fuzz_par2(data: &[u8]) {
             staged_vols.push(art);
         }
         if let Some(first) = staged_vols.first() {
-            let _ = RecoverySet::read_index(&store, first, &cancel).await;
+            let _ = RecoverySet::read(&store, &[first], &cancel).await;
         }
         let refs: Vec<&StagedArtifact> = staged_vols.iter().collect();
         if let Ok(set) = RecoverySet::read(&store, &refs, &cancel).await {
@@ -571,7 +571,7 @@ pub fn fuzz_par2(data: &[u8]) {
                     }
                 }
                 if local.missing_blocks() > 0 && local.missing_blocks() <= set.recovery_slices() {
-                    if let Ok(plan) = local.repair_plan(&store, &cancel).await {
+                    if let Ok(plan) = local.repair_plan() {
                         let req: Vec<(usize, String)> = set
                             .files()
                             .iter()
@@ -745,8 +745,7 @@ fn fuzz_par2_oracle(spec: &[u8]) {
                 }
             } else if missing <= rec_count {
                 let plan = v_local
-                    .repair_plan(&store, &cancel)
-                    .await
+                    .repair_plan()
                     .unwrap_or_else(|e| panic!("sufficient PAR2 repair_plan failed: {e}"));
                 let req: Vec<(usize, String)> = set
                     .files()
@@ -777,7 +776,7 @@ fn fuzz_par2_oracle(spec: &[u8]) {
                 }
             } else {
                 assert!(
-                v_local.repair_plan(&store, &cancel).await.is_err(),
+                v_local.repair_plan().is_err(),
                 "repair_plan succeeded with insufficient recovery blocks ({missing} > {rec_count})"
             );
             }
@@ -994,7 +993,7 @@ fn fuzz_archive_common(
             let summary = DecodedSummary {
                 members: members
                     .iter()
-                    .map(|(path, (size, crc))| (path.clone(), *size, *crc))
+                    .map(|(path, size, crc)| (path.clone(), *size, *crc))
                     .collect(),
             };
             let mut seen = BTreeSet::new();
@@ -1083,7 +1082,7 @@ async fn stream_verify_entry(
     total_emitted: &Cell<u64>,
     max_output_bytes: u64,
     output_exceeded: &Cell<bool>,
-) -> nzb_unpack::Result<(u64, u32)> {
+) -> nzb_unpack::Result<(String, u64, u32)> {
     assert_safe_relative_path(key);
     let mut crc = crc32fast::Hasher::new();
     let mut written = 0u64;
@@ -1101,7 +1100,7 @@ async fn stream_verify_entry(
     if written != declared_size {
         return Err(UnpackError::Invalid("decoded entry size mismatch"));
     }
-    Ok((written, crc.finalize()))
+    Ok((key.to_owned(), written, crc.finalize()))
 }
 
 pub fn fuzz_rar(data: &[u8]) {
