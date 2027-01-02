@@ -2190,12 +2190,12 @@ mod zip_names {
                 |_| None,
                 &cancel,
                 None::<&()>,
-                async |_, _, mut stream| {
+                async |path, _, mut stream| {
                     let mut body = Vec::new();
                     while let Some(chunk) = stream.next().await {
                         body.extend(chunk?);
                     }
-                    Ok(body)
+                    Ok((path.to_owned(), body))
                 },
             )
             .await;
@@ -2504,7 +2504,7 @@ mod zip_names {
                 )
                 .await
                 .unwrap();
-                assert_eq!(outputs[1].1 - outputs[0].1, 1);
+                assert_eq!(outputs[1] - outputs[0], 1);
                 Ok(())
             },
         ))
