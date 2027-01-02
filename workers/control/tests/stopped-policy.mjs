@@ -44,6 +44,17 @@ const cases = [
   { kind: "outage", name: "job unreadable", job: "stopped", policy: usual, failing: "job", status: 500 },
 ].flatMap((one) => [false, true].map((cold) => ({ ...one, cold })));
 
+const faults = [
+  { kind: "auth", drop: "before", seconds: 300, alone: true },
+  { kind: "auth", drop: "always" },
+  { kind: "limit", drop: "before" },
+  { kind: "limit", drop: "after" },
+  { kind: "limit", drop: "after", cold: true },
+  { kind: "limit", drop: "after", legacy: true },
+  { kind: "limit", drop: "always" },
+  { kind: "outage", failing: "job", seconds: 0, warm: true },
+];
+
 /// Checks that a failure which a lane object reports after its job stopped or was replaced holds
 /// the provider back as the live policy says, whether or not the original object still has the
 /// job's settings. `build` is the articles build to test.
@@ -64,10 +75,13 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
     module.contents = contents.replace('"cloudflare:sockets"', '"../tests/article-batches-fixture.mjs"');
     assert.notEqual(module.contents, contents, "the fixture replaces the provider's sockets");
   }
+  let lost = 0;
   let onLogin;
   let onReport;
   const mf = new Miniflare(convertV4MiniflareOptions({
-    handleStructuredLogs() {},
+    handleStructuredLogs({ message }) {
+      if (message.includes("provider_failure_report_lost")) lost += 1;
+    },
     workers: [{
       name: "stopped-policy", compatibilityDate: "2026-04-01", modules,
       bindings: { CONFIG_KEY: configKey.toString("base64"), BYOB_READS: "1" },
@@ -96,7 +110,12 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
       db.prepare("INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes) VALUES (?1, ?1, 'fixture', 0, 3)").bind(id),
       db.prepare("UPDATE jobs SET state = 'active', running = 1, started = 1, cleanup = 0, snapshot = ? WHERE id = ?").bind(sealed, id),
     ]);
-    for (const [index, { kind, name, job, policy, seconds, alone, elsewhere, failing, status, cold }] of cases.entries()) {
+    const checks = cases.concat(faults.map((fault) => ({
+      name: fault.drop ?? "backoff disabled after warmup", job: "running", policy: usual, ...fault,
+    })));
+    for (const [index, test] of checks.entries()) {
+      const { kind, name, job, policy, seconds, alone, elsewhere, failing, status, cold, drop, warm, legacy } = test;
+      const limit = drop && kind === "limit";
       const host = `case-${index}.example.net`;
       const id = `job-${index}`;
       const settings = (username, policy, at = host) => seal({ servers: [{
@@ -109,7 +128,7 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
         return response.status;
       };
       const batch = (job, sealed) => ({ job, server: 0, ids: [`<${job}>`], snapshot: digest(sealed), lanes: 1 });
-      const label = `${name}, job ${job}, ${cold ? "restarted" : "warm"} original object`;
+      const label = `${kind} ${name}, job ${job}, ${cold ? "restarted" : "warm"} original object`;
       const check = (what, actual, expected) => {
         if (actual !== expected) wrong.push(`${label}: ${what} ${actual}, expected ${expected}`);
       };
@@ -117,7 +136,33 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
       const before = settings("first", usual);
       await configure(before);
       await start(id, before);
-      onLogin = async () => {
+      const lane = (pair = false) => send(`${host}#1`, "lane", {
+        ...batch(id, before), ...(pair && { ids: ["<one>", "<two>"] }), shard: 1, shards: 2,
+      });
+      const leaseResponse = async (shard, holding = 0, cap = 4) => {
+        const response = await providers.get(providers.idFromName(host)).fetch("https://provider.internal/lease", {
+          method: "POST",
+          body: JSON.stringify({
+            job: id, server: 0, snapshot: digest(before), shard, shards: 2, holding, cap, limited: 0,
+          }),
+        });
+        const text = await response.text();
+        return { status: response.status, granted: response.status === 200 ? JSON.parse(text) : undefined };
+      };
+      const lease = async (shard, holding = 0, cap = 4) => (await leaseResponse(shard, holding, cap)).status;
+      // Two other connections survive the limit. Applying it twice would leave none.
+      if (limit) {
+        const other = await leaseResponse(2);
+        check("other lease", other.status, 200);
+        check("other granted", other.granted, 2);
+      }
+      if (warm) {
+        // Reuse the lease but ask for two sockets. The new login fails under
+        // the updated policy while the original still remembers the old one.
+        check("warmup", await lane(), 200);
+        await configure(settings("first", { outage_backoff_seconds: 0 }));
+      }
+      onLogin = warm || drop ? () => refusals[kind] : async () => {
         onLogin = undefined;
         const login = job === "replaced" ? "second" : "first";
         if (job !== "running") {
@@ -131,12 +176,43 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
       let reports = 0;
       onReport = () => {
         reports += 1;
-        return { cold, failing };
+        return {
+          cold,
+          failing,
+          legacy,
+          attempt: legacy ? reports - 1 : reports,
+          drop: drop === "always" ? "before" : (legacy ? reports === 2 : reports === 1) && drop,
+        };
       };
-      await send(`${host}#1`, "lane", { ...batch(id, before), shard: 1, shards: 2 });
+      const prior = lost;
+      const answer = await lane(limit || warm);
+      onLogin = undefined;
+      check("reports", reports, drop ? 2 : 1);
+      if (drop) {
+        check("lost reports", lost - prior, drop === "always" || legacy ? 1 : 0);
+        if (limit) {
+          if (legacy) {
+            // A legacy receiver that answers 404 on /lease-report falls back once to /lease and
+            // does not retry a lost reply, so the limit is applied once and allowed stays at 2.
+            check("batch", answer, 200);
+            check("next lease", await lease(1), 421);
+            const next = await leaseResponse(2, 2, 2);
+            check("surviving lease", next.status, 200);
+            check("surviving granted", next.granted, 1);
+          } else {
+            check("batch", answer, drop === "always" ? 200 : 429);
+            check("next lease", await lease(1), drop === "always" ? 200 : 421);
+            if (drop !== "always") {
+              const surviving = await leaseResponse(2, 2, 2);
+              check("surviving lease", surviving.status, 200);
+              check("surviving granted", surviving.granted, 1);
+            }
+          }
+        }
+        if (limit || drop === "always") continue;
+      }
       const report = await pass(0);
-      check("reports", reports, 1);
-      check("answer", report.status, status ?? (job !== "running" ? 409 : seconds ? 503 : 200));
+      check("answer", report.status, warm ? 500 : status ?? (job !== "running" ? 409 : seconds ? 503 : 200));
       if (job !== "running") check("leased connections", report.after, report.before);
       if (status) continue;
 
@@ -167,7 +243,7 @@ export async function assertStoppedPolicy(wrangler, build = fileURLToPath(new UR
     await mf.dispose();
   }
   assert.deepEqual(wrong, [], `stopped jobs' failures\n${wrong.join("\n")}`);
-  process.stdout.write(`Stopped jobs' failures follow the live policy: ${cases.length} reports\n`);
+  process.stdout.write(`Stopped jobs' failures follow the live policy: ${cases.length + faults.length} cases\n`);
 }
 
 if (import.meta.main) await assertStoppedPolicy(...process.argv.slice(2));

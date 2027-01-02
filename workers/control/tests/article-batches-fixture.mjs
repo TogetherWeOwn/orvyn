@@ -155,7 +155,7 @@ export class ProviderConnections extends DurableObject {
     if (pathname === "/original" && (await request.clone().text()).includes("<forwarded")) {
       await tell("forwarded", {});
     }
-    const lease = pathname === "/lease" && await request.clone().json();
+    const lease = (pathname === "/lease" || pathname === "/lease-report") && await request.clone().json();
     const response = await this.provider.fetch(request);
     if (lease) {
       const answer = await response.clone().text();

@@ -58,19 +58,28 @@ export class ProviderConnections extends DurableObject {
   }
 
   async fetch(request) {
-    if (new URL(request.url).pathname !== "/lease") return this.provider.fetch(request);
+    const pathname = new URL(request.url).pathname;
+    if (pathname !== "/lease" && pathname !== "/lease-report") return this.provider.fetch(request);
     const lease = await request.json();
     const reported = Boolean(lease.failure ?? lease.refused);
     const leased = async () => Number(await this.ctx.storage.get("leases") ?? 0);
+    const fault = reported && JSON.parse(await tell("report"));
+    if (reported && fault.legacy && pathname === "/lease-report") {
+      return new Response("Not Found", { status: 404 });
+    }
     if (reported) {
-      const { cold, failing } = JSON.parse(await tell("report"));
-      if (cold) this.provider = new Restarted(this.ctx, this.observed);
+      const { cold, failing, drop } = fault;
+      if (cold && (drop !== "after" || fault.attempt === 2)) {
+        this.provider = new Restarted(this.ctx, this.observed);
+      }
       this.database.failing = failing ?? "";
       report = { at: now, before: await leased() };
+      if (drop === "before") return new Response("unavailable", { status: 503 });
     }
     const response = await this.provider.fetch(new Request(request.url, { method: "POST", body: JSON.stringify(lease) }));
     if (reported) {
       this.database.failing = "";
+      if (fault.drop === "after") return new Response("reply lost", { status: 503 });
       Object.assign(report, { status: response.status, after: await leased() });
     }
     return response;
