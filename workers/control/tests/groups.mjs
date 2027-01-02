@@ -15,6 +15,7 @@ export const groups = [
   "lane-stats",
   "step-stats",
   "lanes",
+  "lane-uploads",
 ];
 
 // A part of a group, to run it alone by hand. The group runs it too.

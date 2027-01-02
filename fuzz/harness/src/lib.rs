@@ -993,7 +993,7 @@ fn fuzz_archive_common(
             let summary = DecodedSummary {
                 members: members
                     .iter()
-                    .map(|(path, (size, crc))| (path.clone(), *size, *crc))
+                    .map(|(path, size, crc)| (path.clone(), *size, *crc))
                     .collect(),
             };
             let mut seen = BTreeSet::new();
@@ -1082,7 +1082,7 @@ async fn stream_verify_entry(
     total_emitted: &Cell<u64>,
     max_output_bytes: u64,
     output_exceeded: &Cell<bool>,
-) -> nzb_unpack::Result<(u64, u32)> {
+) -> nzb_unpack::Result<(String, u64, u32)> {
     assert_safe_relative_path(key);
     let mut crc = crc32fast::Hasher::new();
     let mut written = 0u64;
@@ -1100,7 +1100,7 @@ async fn stream_verify_entry(
     if written != declared_size {
         return Err(UnpackError::Invalid("decoded entry size mismatch"));
     }
-    Ok((written, crc.finalize()))
+    Ok((key.to_owned(), written, crc.finalize()))
 }
 
 pub fn fuzz_rar(data: &[u8]) {
