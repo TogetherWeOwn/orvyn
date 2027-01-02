@@ -398,13 +398,25 @@ fn described_reads_refused_sets_and_rejects_malformed_file_descriptions() {
             let mut desc_b = desc_a.clone();
             desc_b[16] ^= 1;
 
-            let main_body = [4096u64.to_le_bytes().as_slice(), &1u32.to_le_bytes(), &file_id].concat();
+            let main_body = [
+                4096u64.to_le_bytes().as_slice(),
+                &1u32.to_le_bytes(),
+                &file_id,
+            ]
+            .concat();
             let set_id: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&main_body).into();
             let mut conflicting = Vec::new();
-            append_packet(&mut conflicting, &set_id, b"PAR 2.0\0Main\0\0\0\0", &main_body);
+            append_packet(
+                &mut conflicting,
+                &set_id,
+                b"PAR 2.0\0Main\0\0\0\0",
+                &main_body,
+            );
             append_packet(&mut conflicting, &set_id, b"PAR 2.0\0FileDesc", &desc_a);
             append_packet(&mut conflicting, &set_id, b"PAR 2.0\0FileDesc", &desc_b);
-            let conflicting = job.stage("conflicting", stream::iter([Ok(conflicting)])).await?;
+            let conflicting = job
+                .stage("conflicting", stream::iter([Ok(conflicting)]))
+                .await?;
             assert!(matches!(
                 RecoverySet::read_set(&storage, set_id, &[&conflicting], &cancel).await,
                 Err(Error::Invalid("conflicting file descriptions"))
@@ -424,9 +436,16 @@ fn described_reads_refused_sets_and_rejects_malformed_file_descriptions() {
             .concat();
             let huge_id: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&huge_main).into();
             let mut over_limit = Vec::new();
-            append_packet(&mut over_limit, &huge_id, b"PAR 2.0\0Main\0\0\0\0", &huge_main);
+            append_packet(
+                &mut over_limit,
+                &huge_id,
+                b"PAR 2.0\0Main\0\0\0\0",
+                &huge_main,
+            );
             append_packet(&mut over_limit, &huge_id, b"PAR 2.0\0FileDesc", &desc_a);
-            let over_limit = job.stage("over-limit", stream::iter([Ok(over_limit)])).await?;
+            let over_limit = job
+                .stage("over-limit", stream::iter([Ok(over_limit)]))
+                .await?;
             assert!(matches!(
                 RecoverySet::read_set(&storage, huge_id, &[&over_limit], &cancel).await,
                 Err(Error::Limit("block size"))

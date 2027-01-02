@@ -498,9 +498,15 @@ impl Index {
                 }
                 continue;
             };
-            if length < HEADER as u64 || !length.is_multiple_of(4) || length > hash_budget {
+            if length < HEADER as u64 || !length.is_multiple_of(4) {
                 if mode == ReadMode::Described && same_set && packet_type == FILE_DESC {
                     return Err(Error::Invalid("damaged file description"));
+                }
+                continue;
+            }
+            if length > hash_budget {
+                if mode == ReadMode::Described {
+                    return Err(Error::Limit("packet scan"));
                 }
                 continue;
             }
