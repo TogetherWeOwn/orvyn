@@ -7,14 +7,18 @@ use std::{
     time::Duration,
 };
 
+use futures_channel::{mpsc, oneshot};
 use futures_util::{
     future::{join_all, select, Either},
     lock::{Mutex, MutexGuard},
-    StreamExt,
+    SinkExt, StreamExt,
 };
+pub use nzb_core::loss::Loss;
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
 use nzb_core::{
+    article_batch::Batch,
+    article_name::{ArticleName, FileMismatch},
     lane_slots::{Claim, Slots},
     observability, provider_shards as shards,
 };
@@ -48,6 +52,8 @@ const MAX_WAVE: usize = 16;
 const GROUPED_ARTICLE_SLOTS: usize = 12;
 pub(crate) const PROOF_CONNECTIONS: usize = 4;
 pub(crate) const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
+/// The JavaScript buffer of each response being read. Three lanes read nine at once, next to the unpacker.
+const RESPONSE_READ: u32 = 256 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const RAW_ARTICLES: &str = "x-raw-articles";
 /// Set on every answer while a connection limit pauses the provider.
@@ -196,30 +202,6 @@ impl ProviderCommand {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Batch {
-    job: String,
-    server: usize,
-    ids: Vec<String>,
-    #[serde(default)]
-    posted_at: u64,
-    #[serde(default)]
-    stat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    snapshot: Option<String>,
-    #[serde(default)]
-    return_counters: bool,
-    #[serde(default)]
-    lanes: u32,
-    /// The provider object that reads this part of a grouped batch; zero is the provider's
-    /// original object.
-    #[serde(default)]
-    shard: u8,
-    /// Objects that grouped batches are spread over.
-    #[serde(default)]
-    shards: u8,
-}
-
 /// What a lane object asks the provider's original object for: its connections, and
 /// optionally the failure its last batch met, which the original object records.
 #[derive(Serialize, Deserialize)]
@@ -270,18 +252,7 @@ impl From<&NntpError> for FailureKind {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct ArticleMeta {
-    pub name: String,
-    pub offset: u64,
-    pub size: u64,
-    pub bytes: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crc32: Option<u32>,
-    /// The checksum of the whole file, when the poster gave it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    file_crc32: Option<u32>,
-}
+pub use nzb_core::article_name::ArticleMeta;
 
 struct Article {
     meta: ArticleMeta,
@@ -370,7 +341,7 @@ impl RawEnvelope {
         observability::ArticleBatchOutcome {
             missing: (self.counters.articles_missing as usize).min(count),
             provider_errors: self.batch.errors.len().min(count),
-            rejected_yenc: 0,
+            ..observability::ArticleBatchOutcome::default()
         }
     }
 }
@@ -519,13 +490,16 @@ async fn decode_batch(
                 }
                 BodyStream::Chunks(_) => decode(&payload.part(len).await?),
             };
-            if let Some(article) = article {
-                envelope.articles[position] = Some(article.meta);
-                output.push(article.body);
-                counters.articles_ok += 1;
-            } else {
-                counters.errors += 1;
-                outcome.rejected_yenc += 1;
+            match article {
+                Ok(article) => {
+                    envelope.articles[position] = Some(article.meta);
+                    output.push(article.body);
+                    counters.articles_ok += 1;
+                }
+                Err(reason) => {
+                    counters.errors += 1;
+                    outcome.record_rejection(reason);
+                }
             }
         }
     }
@@ -1298,7 +1272,7 @@ impl ProviderConnections {
             combined.batch.unavailable = false;
         }
         let mut outcome = combined.outcome();
-        if batch.stat || !snapshot.download.direct_decode {
+        if batch.send_raw(snapshot.download.direct_decode) {
             let mut response = self.send_batch(&combined, output, reservation)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
             if batch.stat {
@@ -1316,14 +1290,15 @@ impl ProviderConnections {
             .filter_map(|(index, len)| len.map(|_| index));
         let decoded = positions
             .zip(output)
-            .filter_map(|(index, body)| {
-                if let Some(article) = decode(&body) {
+            .filter_map(|(index, body)| match decode(&body) {
+                Ok(article) => {
                     envelope.articles[index] = Some(article.meta);
                     counters.articles_ok += 1;
                     Some(article.body)
-                } else {
+                }
+                Err(reason) => {
                     counters.errors += 1;
-                    outcome.rejected_yenc += 1;
+                    outcome.record_rejection(reason);
                     None
                 }
             })
@@ -2374,7 +2349,7 @@ impl BatchBody {
     fn new(response: &mut Response, byob: bool) -> Result<Self> {
         let reader = match response.body() {
             worker::ResponseBody::Stream(stream) if byob => {
-                nzb_transport::workers::ByobReader::new(stream, ARTICLE_BYTES as u32).ok()
+                nzb_transport::workers::ByobReader::new(stream, RESPONSE_READ).ok()
             }
             _ => None,
         };
@@ -2392,7 +2367,7 @@ impl BatchBody {
     async fn part(&mut self, length: usize) -> Result<Vec<u8>> {
         let stream = match &mut self.stream {
             BodyStream::Byob(reader) => {
-                let mut part = vec![0; length];
+                let mut part = nzb_unpack::passing_buffer(length);
                 read_byob_part(reader, &mut part).await?;
                 return Ok(part);
             }
@@ -2457,27 +2432,25 @@ impl BatchBody {
     }
 }
 
-fn decode(body: &[u8]) -> Option<Article> {
-    let begin = yenc::begin(body)?;
-    let name = String::from_utf8_lossy(begin.filename()?).into_owned();
-    if name.len() > 240
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-        || matches!(name.as_str(), "." | "..")
-    {
-        return None;
-    }
-    let (decoded, info) = begin.decode_owned().ok()?;
+fn decode(body: &[u8]) -> std::result::Result<Article, observability::ArticleRejection> {
+    let begin = yenc::begin(body).ok_or(observability::ArticleRejection::Framing)?;
+    let raw_name = begin.filename();
+    let (decoded, info) = begin.decode_owned().map_err(|err| match err {
+        yenc::Error::Checksum { .. } => observability::ArticleRejection::Checksum,
+        yenc::Error::Size | yenc::Error::Output => observability::ArticleRejection::Size,
+        yenc::Error::Framing(_) => observability::ArticleRejection::Framing,
+    })?;
     if info.file_size > (PART_SIZE as u64) * 10_000 {
-        return None;
+        return Err(observability::ArticleRejection::Size);
     }
-    Some(Article {
+    Ok(Article {
         meta: ArticleMeta {
-            name,
+            name: ArticleName::from_yenc(raw_name),
             offset: info.offset,
             size: info.file_size,
             bytes: info.bytes_written,
             crc32: Some(info.crc32),
+            checked: info.checked,
             file_crc32: info.file_crc32,
         },
         body: decoded,
@@ -2600,7 +2573,7 @@ impl LaneProvider {
             .enumerate()
             .map(|(index, len)| {
                 if len.is_some() {
-                    let article = output.next().and_then(|body| decode(&body));
+                    let article = output.next().and_then(|body| decode(&body).ok());
                     if let Some(article) = article {
                         counters.articles_ok += 1;
                         return Reply::Received(Fetched::Body(article));
@@ -2649,6 +2622,7 @@ async fn fetch_batch(
         stat: source.stat,
         snapshot: source.snapshot.clone(),
         return_counters: !source.stat,
+        opaque_names: true,
         lanes: source.share,
         shard,
         shards,
@@ -2745,7 +2719,7 @@ async fn fetch_batch(
     }
     let mut articles = Vec::new();
     for (position, meta) in envelope.articles.into_iter().enumerate() {
-        let article = if let Some(meta) = meta {
+        let article = if let Some(mut meta) = meta {
             let body = if raw {
                 bodies
                     .next()
@@ -2753,6 +2727,12 @@ async fn fetch_batch(
             } else {
                 payload.article(meta.bytes).await?
             };
+            // Older lanes can omit the article CRC. Cursor::record needs it to recognize
+            // an article checksum repeated in the whole-file field.
+            if meta.file_crc32.is_some() && meta.crc32.is_none() {
+                meta.crc32 = Some(crc32fast::hash(&body));
+                meta.checked |= meta.file_crc32 == meta.crc32;
+            }
             Reply::Received(Fetched::Body(Article { meta, body }))
         } else if batch.stat && envelope.present.contains(&position) {
             Reply::Received(Fetched::Present)
@@ -2920,16 +2900,35 @@ struct ArticleSource<'a> {
     limited: Cell<bool>,
 }
 
-pub async fn paced(env: &Env, db: &Db) -> Result<bool> {
+/// How fast the articles of a download may come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    Free,
+    Limited,
+    /// The download is paused or so slow that R2 may give up an upload between two articles.
+    Slow,
+}
+
+pub async fn pace(env: &Env, db: &Db) -> Result<Pace> {
+    /// Below this limit, an article of the largest size takes more than two seconds.
+    const SLOW: u32 = 1024 * 1024;
     let live = db.live_controls().await?;
     let settings = config::decode_cached(env, "live", live.sealed)?;
     let bandwidth = settings.bandwidth(live.speed_limit, worker::Date::now().as_millis());
-    Ok(bandwidth.paused
-        || bandwidth.bytes_per_second != 0
-        || settings
-            .servers
-            .iter()
-            .any(|server| server.bytes_per_second != 0))
+    let servers = settings
+        .servers
+        .iter()
+        .map(|server| server.bytes_per_second);
+    let slowest = servers
+        .chain([bandwidth.bytes_per_second])
+        .filter(|&limit| limit != 0)
+        .min();
+    Ok(match slowest {
+        _ if bandwidth.paused => Pace::Slow,
+        Some(limit) if limit < SLOW => Pace::Slow,
+        Some(_) => Pace::Limited,
+        None => Pace::Free,
+    })
 }
 
 fn shared_limit(limit: u32, share: u32) -> u32 {
@@ -3393,9 +3392,61 @@ pub struct Cursor {
     pub partial: bool,
     #[serde(default)]
     pub missing_articles: usize,
+    /// The ranges that did not arrive, in order, each as `start end`. Between them are the ranges that
+    /// had no checksum, each as `start?end`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss: Option<String>,
 }
 
+const MAX_LOSS_TEXT: usize = 64 * 1024;
+
 impl Cursor {
+    /// Missing and unchecked ranges, plus whole-file claims even when every article was checked.
+    pub fn loss(&self) -> Option<String> {
+        if self.loss.is_none() && self.meta.as_ref()?.file_crc32.is_none() {
+            return None;
+        }
+        let mut text = self.loss.clone().unwrap_or_default() + "=";
+        let checksums = self
+            .meta
+            .iter()
+            .flat_map(|meta| [meta.file_crc32, meta.crc32]);
+        for crc32 in checksums.flatten() {
+            text.push_str(&format!(" {crc32}"));
+        }
+        Some(text)
+    }
+
+    /// Notes a range that arrived without a checksum. Many posters give none, so neighbours are joined.
+    fn doubt(&mut self, start: u64, end: u64) {
+        let loss = self.loss.get_or_insert_default();
+        let joined = loss.strip_suffix(&format!("?{start} ")).map(str::len);
+        match joined {
+            Some(length) => loss.truncate(length),
+            None if loss.len() < MAX_LOSS_TEXT => loss.push_str(&start.to_string()),
+            None => return,
+        }
+        loss.push_str(&format!("?{end} "));
+    }
+
+    /// Keeps the checksum of the whole file that this article gives. Any article can have it, and
+    /// articles can be lost before or after it.
+    fn record(&mut self, article: &ArticleMeta) {
+        // Some posters repeat the checksum of the article here.
+        let Some(crc32) = article
+            .file_crc32
+            .filter(|_| article.file_crc32 != article.crc32)
+        else {
+            return;
+        };
+        if let Some(meta) = &mut self.meta {
+            if *meta.file_crc32.get_or_insert(crc32) != crc32 {
+                // The meta of a file has no checksum of an article, so the field has room for this.
+                meta.crc32 = Some(crc32);
+            }
+        }
+    }
+
     pub fn at_end(&self, file: &nzb_index::NzbFile) -> bool {
         self.segment == file.segments().len()
             && self.consumed == 0
@@ -3403,6 +3454,107 @@ impl Cursor {
                 .meta
                 .as_ref()
                 .is_none_or(|meta| self.offset == meta.size)
+    }
+}
+
+const UPLOAD_STOPPED: &str = "the upload of a file part stopped";
+
+/// Whether a part failed only because its upload did. The upload has the cause.
+pub fn upload_stopped(err: &worker::Error) -> bool {
+    err.to_string().ends_with(UPLOAD_STOPPED)
+}
+
+/// Takes the bytes of a part while its articles arrive and passes them to an [ArrivingPart].
+pub struct PartFeed {
+    /// Takes the size of the whole file, and the upload begins.
+    begin: Option<oneshot::Sender<u64>>,
+    chunks: Option<mpsc::Sender<Vec<u8>>>,
+    len: usize,
+    collect: bool,
+    whole_only: bool,
+    thrown_away: Rc<Cell<bool>>,
+}
+
+/// The other end of a [PartFeed], for the upload.
+pub struct ArrivingPart {
+    pub size: oneshot::Receiver<u64>,
+    pub chunks: nzb_storage::PartChunks,
+    pub thrown_away: Rc<Cell<bool>>,
+}
+
+impl PartFeed {
+    /// The upload begins with the first bytes, or once the part is whole when it has to `collect` it. With `whole_only`,
+    /// a file that turns out to be damaged is thrown away.
+    pub fn new(collect: bool, whole_only: bool) -> (Self, ArrivingPart) {
+        /// The next articles are read while these wait for the upload.
+        const WAITING_ARTICLES: usize = 3;
+        let (begin, size) = oneshot::channel();
+        let (sender, chunks) = mpsc::channel(if collect { PART_SIZE } else { WAITING_ARTICLES });
+        let feed = Self {
+            begin: Some(begin),
+            chunks: Some(sender),
+            len: 0,
+            collect,
+            whole_only,
+            thrown_away: Rc::default(),
+        };
+        let arriving = ArrivingPart {
+            size,
+            chunks,
+            thrown_away: feed.thrown_away.clone(),
+        };
+        (feed, arriving)
+    }
+
+    /// Takes `range` of an article, or all of it without a copy.
+    async fn article(
+        &mut self,
+        body: &mut Vec<u8>,
+        range: std::ops::Range<usize>,
+        cursor: &Cursor,
+    ) -> nzb_storage::Result<()> {
+        let bytes = if range == (0..body.len()) {
+            std::mem::take(body)
+        } else {
+            body[range].to_vec()
+        };
+        self.send(bytes, cursor).await
+    }
+
+    async fn zeros(&mut self, count: usize, cursor: &Cursor) -> nzb_storage::Result<()> {
+        let end = self.len + count;
+        while self.len < end {
+            let bytes = vec![0; (end - self.len).min(ARTICLE_BYTES)];
+            self.send(bytes, cursor).await?;
+        }
+        Ok(())
+    }
+
+    async fn send(&mut self, bytes: Vec<u8>, cursor: &Cursor) -> nzb_storage::Result<()> {
+        self.len += bytes.len();
+        if self.whole_only && cursor.partial {
+            self.thrown_away.set(true);
+            self.chunks = None;
+        }
+        if !self.collect {
+            self.begin(cursor);
+        }
+        let Some(chunks) = &mut self.chunks else {
+            return Ok(());
+        };
+        chunks
+            .send(bytes)
+            .await
+            .map_err(|_| download_error(UPLOAD_STOPPED))
+    }
+
+    fn begin(&mut self, cursor: &Cursor) {
+        if self.len == 0 || self.chunks.is_none() {
+            return;
+        }
+        if let (Some(begin), Some(meta)) = (self.begin.take(), &cursor.meta) {
+            let _ = begin.send(meta.size);
+        }
     }
 }
 
@@ -3423,18 +3575,20 @@ pub struct FileStream<'a> {
 }
 
 impl FileStream<'_> {
+    /// Reads the next part into `feed`. Returns whether the file ends with it.
     pub async fn part(
         &mut self,
         more_parts: usize,
         tracked: bool,
-    ) -> Result<(Vec<u8>, bool, PartCrc)> {
+        mut feed: PartFeed,
+    ) -> Result<(bool, PartCrc)> {
         self.fetched = 0;
-        let mut body = Vec::with_capacity(PART_SIZE);
         let mut crc = PartCrc::new(tracked && !self.cursor.partial);
-        let appended = self.append(&mut body, &mut crc, more_parts).await;
+        let appended = self.append(&mut feed, &mut crc, more_parts).await;
         self.source.counters.flush_due(self.source.db).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
-        Ok((body, done, crc))
+        feed.begin(&self.cursor);
+        Ok((done, crc))
     }
 
     pub fn checkpoint(&self) -> (Cursor, Option<DigestCheckpoint>) {
@@ -3483,6 +3637,8 @@ impl FileStream<'_> {
                 offset: cursor.offset,
                 bytes: body.len(),
                 crc32: None,
+                // The cursor already has what is known of this article.
+                checked: true,
                 ..meta.clone()
             },
             body,
@@ -3493,20 +3649,20 @@ impl FileStream<'_> {
 
     async fn append(
         &mut self,
-        body: &mut Vec<u8>,
+        feed: &mut PartFeed,
         crc: &mut PartCrc,
         more_parts: usize,
     ) -> nzb_storage::Result<bool> {
         let segments = self.file.segments();
-        while body.len() < PART_SIZE {
+        while feed.len < PART_SIZE {
             if self.source.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            let remaining = PART_SIZE - body.len();
+            let remaining = PART_SIZE - feed.len;
             if self.buffered.is_empty() {
                 if self.cursor.segment == segments.len() {
                     if let Some(meta) = &self.cursor.meta {
-                        self.fill_gap(meta.size, remaining, body, crc);
+                        self.fill_gap(meta.size, remaining, feed, crc).await?;
                     }
                     break;
                 }
@@ -3535,7 +3691,7 @@ impl FileStream<'_> {
                     .await?;
             }
 
-            let Some(article) = self.buffered.front().and_then(Option::as_ref) else {
+            let Some(article) = self.buffered.front_mut().and_then(Option::as_mut) else {
                 self.cursor.partial = true;
                 crc.skip();
                 self.cursor.missing_articles += 1;
@@ -3543,12 +3699,17 @@ impl FileStream<'_> {
                 continue;
             };
             let meta = &article.meta;
-            if let Some(first) = &self.cursor.meta {
-                if first.name != meta.name || first.size != meta.size {
-                    return Err(download_error(
-                        "yEnc filename or size changed within a file",
-                    ));
+            if let Some(first) = &mut self.cursor.meta {
+                match first.same_file(meta) {
+                    Ok(()) => {}
+                    Err(FileMismatch::Filename) => {
+                        return Err(download_error(crate::failure::YENC_FILENAME_MISMATCH));
+                    }
+                    Err(FileMismatch::Size) => {
+                        return Err(download_error(crate::failure::YENC_SIZE_MISMATCH));
+                    }
                 }
+                first.checked &= meta.checked;
             } else {
                 if meta.size > self.max_size {
                     return Err(download_error(
@@ -3560,33 +3721,41 @@ impl FileStream<'_> {
                     file_crc32: None,
                     ..meta.clone()
                 });
-                if self.output.quick_verify_ignored(&meta.name)
-                    || crate::pipeline::parity_name(&meta.name).is_some()
-                {
+                if meta.filename().is_some_and(|name| {
+                    self.output.quick_verify_ignored(name)
+                        || crate::pipeline::parity_name(name).is_some()
+                }) {
                     self.hash = None;
                 }
             }
+            self.cursor.record(meta);
             let accounted = meta.offset + self.cursor.consumed as u64;
             if accounted < self.cursor.offset || self.cursor.consumed > article.body.len() {
                 return Err(download_error("overlapping or out-of-order yEnc segments"));
             }
             if accounted > self.cursor.offset {
-                self.fill_gap(accounted, remaining, body, crc);
+                self.fill_gap(accounted, remaining, feed, crc).await?;
                 continue;
             }
             let start = self.cursor.consumed;
-            let end = (start + remaining).min(article.body.len());
+            if start == 0 && !meta.checked {
+                let from = self.cursor.offset;
+                self.cursor.doubt(from, from + article.body.len() as u64);
+            }
+            let len = article.body.len();
+            let end = (start + remaining).min(len);
             let decoded = &article.body[start..end];
             if let Some(hash) = self.hash.as_mut().filter(|_| !self.cursor.partial) {
                 hash.append(self.cursor.offset, decoded);
             }
             crc.article(&article.body, meta.crc32, start..end);
-            body.extend_from_slice(decoded);
+            feed.article(&mut article.body, start..end, &self.cursor)
+                .await?;
             let added = (end - start) as u64;
             self.cursor.offset += added;
             self.cursor.received += added;
             self.cursor.consumed = end;
-            if end == article.body.len() {
+            if end == len {
                 self.advance();
             }
         }
@@ -3602,14 +3771,25 @@ impl FileStream<'_> {
         self.cursor.consumed = 0;
     }
 
-    fn fill_gap(&mut self, end: u64, remaining: usize, body: &mut Vec<u8>, crc: &mut PartCrc) {
+    async fn fill_gap(
+        &mut self,
+        end: u64,
+        remaining: usize,
+        feed: &mut PartFeed,
+        crc: &mut PartCrc,
+    ) -> nzb_storage::Result<()> {
         let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
-        self.cursor.partial |= count != 0;
+        let start = self.cursor.offset;
         self.cursor.offset += count;
         if count != 0 {
+            self.cursor.partial = true;
+            let loss = self.cursor.loss.get_or_insert_default();
+            if loss.len() < MAX_LOSS_TEXT {
+                loss.push_str(&format!("{start} {} ", start + count));
+            }
             crc.skip();
         }
-        body.resize(body.len() + count as usize, 0);
+        feed.zeros(count as usize, &self.cursor).await
     }
 }
 
@@ -3742,30 +3922,6 @@ pub async fn probe_file(
         meta: article.meta,
         parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
     })
-}
-
-/// The checksum of the whole file, which some posters write on its last article.
-pub async fn file_crc32(
-    env: &Env,
-    context: &crate::pipeline::Phase<'_>,
-    file: &nzb_index::NzbFile,
-    settings: &config::Settings,
-    size: u64,
-) -> Result<Option<u32>> {
-    let Some(last) = file.segments().last() else {
-        return Ok(None);
-    };
-    let article = ArticleSource::new(env, context, settings, file.date, false)?
-        .fetch_bodies(std::slice::from_ref(last), 0)
-        .await
-        .map_err(|err| error(err.to_string()))?
-        .pop_front()
-        .flatten();
-    Ok(article
-        .filter(|Article { meta, body }| {
-            meta.size == size && meta.offset + body.len() as u64 == size
-        })
-        .and_then(|article| article.meta.file_crc32))
 }
 
 pub async fn missing_articles(

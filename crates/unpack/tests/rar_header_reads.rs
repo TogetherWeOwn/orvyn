@@ -111,7 +111,6 @@ fn decode(
                 },
             )
             .await
-            .map(|outputs| outputs.into_iter().map(|(_, entry)| entry).collect())
             .map_err(|error| error.to_string());
             let reads = store.reads.into_inner();
             let before = began.into_inner().unwrap_or(reads.len());

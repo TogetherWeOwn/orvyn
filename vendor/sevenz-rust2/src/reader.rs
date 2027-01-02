@@ -18,7 +18,7 @@ use crate::{
     archive::*,
     bitset::BitSet,
     block::*,
-    decoder::{add_decoder, add_decoder_paged},
+    decoder::{add_decoder, add_decoder_paged, decoder_memory_kb},
     error::Error,
 };
 
@@ -35,6 +35,9 @@ const END_HEADER_SEARCH_LIMIT: u64 = 512;
 /// The decoder nests one reader for each coder of a block. 7-Zip accepts at most 64 coders in a
 /// block.
 const MAX_BLOCK_CODERS: usize = 64;
+/// The most pack streams, blocks, sub-streams or files an archive may list. A list takes up to 200 times
+/// the header bytes that declare it.
+const MAX_LISTED: usize = 16 * 1024;
 
 /// The bind pair lookups of a block scan all of its streams. 7-Zip accepts at most 64 input
 /// streams in a block.
@@ -471,8 +474,9 @@ impl Archive {
 
     /// Reads archive metadata with a memory limit in KiB.
     ///
-    /// The limit applies separately to header buffers and decoder
-    /// dictionaries/models. It is not a bound on total process memory.
+    /// The limit applies separately to header buffers and to all decoder
+    /// dictionaries/models of the header together. It is not a bound on total
+    /// process memory.
     pub fn read_with_memory_limit<R: Read + Seek>(
         reader: &mut R,
         password: &Password,
@@ -770,6 +774,7 @@ impl Archive {
         let pack_size = archive.pack_sizes[first_pack_stream_index];
         let input_reader = BoundedReader::new(reader, pack_size);
         let mut decoder: Box<dyn Read> = Box::new(input_reader);
+        let mut memory_left_kb = memory_limit_kb;
         let mut decoder = if coder_len > 0 {
             for (index, coder) in block.ordered_coder_iter() {
                 if coder.num_in_streams != 1 || coder.num_out_streams != 1 {
@@ -782,9 +787,10 @@ impl Archive {
                     block.get_unpack_size_at_index(index),
                     coder,
                     password,
-                    memory_limit_kb,
+                    memory_left_kb,
                     thread_count,
                 )?;
+                memory_left_kb = memory_left_kb.saturating_sub(decoder_memory_kb(coder)?);
                 decoder = Box::new(next);
             }
             decoder
@@ -833,7 +839,7 @@ impl Archive {
     ) -> Result<(), Error> {
         let num_files = bounded_count(
             read_variable_u64(header)?,
-            limit,
+            limit.min(MAX_LISTED),
             "num files exceeds the available input",
         )?;
         let mut files: Vec<ArchiveEntry> = try_vec(num_files, Default::default())?;
@@ -1168,7 +1174,7 @@ impl Archive {
         archive.pack_pos = read_variable_u64(header)?;
         let num_pack_streams = bounded_count(
             read_variable_u64(header)?,
-            limit,
+            limit.min(MAX_LISTED),
             "num pack streams exceeds the available input",
         )?;
         let mut nid = header.read_u8()?;
@@ -1208,7 +1214,7 @@ impl Archive {
         }
         let num_blocks = bounded_count(
             read_variable_u64(header)?,
-            limit,
+            limit.min(MAX_LISTED),
             "num blocks exceeds the available input",
         )?;
 
@@ -1283,7 +1289,7 @@ impl Archive {
                 // Each sub-stream still consumes header bytes downstream, so the running
                 // total stays bounded by `limit`; reject anything larger up front.
                 total_unpack_streams += num_streams;
-                if total_unpack_streams > limit {
+                if total_unpack_streams > limit.min(MAX_LISTED) {
                     return Err(Error::other("total unpack streams exceeds available input"));
                 }
             }

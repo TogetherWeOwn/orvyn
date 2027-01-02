@@ -33,11 +33,13 @@ const watchedDatabase = (env) => {
   return Object.assign(Object.create(env), { DB });
 };
 
-/** Reports when a step begins and when it has done its work but the engine does not know yet. */
+/** Reports when a step begins and when it has done its work but the engine does not know yet. An earlier version does not
+ *  save which version ran a step. */
 const watchedStep = (step, env) => ({
   waitForEvent: (...args) => step.waitForEvent(...args),
   do: async (name, options, callback) => {
-    await report(env, { when: "step", name });
+    const { earlier } = await report(env, { when: "step", name });
+    if (earlier && name.includes("(saved by version ")) return callback();
     return step.do(name, { ...options, retries: { ...options.retries, delay: 1_000 } }, async (...args) => {
       const value = await callback(...args);
       await report(env, { when: "done", name });

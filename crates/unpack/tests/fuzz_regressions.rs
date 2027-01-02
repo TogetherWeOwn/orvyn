@@ -315,7 +315,12 @@ impl MultipartStore for CountingStore {
         self.inner.upload_part(key, upload, number, bytes).await
     }
 
-    async fn complete(&self, key: &str, upload: &str, parts: &[Part]) -> nzb_storage::Result<()> {
+    async fn complete(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[Part],
+    ) -> nzb_storage::Result<String> {
         self.inner.complete(key, upload, parts).await
     }
 
@@ -330,7 +335,7 @@ impl MultipartStore for CountingStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl StagingStore for CountingStore {
-    async fn read(&self, key: &str) -> nzb_storage::Result<ByteStream<'_>> {
+    async fn read(&self, key: &str) -> nzb_storage::Result<(String, ByteStream<'_>)> {
         self.inner.read(key).await
     }
 

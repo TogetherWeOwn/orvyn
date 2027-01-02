@@ -16,9 +16,9 @@ use unrar_rs::{
 
 use crate::{
     bridge::{self, Bridge, Event},
-    codecs,
+    codecs, heap,
     input::{Reader, CATALOG_RANGE_BYTES},
-    validate_path, window, Error, Events, Result, StreamingVolumes, VolumeSource, Volumes,
+    validate_path, window, Error, Events, Located, Result, StreamingVolumes, VolumeSource, Volumes,
     WindowPool, MAX_VOLUMES,
 };
 use futures_util::{
@@ -84,15 +84,17 @@ impl Rar5Member {
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Volume {
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     bytes: u64,
 }
 
 impl Volumes for &[Volume] {
-    async fn locate(&mut self, index: usize) -> Result<(&str, u64)> {
+    async fn locate(&mut self, index: usize) -> Result<Located<'_>> {
         let volume = self
             .get(index)
             .ok_or(Error::Invalid("missing packed volume"))?;
-        Ok((&volume.key, volume.bytes))
+        Ok((&volume.key, volume.bytes, volume.etag.as_deref()))
     }
 }
 
@@ -165,6 +167,7 @@ pub(crate) struct CatalogInput<'a, B> {
 }
 
 struct CatalogVolume {
+    etag: Option<String>,
     header: CatalogRange,
     tail: Option<CatalogRange>,
 }
@@ -184,8 +187,8 @@ impl CatalogRange {
         }
     }
 
-    async fn prefetch(&self, store: &impl RangeStore, key: &str) {
-        if let Ok(bytes) = store.read_range(key, self.offset, self.length).await {
+    async fn prefetch(&self, store: &impl RangeStore, key: &str, etag: Option<&str>) {
+        if let Ok(bytes) = store.read_staged(key, etag, self.offset, self.length).await {
             if bytes.len() == self.length {
                 let _ = self.bytes.set(bytes);
             }
@@ -234,21 +237,32 @@ impl<B: RangeStore> RangeStore for CatalogInput<'_, B> {
         offset: u64,
         length: usize,
     ) -> nzb_storage::Result<Vec<u8>> {
+        self.read_staged(key, None, offset, length).await
+    }
+
+    async fn read_staged(
+        &self,
+        key: &str,
+        etag: Option<&str>,
+        offset: u64,
+        length: usize,
+    ) -> nzb_storage::Result<Vec<u8>> {
         let Some(range) = self
             .volumes
             .get(key)
+            .filter(|volume| volume.etag.as_deref() == etag)
             .and_then(|volume| match offset {
                 0 => Some(&volume.header),
                 _ => volume.tail.as_ref().filter(|tail| tail.offset == offset),
             })
             .filter(|range| range.length == length)
         else {
-            return self.store.read_range(key, offset, length).await;
+            return self.store.read_staged(key, etag, offset, length).await;
         };
         if let Some(bytes) = range.bytes.get() {
             return Ok(bytes.clone());
         }
-        let bytes = self.store.read_range(key, offset, length).await?;
+        let bytes = self.store.read_staged(key, etag, offset, length).await?;
         if bytes.len() == length {
             let _ = range.bytes.set(bytes.clone());
         }
@@ -280,6 +294,7 @@ pub(crate) async fn prefetch_catalog<'a, B: RangeStore>(
             (
                 volume.key(),
                 CatalogVolume {
+                    etag: volume.etag().map(str::to_owned),
                     header: CatalogRange::new(0, size),
                     tail: (tail != 0).then(|| CatalogRange::new(tail, size)),
                 },
@@ -291,7 +306,10 @@ pub(crate) async fn prefetch_catalog<'a, B: RangeStore>(
         .map(|(&key, volume)| {
             let cache = &cache;
             async move {
-                volume.header.prefetch(store, key).await;
+                volume
+                    .header
+                    .prefetch(store, key, volume.etag.as_deref())
+                    .await;
                 if let (Some(bytes), Some(tail)) = (volume.header.bytes.get(), &volume.tail) {
                     let mut probe = CatalogHeader {
                         prefix: io::Cursor::new(bytes.as_slice()),
@@ -301,7 +319,7 @@ pub(crate) async fn prefetch_catalog<'a, B: RangeStore>(
                     if matches!(read_signature(&mut probe), Ok(ArchiveFormat::Rar5)) {
                         let _ = parse_all_headers_with_kdf_cache(&mut probe, None, cache);
                         if probe.missing_at.is_some_and(|offset| offset >= tail.offset) {
-                            tail.prefetch(store, key).await;
+                            tail.prefetch(store, key, volume.etag.as_deref()).await;
                         }
                     }
                 }
@@ -331,6 +349,7 @@ pub(crate) async fn catalog_member<B: RangeStore>(
         .map(|volume| Volume {
             key: volume.key().into(),
             bytes: volume.bytes(),
+            etag: volume.etag().map(str::to_owned),
         })
         .collect::<Vec<_>>();
     let receiver = bridge::start(move |bridge| {
@@ -484,10 +503,11 @@ pub async fn stream_rar5_catalog<B: RangeStore>(
         match events.next().await? {
             Event::Rar5Prefix(mut member, received, ack) => {
                 for entry in &events.volumes.ready[..received] {
-                    let (key, bytes) = entry.as_ref().ok_or(Error::Runtime)?;
+                    let volume = entry.as_ref().ok_or(Error::Runtime)?;
                     member.volumes.push(Volume {
-                        key: key.clone(),
-                        bytes: *bytes,
+                        key: volume.key().to_owned(),
+                        bytes: volume.bytes(),
+                        etag: volume.etag().map(str::to_owned),
                     });
                 }
                 if !update(member).await? {
@@ -619,7 +639,9 @@ fn decode(
         decoder: None,
     });
     let reader = Reader::new(bridge.clone(), sizes)?;
-    reader.set_packed_reads()?;
+    reader.set_packed_reads(nzb_window::PAGE_BYTES as u64)?;
+    // The caller collects the output chunks into parts of up to 32 MiB.
+    heap::gather_behind_pages(OUTPUT_CHUNK);
     let mut input = Packed {
         volumes: reader.volumes().collect(),
         segments: member.packed,
@@ -823,6 +845,7 @@ mod tests {
             }],
             volumes: vec![Volume {
                 key: "first".into(),
+                etag: Some("first-version".into()),
                 bytes: bytes + 64,
             }],
             incomplete: true,
@@ -845,6 +868,7 @@ mod tests {
         let mut complete = first.clone();
         complete.volumes.push(Volume {
             key: "second".into(),
+            etag: None,
             bytes: 256,
         });
         complete.packed.push(Segment {
@@ -865,6 +889,9 @@ mod tests {
         let mut modified = complete.clone();
         modified.packed[0].crc32 = Some(3);
         assert!(!modified.extends(&first));
+        let mut replaced = complete.clone();
+        replaced.volumes[0].etag = Some("replacement".into());
+        assert!(!replaced.extends(&first));
         complete.volumes[0].key = "repaired-first".into();
         assert!(!complete.extends(&first));
     }
