@@ -2246,7 +2246,7 @@ async function assertRawDecode(bucket, settings) {
       0, { pp });
       const result = await finished(id);
       assert.equal(result.status, "Completed", result.fail_message);
-      const object = await bucket.get(`tv/${title}-${id}/${latin.toString()}`);
+      const object = await bucket.get(`tv/${title}-${id}-1/${latin.toString()}`);
       assert.equal(await object.text(), "ABC");
     }
   }
@@ -2334,7 +2334,7 @@ async function assertYencNames(bucket) {
     const id = await addIndex(title, nzb, 0, { pp });
     const done = await finished(id);
     assert.equal(done.status, "Completed", `${title}: ${done.fail_message}`);
-    const prefix = `tv/${title}-${id}/`;
+    const prefix = `tv/${title}-${id}-1/`;
     const { objects } = await bucket.list({ prefix });
     const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
       key.slice(prefix.length).replace(id, "job"),
@@ -2350,7 +2350,7 @@ async function assertYencNames(bucket) {
     const id = await add("Raw body invalid-name", ["download-raw-invalid-name"], 0, "", { pp: "0" });
     const done = await finished(id);
     assert.equal(done.status, "Completed", done.fail_message);
-    const prefix = `tv/Raw body invalid-name-${id}/`;
+    const prefix = `tv/Raw body invalid-name-${id}-1/`;
     const { objects } = await bucket.list({ prefix });
     assert.deepEqual(objects.map(({ key }) => key.slice(prefix.length)), ["raw.txt"]);
     assert.equal(Buffer.from(await (await bucket.get(`${prefix}raw.txt`)).arrayBuffer()).toString(), "abc");
@@ -2428,7 +2428,7 @@ async function assertYencNames(bucket) {
       const failed = await finished(id);
       assert.equal(failed.status, "Failed", `${label}: expected failure`);
       assert.equal(failed.fail_message, expectedMessage, `${label}: got ${failed.fail_message}`);
-      assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}/` })).objects, []);
+      assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}-` })).objects, []);
     });
   }
 
@@ -2443,7 +2443,7 @@ async function assertYencNames(bucket) {
       const failed = await finished(id);
       assert.equal(failed.status, "Failed");
       assert.match(failed.fail_message, /missing or damaged files and no PAR2 recovery data/);
-      assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}/` })).objects, []);
+      assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}-` })).objects, []);
       const refs = rawYencRejectionReferences.get(`<${ids[0]}>`) ?? [];
       assert.ok(refs.length > 0, `${slug}: no raw batch ref recorded`);
       const outcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
