@@ -141,9 +141,7 @@ async fn meanwhile<M: Future, T, E>(
 ) -> Option<M::Output> {
     let mut main = pin!(main);
     poll_fn(|cx| {
-        if side.as_mut().poll(cx).is_ready()
-            && matches!(side.as_mut().output_mut(), Some(Err(_)))
-        {
+        if side.as_mut().poll(cx).is_ready() && matches!(side.as_mut().output_mut(), Some(Err(_))) {
             return std::task::Poll::Ready(None);
         }
         main.as_mut().poll(cx).map(Some)
