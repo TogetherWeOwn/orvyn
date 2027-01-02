@@ -16,6 +16,8 @@ pub use nzb_core::loss::Loss;
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
 use nzb_core::{
+    article_batch::Batch,
+    article_name::{ArticleName, FileMismatch},
     lane_slots::{Claim, Slots},
     observability, provider_shards as shards,
 };
@@ -197,30 +199,6 @@ impl ProviderCommand {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Batch {
-    job: String,
-    server: usize,
-    ids: Vec<String>,
-    #[serde(default)]
-    posted_at: u64,
-    #[serde(default)]
-    stat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    snapshot: Option<String>,
-    #[serde(default)]
-    return_counters: bool,
-    #[serde(default)]
-    lanes: u32,
-    /// The provider object that reads this part of a grouped batch; zero is the provider's
-    /// original object.
-    #[serde(default)]
-    shard: u8,
-    /// Objects that grouped batches are spread over.
-    #[serde(default)]
-    shards: u8,
-}
-
 /// What a lane object asks the provider's original object for: its connections, and
 /// optionally the failure its last batch met, which the original object records.
 #[derive(Serialize, Deserialize)]
@@ -271,22 +249,7 @@ impl From<&NntpError> for FailureKind {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct ArticleMeta {
-    pub name: String,
-    pub offset: u64,
-    pub size: u64,
-    pub bytes: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crc32: Option<u32>,
-    /// The article matched a checksum that its poster gave it. In [`Cursor::meta`], every article
-    /// of the file so far did.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub checked: bool,
-    /// The checksum of the whole file, when the poster gave it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    file_crc32: Option<u32>,
-}
+pub use nzb_core::article_name::ArticleMeta;
 
 struct Article {
     meta: ArticleMeta,
@@ -1306,7 +1269,7 @@ impl ProviderConnections {
             combined.batch.unavailable = false;
         }
         let mut outcome = combined.outcome();
-        if batch.stat || !snapshot.download.direct_decode {
+        if batch.send_raw(snapshot.download.direct_decode) {
             let mut response = self.send_batch(&combined, output, reservation)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
             if batch.stat {
@@ -2467,24 +2430,27 @@ impl BatchBody {
 }
 
 fn decode(body: &[u8]) -> std::result::Result<Article, observability::ArticleRejection> {
-    let decoded =
-        yenc::decode_article(body, (PART_SIZE as u64) * 10_000).map_err(|reason| match reason {
-            yenc::Rejection::Checksum => observability::ArticleRejection::Checksum,
-            yenc::Rejection::Size => observability::ArticleRejection::Size,
-            yenc::Rejection::Framing => observability::ArticleRejection::Framing,
-            yenc::Rejection::Name => observability::ArticleRejection::Name,
-        })?;
+    let begin = yenc::begin(body).ok_or(observability::ArticleRejection::Framing)?;
+    let raw_name = begin.filename();
+    let (decoded, info) = begin.decode_owned().map_err(|err| match err {
+        yenc::Error::Checksum { .. } => observability::ArticleRejection::Checksum,
+        yenc::Error::Size | yenc::Error::Output => observability::ArticleRejection::Size,
+        yenc::Error::Framing(_) => observability::ArticleRejection::Framing,
+    })?;
+    if info.file_size > (PART_SIZE as u64) * 10_000 {
+        return Err(observability::ArticleRejection::Size);
+    }
     Ok(Article {
         meta: ArticleMeta {
-            name: decoded.name,
-            offset: decoded.info.offset,
-            size: decoded.info.file_size,
-            bytes: decoded.info.bytes_written,
-            crc32: Some(decoded.info.crc32),
-            checked: decoded.info.checked,
-            file_crc32: decoded.info.file_crc32,
+            name: ArticleName::from_yenc(raw_name),
+            offset: info.offset,
+            size: info.file_size,
+            bytes: info.bytes_written,
+            crc32: Some(info.crc32),
+            checked: info.checked,
+            file_crc32: info.file_crc32,
         },
-        body: decoded.body,
+        body: decoded,
     })
 }
 
@@ -2653,6 +2619,7 @@ async fn fetch_batch(
         stat: source.stat,
         snapshot: source.snapshot.clone(),
         return_counters: !source.stat,
+        opaque_names: true,
         lanes: source.share,
         shard,
         shards,
@@ -3608,10 +3575,14 @@ impl FileStream<'_> {
             };
             let meta = &article.meta;
             if let Some(first) = &mut self.cursor.meta {
-                if first.name != meta.name || first.size != meta.size {
-                    return Err(download_error(
-                        "yEnc filename or size changed within a file",
-                    ));
+                match first.same_file(meta) {
+                    Ok(()) => {}
+                    Err(FileMismatch::Filename) => {
+                        return Err(download_error(crate::failure::YENC_FILENAME_MISMATCH));
+                    }
+                    Err(FileMismatch::Size) => {
+                        return Err(download_error(crate::failure::YENC_SIZE_MISMATCH));
+                    }
                 }
                 first.checked &= meta.checked;
             } else {
@@ -3625,9 +3596,10 @@ impl FileStream<'_> {
                     file_crc32: None,
                     ..meta.clone()
                 });
-                if self.output.quick_verify_ignored(&meta.name)
-                    || crate::pipeline::parity_name(&meta.name).is_some()
-                {
+                if meta.filename().is_some_and(|name| {
+                    self.output.quick_verify_ignored(name)
+                        || crate::pipeline::parity_name(name).is_some()
+                }) {
                     self.hash = None;
                 }
             }
