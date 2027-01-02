@@ -353,6 +353,13 @@ Migration 0035 records when a proof pauses the queue. An operator pause, resume,
 
 The tag never expires. Resuming the queue does not clear it. If a run dies or reports a dispatch window cleanup failure, run `recover` for that run. If `preflight` finds an open window, it identifies the run by its tag, even when jobs are waiting.
 
+If a provider was deleted during a proof run so `recover` can no longer restore the saved settings, verify the live provider settings in the dashboard (or via `GET /api/settings`) to confirm the fixture host is removed and the intended production providers are configured. Once settings are confirmed, clear the stranded tag and any proof-owned pause by hand on D1, then wake the coordinator (for example, `POST /api?mode=rss_now`):
+
+```sh
+wrangler d1 execute "$DATABASE_NAME" --remote --command \
+  "UPDATE queue_control SET dispatch_tag = NULL, proof_pause_owner = NULL WHERE id = 1 AND dispatch_tag = '<tag>'"
+```
+
 With `--transport socks5`, the relay port is open to any source and the per-run relay password travels before TLS, so an on-path observer can reuse it during the run; that reaches only the fixture origin, which needs its own NNTP login. Sustained scanning can fill the relay's session slots, and the receipt counts the rejected connections.
 
 ## Failure alerts

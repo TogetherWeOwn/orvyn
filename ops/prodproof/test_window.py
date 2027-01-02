@@ -402,6 +402,46 @@ class WindowTest(unittest.TestCase):
         self.assertIn(("attempt-proof-pause-release", None), self.world.calls)
         self.assertNotIn(("release-proof-pause", None), self.world.calls)
 
+    def test_opening_and_closing_window_leave_another_runs_tag_alone(self):
+        other_tag = "proof-deadbeef"
+        self.world.tag = other_tag
+        self.world.paused = 1
+        run = self.new_run()
+        with self.assertRaisesRegex(proof.ProofFailure, "did not open"):
+            run.open_window()
+        self.assertEqual(self.world.tag, other_tag)
+
+        run.journal(dispatch_tag=True, open_before=None)
+        run.close_window()
+        self.assertEqual(self.world.tag, other_tag)
+
+    def test_close_window_waits_for_a_pending_opening_write(self):
+        sql, delayed, polls = self.world.sql, [], [0]
+
+        def delay_open(database, query, *params):
+            if query.startswith("UPDATE queue_control SET dispatch_tag = ?"):
+                delayed.append((database, query, *params))
+                raise TimeoutError("open write in flight")
+            if "SELECT dispatch_tag, paused, unixepoch()" in query and delayed:
+                polls[0] += 1
+                if polls[0] == 2:
+                    # The delayed opening write lands on D1 while close_window is waiting.
+                    sql(*delayed.pop())
+            return sql(database, query, *params)
+
+        self.world.sql = delay_open
+        run = self.new_run()
+        run.journal(paused_by_run=True)
+        with self.assertRaises(TimeoutError):
+            run.open_window()
+        self.assertIsNone(self.world.tag)
+        self.assertIsNotNone(run.state["open_before"])
+        with patch.object(proof.time, "sleep", lambda _: None):
+            run.close_window()
+        self.assertEqual(delayed, [], "close_window must wait for the pending opening write to land")
+        self.assertIsNone(self.world.tag)
+        self.assertFalse(proof.read_recovery_journal(run.directory)["dispatch_tag"])
+
 
 if __name__ == "__main__":
     unittest.main()
