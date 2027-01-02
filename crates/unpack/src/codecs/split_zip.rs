@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::sync::Arc;
 
 use zip::HasZipMetadata;
 
@@ -19,8 +21,8 @@ const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 struct CentralName {
     local_offset: u64,
     flags: u16,
-    raw: Vec<u8>,
-    name: Vec<u8>,
+    raw: Range<usize>,
+    name: Range<usize>,
     unicode: UnicodePath,
 }
 
@@ -33,6 +35,7 @@ enum UnicodePath {
 
 pub(super) struct Names {
     reader: Reader,
+    directory: Arc<[u8]>,
     entries: BTreeMap<u64, CentralName>,
 }
 
@@ -40,7 +43,7 @@ pub(super) struct Normalized {
     reader: Reader,
     position: u64,
     size: u64,
-    directory: Vec<u8>,
+    directory: Arc<[u8]>,
     pub(super) body_limit: u64,
 }
 
@@ -64,10 +67,7 @@ pub(super) fn normalize(mut reader: Reader) -> Result<(Normalized, Names)> {
     {
         return Err(Error::Invalid("ZIP directory extends beyond input"));
     }
-    let mut names = Names {
-        reader: reader.clone(),
-        entries: BTreeMap::new(),
-    };
+    let mut entries = BTreeMap::new();
     reader.seek(SeekFrom::Start(end.offset))?;
     let mut directory = Vec::with_capacity(
         end.size as usize + end.entries as usize * OFFSET_FIELD_BYTES + END_BYTES,
@@ -91,28 +91,39 @@ pub(super) fn normalize(mut reader: Reader) -> Result<(Normalized, Names)> {
         scan.read_exact(&mut variable)?;
         let (name, rest) = variable.split_at(name_len);
         let (extra, comment) = rest.split_at(extra_len);
-        let local_offset = if end.split {
+        let (local_offset, raw_range, extra_range) = if end.split {
             let (rebased, offset) =
                 rebase_entry(scan.get_ref().get_ref(), &mut entry, extra, end.offset)?;
             directory.extend(entry);
+            let raw_start = directory.len();
             directory.extend(name);
+            let raw_end = directory.len();
+            let extra_start = directory.len();
             directory.extend(rebased);
+            let extra_end = directory.len();
             directory.extend(comment);
-            offset
+            (offset, raw_start..raw_end, extra_start..extra_end)
         } else {
             // Serve this same directory to ZipArchive without another storage pass.
             directory.extend(entry);
+            let raw_start = directory.len();
             directory.extend(&variable);
-            local_offset(&entry, extra)?
+            let raw_end = raw_start + name_len;
+            let extra_end = raw_end + extra_len;
+            (
+                local_offset(&entry, extra)?,
+                raw_start..raw_end,
+                raw_end..extra_end,
+            )
         };
-        let (effective, unicode) = effective_name(name, extra);
-        names.entries.insert(
+        let (effective, unicode) = effective_name_range(&directory, raw_range.clone(), extra_range);
+        entries.insert(
             central_offset,
             CentralName {
                 local_offset,
                 flags: u16_at(&entry, 8),
-                raw: name.to_vec(),
-                name: effective.to_vec(),
+                raw: raw_range,
+                name: effective,
                 unicode,
             },
         );
@@ -124,6 +135,12 @@ pub(super) fn normalize(mut reader: Reader) -> Result<(Normalized, Names)> {
     } else {
         archive_size
     };
+    let directory: Arc<[u8]> = directory.into();
+    let names = Names {
+        reader: reader.clone(),
+        directory: Arc::clone(&directory),
+        entries,
+    };
     Ok((
         Normalized {
             reader,
@@ -134,6 +151,43 @@ pub(super) fn normalize(mut reader: Reader) -> Result<(Normalized, Names)> {
         },
         names,
     ))
+}
+
+fn effective_name_range(
+    directory: &[u8],
+    raw: Range<usize>,
+    extra: Range<usize>,
+) -> (Range<usize>, UnicodePath) {
+    let mut extra_pos = extra.start;
+    let raw_bytes = &directory[raw.clone()];
+    let mut crc = None;
+    let mut result = (raw, UnicodePath::Invalid);
+    let mut saw_field = false;
+    while extra_pos + 4 <= extra.end {
+        let kind = u16_at(&directory[extra_pos..], 0);
+        let len = usize::from(u16_at(&directory[extra_pos..], 2));
+        let field_start = extra_pos + 4;
+        let Some(field_end) = field_start.checked_add(len).filter(|&end| end <= extra.end) else {
+            break;
+        };
+        extra_pos = field_end;
+        if kind != 0x7075 {
+            continue;
+        }
+        saw_field = true;
+        let field = &directory[field_start..field_end];
+        if field.len() >= 5
+            && field[0] == 1
+            && u32_at(field, 1) == *crc.get_or_insert_with(|| crc32fast::hash(raw_bytes))
+            && std::str::from_utf8(&field[5..]).is_ok()
+        {
+            result = (field_start + 5..field_end, UnicodePath::Valid);
+        }
+    }
+    if !saw_field {
+        return (result.0, UnicodePath::Absent);
+    }
+    result
 }
 
 fn append_end(directory: &mut Vec<u8>, end: &Directory) {
@@ -223,7 +277,7 @@ impl Names {
         }
         for (offset, central) in &self.entries {
             if !indexed.contains(offset) {
-                check_local(&mut self.reader, central)?;
+                check_local(&mut self.reader, &self.directory, central)?;
             }
         }
         Ok(())
@@ -235,10 +289,12 @@ impl Names {
             .entries
             .get(&entry.central_header_start())
             .ok_or(Error::Invalid("missing ZIP central header"))?;
-        if central.local_offset != entry.header_start() || central.name != entry.name_raw() {
+        if central.local_offset != entry.header_start()
+            || &self.directory[central.name.clone()] != entry.name_raw()
+        {
             return Err(Error::Invalid("inconsistent ZIP central header"));
         }
-        let (start, local_path) = check_local(&mut self.reader, central)?;
+        let (start, local_path) = check_local(&mut self.reader, &self.directory, central)?;
         // Reuse the validated header even if its variable fields crossed a range
         // boundary and evicted the fixed header from the reader cache.
         if *entry.get_metadata().data_start.get_or_init(|| start) != start {
@@ -368,7 +424,13 @@ fn matches_legacy_path(raw: &[u8], path: &[u8]) -> bool {
     cp437_matches(raw, utf8) || shift_jis_compatible(raw, utf8)
 }
 
-fn check_local(reader: &mut Reader, central: &CentralName) -> Result<(u64, Option<String>)> {
+fn check_local(
+    reader: &mut Reader,
+    directory: &[u8],
+    central: &CentralName,
+) -> Result<(u64, Option<String>)> {
+    let central_raw = &directory[central.raw.clone()];
+    let central_name = &directory[central.name.clone()];
     reader.seek(SeekFrom::Start(central.local_offset))?;
     let mut header = [0; 30];
     reader.read_exact(&mut header)?;
@@ -396,27 +458,27 @@ fn check_local(reader: &mut Reader, central: &CentralName) -> Result<(u64, Optio
     // Per APPNOTE §4.6.9, an invalid Unicode Path extra field (e.g. stale CRC)
     // is ignored and falls back to the standard raw filename field.
     let matches = match (central_utf8_override, local_utf8_override) {
-        (true, true) => same_path(&central.name, local),
+        (true, true) => same_path(central_name, local),
         (true, false) => {
             if flags & UTF8 != 0 {
-                same_path(&central.name, local)
+                same_path(central_name, local)
             } else {
-                matches_legacy_path(local, &central.name)
-                    && (central.flags & UTF8 != 0 || same_legacy_raw(&central.raw, local))
+                matches_legacy_path(local, central_name)
+                    && (central.flags & UTF8 != 0 || same_legacy_raw(central_raw, local))
             }
         }
         (false, true) => {
             if central.flags & UTF8 != 0 {
-                same_path(&central.raw, local)
+                same_path(central_raw, local)
             } else {
-                matches_legacy_path(&central.raw, local)
-                    && (flags & UTF8 != 0 || same_legacy_raw(&central.raw, name))
+                matches_legacy_path(central_raw, local)
+                    && (flags & UTF8 != 0 || same_legacy_raw(central_raw, name))
             }
         }
         (false, false) => match (central.flags & UTF8 != 0, flags & UTF8 != 0) {
-            (true, true) | (false, false) => same_path(&central.raw, name),
-            (true, false) => matches_legacy_path(name, &central.raw),
-            (false, true) => matches_legacy_path(&central.raw, name),
+            (true, true) | (false, false) => same_path(central_raw, name),
+            (true, false) => matches_legacy_path(name, central_raw),
+            (false, true) => matches_legacy_path(central_raw, name),
         },
     };
     if !matches {
