@@ -2207,7 +2207,8 @@ async fn jobs(
         view.history,
         view.history_total,
     );
-    let (recent_completed, pause_until) = (view.recent_completed, view.pause_until);
+    let (recent_completed, pause_until, dispatch_tag) =
+        (view.recent_completed, view.pause_until, view.dispatch_tag);
     #[derive(Serialize)]
     struct HistoryJob<'a> {
         #[serde(flatten)]
@@ -2229,7 +2230,8 @@ async fn jobs(
         "can_delete_completed_output": can_delete_completed_output,
         "queue_rate": stats.rate, "queue_eta": metrics["timeleft"],
         "queue_active": stats.active, "queue_size": stats.jobs,
-        "queue_running": stats.running, "recent_completed": recent_completed, "pause_until": pause_until,
+        "queue_running": stats.running, "recent_completed": recent_completed,
+        "pause_until": pause_until, "dispatch_tag": dispatch_tag,
     }))
 }
 
@@ -2405,6 +2407,7 @@ async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {
         ("noofslots".into(), json!(stats.jobs)),
         ("active_downloads".into(), json!(stats.active)),
         ("pause_until".into(), json!(controls.pause_until)),
+        ("dispatch_tag".into(), json!(controls.dispatch_tag)),
         ("paused_post_processing".into(), json!(controls.post_processing_paused != 0)),
         ("storage".into(), json!({
             "kind": match settings.destination { config::Destination::R2 => "r2", config::Destination::S3 { .. } => "s3" },

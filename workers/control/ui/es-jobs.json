@@ -173,6 +173,7 @@
   "{size}/s · {time} remaining": "{size}/s · quedan {time}",
   "{speed} KiB/s limit": "Límite de {speed} KiB/s",
   "Manual pause until {time}": "Pausa manual hasta {time}",
+  "Dispatch held by {tag}": "Despacho retenido por {tag}",
   "Schedule paused": "Pausa programada",
   "Schedule limiting speed": "Límite de velocidad programado",
   "Schedule restored baseline": "Se restableció el límite base programado",
