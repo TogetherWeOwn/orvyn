@@ -118,15 +118,22 @@ def failed(error, step):
 
 def cmd_preflight(args):
     operator, plan, client, tgt = context(args)
-    run = proof.Run(client, tgt, plan, operator, args.sha, [], args.out or default_out(args, "preflight"))
+    out = Path(args.out or default_out(args, "preflight"))
     receipt = {"schema": SCHEMA, "command": "preflight", "target": args.target, "sha": args.sha,
                "started": stamp(), "ok": True}
+    try:
+        run = proof.Run(client, tgt, plan, operator, args.sha, [], out)
+    except (OSError, KeyError, ValueError):
+        raise
+    except Exception as error:  # noqa: BLE001
+        receipt.update(ok=False, failure=failed(error, "preflight"))
+        return finish(receipt, out / "receipt.json", operator)
     try:
         run.preflight()
         receipt["proof"] = {"steps": run.receipt["steps"]}
     except Exception as error:  # noqa: BLE001
         receipt.update(ok=False, failure=failed(error, "preflight"))
-    return finish(receipt, run.directory / "receipt.json", operator)
+    return finish(receipt, out / "receipt.json", operator)
 
 
 def cmd_run(args):
