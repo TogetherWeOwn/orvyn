@@ -215,6 +215,15 @@ class FirewallHelperTest(unittest.TestCase):
             self.assertTrue(os.get_inheritable(fd), "lock descriptor must remain inheritable across execve")
         finally:
             os.close(fd)
+        # Replacing the lock between lstat() and open() must be refused.
+        other = self.root / "run" / "other.lock"
+        other.write_text("")
+        real_open = helper.os.open
+        def swap_open(path, flags):
+            return real_open(str(other), flags)
+        with patch.object(helper.os, "open", side_effect=swap_open):
+            with self.assertRaisesRegex(helper.Refused, "changed while opening"):
+                helper.hold(str(lock))
 
     def test_triage_distinguishes_cloudflare_auth_and_non_owned_domain(self):
         import triage

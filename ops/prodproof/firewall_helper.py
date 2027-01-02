@@ -98,6 +98,8 @@ def hold(path):
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == caller, f"{path} is not your lock file")
+        require((info.st_dev, info.st_ino) == (before.st_dev, before.st_ino),
+                f"{path} changed while opening")
         deadline = time.monotonic() + LOCK_SECONDS
         while True:
             try:
